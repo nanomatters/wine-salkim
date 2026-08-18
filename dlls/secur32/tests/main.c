@@ -25,6 +25,7 @@
 
 #include <windef.h>
 #include <winbase.h>
+#include <winsvc.h>
 #include <sspi.h>
 #include <ntsecapi.h>
 
@@ -200,6 +201,32 @@ static void testEnumerateSecurityPackages(void)
 }
 
 
+static void test_samss(void)
+{
+    SC_HANDLE manager, service;
+    SERVICE_STATUS status;
+    BOOL ret;
+
+    manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager)
+    {
+        skip("Cannot open the service manager, error %lu.\n", GetLastError());
+        return;
+    }
+    service = OpenServiceW(manager, L"SamSs", SERVICE_QUERY_STATUS);
+    if (!service && GetLastError() == ERROR_ACCESS_DENIED)
+        skip("No access to SamSs.\n");
+    else
+        ok(!!service, "Failed to open SamSs, error %lu.\n", GetLastError());
+    CloseServiceHandle(manager);
+    if (!service) return;
+
+    ret = QueryServiceStatus(service, &status);
+    ok(ret, "QueryServiceStatus failed, error %lu.\n", GetLastError());
+    if (ret) ok(status.dwCurrentState == SERVICE_RUNNING, "SamSs state %lu.\n", status.dwCurrentState);
+    CloseServiceHandle(service);
+}
+
 static void testQuerySecurityPackageInfo(void)
 {
     SECURITY_STATUS     sec_status;
@@ -289,7 +316,10 @@ START_TEST(main)
     if(pFreeContextBuffer)
     {
         if(pEnumerateSecurityPackagesA)
+        {
             testEnumerateSecurityPackages();
+            test_samss();
+        }
         if(pQuerySecurityPackageInfoA)
         {
             testQuerySecurityPackageInfo();

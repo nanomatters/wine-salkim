@@ -68,14 +68,6 @@ typedef struct _SecureProviderTable
  */
 static void _tryLoadProvider(PWSTR moduleName);
 
-/* Initialization: read securityproviders value and attempt to open each dll
- * there.  For each DLL, call _tryLoadProvider to see if it's really an SSP.
- * Two undocumented functions, AddSecurityPackage(A/W) and
- * DeleteSecurityPackage(A/W), seem suspiciously like they'd register or
- * unregister a dll, but I'm not sure.
- */
-static void SECUR32_initializeProviders(void);
-
 /* Frees all loaded packages and providers */
 static void SECUR32_freeProviders(void);
 
@@ -420,11 +412,11 @@ void SECUR32_addPackages(SecureProvider *provider, ULONG toAdd,
         if (!(package = malloc(sizeof(*package)))) continue;
 
         list_add_tail(&packageTable->table, &package->entry);
+        packageTable->numPackages++;
 
         package->provider = provider;
         _copyPackageInfo(&package->infoW, infoA ? &infoA[i] : NULL, infoW ? &infoW[i] : NULL);
     }
-    packageTable->numPackages += toAdd;
 
     LeaveCriticalSection(&cs);
 }
@@ -491,17 +483,12 @@ static void _tryLoadProvider(PWSTR moduleName)
         WARN("failed to load %s\n", debugstr_w(moduleName));
 }
 
-static void SECUR32_initializeProviders(void)
+void SECUR32_loadRegistryProviders(void)
 {
     HKEY key;
     LSTATUS apiRet;
 
     TRACE("\n");
-    /* First load built-in providers */
-    SECUR32_initSchannelSP();
-    /* Load SSP/AP packages (Kerberos and others) */
-    load_auth_packages();
-    /* Now load providers from registry */
     apiRet = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders", 0,
                            KEY_READ, &key);
     if (apiRet == ERROR_SUCCESS)
@@ -541,6 +528,7 @@ SecurePackage *SECUR32_findPackageW(PCWSTR packageName)
     SecurePackage *ret = NULL;
     BOOL matched = FALSE;
 
+    SECUR32_ensureProviders();
     if (packageTable && packageName)
     {
         LIST_FOR_EACH_ENTRY(ret, &packageTable->table, SecurePackage, entry)
@@ -586,11 +574,11 @@ SecurePackage *SECUR32_findPackageA(PCSTR packageName)
 {
     SecurePackage *ret;
 
-    if (packageTable && packageName)
+    if (packageName)
     {
         UNICODE_STRING package;
 
-        RtlCreateUnicodeStringFromAsciiz(&package, packageName);
+        if (!RtlCreateUnicodeStringFromAsciiz(&package, packageName)) return NULL;
         ret = SECUR32_findPackageW(package.Buffer);
         RtlFreeUnicodeString(&package);
     }
@@ -605,6 +593,7 @@ static void SECUR32_freeProviders(void)
     EnterCriticalSection(&cs);
 
     SECUR32_deinitSchannelSP();
+    free_auth_packages();
 
     if (packageTable)
     {
@@ -664,6 +653,7 @@ SECURITY_STATUS WINAPI EnumerateSecurityPackagesW(PULONG pcPackages,
 
     /* windows just crashes if pcPackages or ppPackageInfo is NULL, so will I */
     *pcPackages = 0;
+    SECUR32_ensureProviders();
     EnterCriticalSection(&cs);
     if (packageTable)
     {
@@ -1219,7 +1209,6 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD reason, LPVOID reserved)
     {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hinstDLL);
-        SECUR32_initializeProviders();
         break;
     case DLL_PROCESS_DETACH:
         if (reserved) break;

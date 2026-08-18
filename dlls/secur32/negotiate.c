@@ -95,20 +95,12 @@ static NTSTATUS NTAPI nego_LsaApInitializePackage( ULONG package_id, PLSA_DISPAT
 {
     char *name;
 
-    name = dispatch->AllocateLsaHeap( sizeof(nego_name_A) );
-    if (!name) return STATUS_NO_MEMORY;
-
-    memcpy(name, nego_name_A, sizeof(nego_name_A));
-
-    *package_name = dispatch->AllocateLsaHeap( sizeof(**package_name) );
-    if (!*package_name)
-    {
-        dispatch->FreeLsaHeap( name );
+    if (!(*package_name = dispatch->AllocateLsaHeap( sizeof(**package_name) + sizeof(nego_name_A) )))
         return STATUS_NO_MEMORY;
-    }
 
+    name = (char *)(*package_name + 1);
+    memcpy( name, nego_name_A, sizeof(nego_name_A) );
     RtlInitString( *package_name, name );
-
     return STATUS_SUCCESS;
 }
 

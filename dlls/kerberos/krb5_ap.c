@@ -139,20 +139,12 @@ static NTSTATUS NTAPI kerberos_LsaApInitializePackage(ULONG package_id, PLSA_DIS
     kerberos_package_id = package_id;
     lsa_dispatch = *dispatch;
 
-    kerberos_name = lsa_dispatch.AllocateLsaHeap(sizeof(MICROSOFT_KERBEROS_NAME_A));
-    if (!kerberos_name) return STATUS_NO_MEMORY;
-
-    memcpy(kerberos_name, MICROSOFT_KERBEROS_NAME_A, sizeof(MICROSOFT_KERBEROS_NAME_A));
-
-    *package_name = lsa_dispatch.AllocateLsaHeap(sizeof(**package_name));
-    if (!*package_name)
-    {
-        lsa_dispatch.FreeLsaHeap(kerberos_name);
+    if (!(*package_name = lsa_dispatch.AllocateLsaHeap(sizeof(**package_name) + sizeof(MICROSOFT_KERBEROS_NAME_A))))
         return STATUS_NO_MEMORY;
-    }
 
+    kerberos_name = (char *)(*package_name + 1);
+    memcpy(kerberos_name, MICROSOFT_KERBEROS_NAME_A, sizeof(MICROSOFT_KERBEROS_NAME_A));
     RtlInitString(*package_name, kerberos_name);
-
     return STATUS_SUCCESS;
 }
 

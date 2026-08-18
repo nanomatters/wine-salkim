@@ -28,14 +28,17 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winreg.h"
+#include "winsvc.h"
 #include "sspi.h"
 #include "ntsecapi.h"
 #include "ntsecpkg.h"
 #include "winternl.h"
 #include "ddk/ntddk.h"
 #include "rpc.h"
+#include "lsass.h"
 
 #include "wine/debug.h"
+#include "wine/exception.h"
 #include "secur32_priv.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(secur32);
@@ -48,16 +51,15 @@ static const WCHAR *default_authentication_package = L"Negotiate";
 
 struct lsa_package
 {
+    struct list entry;
     ULONG package_id;
     HMODULE mod;
     LSA_STRING *name;
-    ULONG lsa_api_version, lsa_table_count, user_api_version, user_table_count;
     SECPKG_FUNCTION_TABLE *lsa_api;
     SECPKG_USER_FUNCTION_TABLE *user_api;
 };
 
-static struct lsa_package *loaded_packages;
-static ULONG loaded_packages_count;
+static struct list loaded_packages = LIST_INIT(loaded_packages);
 
 struct lsa_handle
 {
@@ -75,16 +77,16 @@ static const char *debugstr_as(const LSA_STRING *str)
 SECPKG_FUNCTION_TABLE *lsa_find_package(const char *name, SECPKG_USER_FUNCTION_TABLE **user_api)
 {
     LSA_STRING package_name;
-    ULONG i;
+    struct lsa_package *package;
 
     RtlInitString(&package_name, name);
 
-    for (i = 0; i < loaded_packages_count; i++)
+    LIST_FOR_EACH_ENTRY(package, &loaded_packages, struct lsa_package, entry)
     {
-        if (!RtlCompareString(loaded_packages[i].name, &package_name, FALSE))
+        if (!RtlCompareString(package->name, &package_name, FALSE))
         {
-            *user_api = loaded_packages[i].user_api;
-            return loaded_packages[i].lsa_api;
+            *user_api = package->user_api;
+            return package->lsa_api;
         }
     }
     return NULL;
@@ -94,7 +96,7 @@ NTSTATUS WINAPI LsaCallAuthenticationPackage(HANDLE lsa_handle, ULONG package_id
         PVOID in_buffer, ULONG in_buffer_length,
         PVOID *out_buffer, PULONG out_buffer_length, PNTSTATUS status)
 {
-    ULONG i;
+    struct lsa_package *package;
 
     TRACE("%p,%lu,%p,%lu,%p,%p,%p\n", lsa_handle, package_id, in_buffer,
         in_buffer_length, out_buffer, out_buffer_length, status);
@@ -103,12 +105,13 @@ NTSTATUS WINAPI LsaCallAuthenticationPackage(HANDLE lsa_handle, ULONG package_id
     if (out_buffer_length) *out_buffer_length = 0;
     if (status) *status = STATUS_SUCCESS;
 
-    for (i = 0; i < loaded_packages_count; i++)
+    SECUR32_ensureProviders();
+    LIST_FOR_EACH_ENTRY(package, &loaded_packages, struct lsa_package, entry)
     {
-        if (loaded_packages[i].package_id == package_id)
+        if (package->package_id == package_id)
         {
-            if (loaded_packages[i].lsa_api->CallPackageUntrusted)
-                return loaded_packages[i].lsa_api->CallPackageUntrusted(NULL /* FIXME*/,
+            if (package->lsa_api->CallPackageUntrusted)
+                return package->lsa_api->CallPackageUntrusted(NULL /* FIXME*/,
                     in_buffer, NULL, in_buffer_length, out_buffer, out_buffer_length, status);
 
             return SEC_E_UNSUPPORTED_FUNCTION;
@@ -328,12 +331,12 @@ static SECPKG_DLL_FUNCTIONS lsa_dll_dispatch =
 
 static SECURITY_STATUS lsa_lookup_package(SEC_WCHAR *nameW, struct lsa_package **lsa_package)
 {
-    ULONG i;
+    struct lsa_package *package;
     UNICODE_STRING package_name, name;
 
-    for (i = 0; i < loaded_packages_count; i++)
+    LIST_FOR_EACH_ENTRY(package, &loaded_packages, struct lsa_package, entry)
     {
-        if (RtlAnsiStringToUnicodeString(&package_name, loaded_packages[i].name, TRUE))
+        if (RtlAnsiStringToUnicodeString(&package_name, package->name, TRUE))
             return SEC_E_INSUFFICIENT_MEMORY;
 
         RtlInitUnicodeString(&name, nameW);
@@ -341,7 +344,7 @@ static SECURITY_STATUS lsa_lookup_package(SEC_WCHAR *nameW, struct lsa_package *
         if (RtlEqualUnicodeString(&package_name, &name, TRUE))
         {
             RtlFreeUnicodeString(&package_name);
-            *lsa_package = &loaded_packages[i];
+            *lsa_package = package;
             return SEC_E_OK;
         }
 
@@ -876,157 +879,244 @@ static const SecurityFunctionTableA lsa_sspi_tableA =
     NULL, /* SetContextAttributesA */
 };
 
-static void add_package(struct lsa_package *package)
+void *__RPC_USER MIDL_user_allocate(SIZE_T size)
 {
-    struct lsa_package *new_loaded_packages;
-
-    if (!loaded_packages)
-        new_loaded_packages = malloc(sizeof(*new_loaded_packages));
-    else
-        new_loaded_packages = realloc(loaded_packages, sizeof(*new_loaded_packages) * (loaded_packages_count + 1));
-
-    if (new_loaded_packages)
-    {
-        loaded_packages = new_loaded_packages;
-        loaded_packages[loaded_packages_count] = *package;
-        loaded_packages_count++;
-    }
+    return malloc(size);
 }
 
-static BOOL initialize_package(struct lsa_package *package,
-                               NTSTATUS (NTAPI *pSpLsaModeInitialize)(ULONG, PULONG, PSECPKG_FUNCTION_TABLE *, PULONG),
-                               NTSTATUS (NTAPI *pSpUserModeInitialize)(ULONG, PULONG, PSECPKG_USER_FUNCTION_TABLE *, PULONG))
+void __RPC_USER MIDL_user_free(void *p)
 {
-    NTSTATUS status;
+    free(p);
+}
 
-    if (!pSpLsaModeInitialize || !pSpUserModeInitialize)
-        return FALSE;
+static BOOL start_samss(void)
+{
+    SC_HANDLE scm, service;
+    SERVICE_STATUS status;
+    BOOL ret = FALSE;
 
-    status = pSpLsaModeInitialize(SECPKG_INTERFACE_VERSION, &package->lsa_api_version, &package->lsa_api, &package->lsa_table_count);
-    if (status == STATUS_SUCCESS)
+    if (!(scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT))) return FALSE;
+    service = OpenServiceW(scm, L"SamSs", SERVICE_START | SERVICE_QUERY_STATUS);
+    CloseServiceHandle(scm);
+    if (!service) return FALSE;
+
+    if (StartServiceW(service, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
     {
-        status = package->lsa_api->InitializePackage(package->package_id, &lsa_dispatch, NULL, NULL, &package->name);
-        if (status == STATUS_SUCCESS)
-        {
-            TRACE("name %s, version %#lx, api table %p, table count %lu\n",
-                  debugstr_an(package->name->Buffer, package->name->Length),
-                  package->lsa_api_version, package->lsa_api, package->lsa_table_count);
+        ULONGLONG start = GetTickCount64();
 
-            status = package->lsa_api->Initialize(package->package_id, NULL /* FIXME: params */, NULL);
-            if (status == STATUS_SUCCESS)
+        while (QueryServiceStatus(service, &status))
+        {
+            if (status.dwCurrentState == SERVICE_RUNNING)
             {
-                status = pSpUserModeInitialize(SECPKG_INTERFACE_VERSION, &package->user_api_version, &package->user_api, &package->user_table_count);
-                if (status == STATUS_SUCCESS)
-                {
-                    package->user_api->InstanceInit(SECPKG_INTERFACE_VERSION, &lsa_dll_dispatch, NULL);
-                    return TRUE;
-                }
+                ret = TRUE;
+                break;
             }
+            if (status.dwCurrentState != SERVICE_START_PENDING || GetTickCount64() - start >= 30000) break;
+            Sleep(20);
         }
     }
-
-    return FALSE;
+    CloseServiceHandle(service);
+    return ret;
 }
 
-static BOOL load_package(const WCHAR *name, struct lsa_package *package, ULONG package_id)
+static LONG WINAPI rpc_filter(EXCEPTION_POINTERS *eptr)
 {
-    NTSTATUS (NTAPI *pSpLsaModeInitialize)(ULONG, PULONG, PSECPKG_FUNCTION_TABLE *, PULONG);
-    NTSTATUS (NTAPI *pSpUserModeInitialize)(ULONG, PULONG, PSECPKG_USER_FUNCTION_TABLE *, PULONG);
-
-    memset(package, 0, sizeof(*package));
-
-    package->package_id = package_id;
-    package->mod = LoadLibraryW(name);
-    if (!package->mod) return FALSE;
-
-    pSpLsaModeInitialize = (void *)GetProcAddress(package->mod, "SpLsaModeInitialize");
-    pSpUserModeInitialize = (void *)GetProcAddress(package->mod, "SpUserModeInitialize");
-
-    if (initialize_package(package, pSpLsaModeInitialize, pSpUserModeInitialize))
-        return TRUE;
-
-    FreeLibrary(package->mod);
-    return FALSE;
+    return I_RpcExceptionFilter(eptr->ExceptionRecord->ExceptionCode);
 }
 
-#define MAX_SERVICE_NAME 260
-
-void load_auth_packages(void)
+static DWORD query_packages(RPC_BINDING_HANDLE handle, ULONG *count, package_info **packages)
 {
-    DWORD err, i;
-    HKEY root;
-    SecureProvider *provider;
-    struct lsa_package package;
+    DWORD ret;
 
-    memset(&package, 0, sizeof(package));
-
-    /* "Negotiate" has package id 0, .Net depends on this. */
-    package.package_id = 0;
-    if (initialize_package(&package, nego_SpLsaModeInitialize, nego_SpUserModeInitialize))
-        add_package(&package);
-
-    err = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\Lsa", 0, KEY_READ, &root);
-    if (err != ERROR_SUCCESS) return;
-
-    i = 0;
-    for (;;)
+    __TRY
     {
-        WCHAR name[MAX_SERVICE_NAME];
+        ret = get_packages(handle, count, packages);
+    }
+    __EXCEPT(rpc_filter)
+    {
+        ret = GetExceptionCode();
+    }
+    __ENDTRY
+    return ret;
+}
 
-        err = RegEnumKeyW(root, i, name, MAX_SERVICE_NAME);
-        if (err == ERROR_NO_MORE_ITEMS)
-            break;
+static package_info *get_lsass_packages(ULONG *count)
+{
+    WCHAR protseq[] = LSASS_PROTSEQ, endpoint[] = LSASS_ENDPOINT;
+    RPC_BINDING_HANDLE handle;
+    package_info *packages = NULL;
+    RPC_WSTR binding;
+    DWORD status;
 
-        if (err != ERROR_SUCCESS)
-            continue;
+    if (RpcStringBindingComposeW(NULL, protseq, NULL, endpoint, NULL, &binding)) return NULL;
+    status = RpcBindingFromStringBindingW(binding, &handle);
+    RpcStringFreeW(&binding);
+    if (status) return NULL;
 
-        if (load_package(name, &package, i + 1))
-            add_package(&package);
+    status = query_packages(handle, count, &packages);
+    if (status == RPC_S_SERVER_UNAVAILABLE && start_samss())
+        status = query_packages(handle, count, &packages);
+    RpcBindingFree(&handle);
+    if (status)
+    {
+        WARN("Failed to get security packages from SamSs, status %#lx\n", status);
+        return NULL;
+    }
+    return packages;
+}
 
-        i++;
+static void free_package(struct lsa_package *package)
+{
+    lsa_FreeLsaHeap(package->name);
+    if (package->mod) FreeLibrary(package->mod);
+    free(package);
+}
+
+static void load_package(SecureProvider *provider, ULONG id, const WCHAR *module, ULONG index,
+                         const SecPkgInfoW *info)
+{
+    SpLsaModeInitializeFn lsa_init = nego_SpLsaModeInitialize;
+    SpUserModeInitializeFn user_init = nego_SpUserModeInitialize;
+    struct lsa_package *package;
+    SecPkgInfoW local_info;
+    LSA_STRING *name = NULL;
+    ULONG version, count;
+
+    if (!(package = calloc(1, sizeof(*package)))) return;
+    package->package_id = id;
+    if (module)
+    {
+        if (wcspbrk(module, L"\\/:")) goto failed;
+        if (!(package->mod = LoadLibraryExW(module, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))) goto failed;
+        lsa_init = (void *)GetProcAddress(package->mod, "SpLsaModeInitialize");
+        user_init = (void *)GetProcAddress(package->mod, "SpUserModeInitialize");
+        if (!lsa_init || !user_init) goto failed;
     }
 
-    RegCloseKey(root);
+    if (lsa_init(SECPKG_INTERFACE_VERSION, &version, &package->lsa_api, &count) ||
+        !package->lsa_api || index >= count)
+        goto failed;
+    package->lsa_api += index;
+    if (!package->lsa_api->InitializePackage || !package->lsa_api->Initialize) goto failed;
+    if (package->lsa_api->InitializePackage(id, &lsa_dispatch, NULL, NULL, &name) || !name) goto failed;
+    package->name = name;
+    if (package->lsa_api->Initialize(id, NULL, NULL)) goto failed;
 
-    if (!loaded_packages_count) return;
+    if (user_init(SECPKG_INTERFACE_VERSION, &version, &package->user_api, &count) ||
+        !package->user_api || index >= count)
+        goto failed;
+    package->user_api += index;
+    if (package->user_api->InstanceInit &&
+        package->user_api->InstanceInit(SECPKG_INTERFACE_VERSION, &lsa_dll_dispatch, NULL)) goto failed;
 
-    provider = SECUR32_addProvider(&lsa_sspi_tableA, &lsa_sspi_tableW, NULL);
-    if (!provider)
+    if (!info)
     {
-        ERR("Failed to add SSP/AP provider\n");
+        if (!package->lsa_api->GetInfo || package->lsa_api->GetInfo(&local_info)) goto failed;
+        info = &local_info;
+    }
+    if (!info->Name) goto failed;
+
+    list_add_tail(&loaded_packages, &package->entry);
+    SECUR32_addPackages(provider, 1, NULL, info);
+    return;
+
+failed:
+    free_package(package);
+}
+
+static void load_auth_packages(const package_info *packages, ULONG count)
+{
+    SecureProvider *provider;
+    ULONG i;
+    HKEY root;
+
+    if (!(provider = SECUR32_addProvider(&lsa_sspi_tableA, &lsa_sspi_tableW, NULL))) return;
+
+    if (packages)
+    {
+        for (i = 0; i < count; i++)
+            load_package(provider, i, packages[i].module_name, packages[i].table_no, &packages[i].info);
         return;
     }
 
-    for (i = 0; i < loaded_packages_count; i++)
+    /* Discover packages locally if SamSs is unavailable or we are in DllMain. */
+    load_package(provider, 0, NULL, 0, NULL);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\Lsa", 0, KEY_READ, &root))
+        return;
+
+    for (i = 0;; i++)
     {
-        SecPkgInfoW *info;
+        WCHAR name[MAX_PATH];
 
-        info = malloc(loaded_packages[i].lsa_table_count * sizeof(*info));
-        if (info)
-        {
-            NTSTATUS status;
+        if (RegEnumKeyW(root, i, name, ARRAY_SIZE(name))) break;
+        load_package(provider, i + 1, name, 0, NULL);
+    }
+    RegCloseKey(root);
+}
 
-            status = loaded_packages[i].lsa_api->GetInfo(info);
-            if (status == STATUS_SUCCESS)
-                SECUR32_addPackages(provider, loaded_packages[i].lsa_table_count, NULL, info);
+void SECUR32_ensureProviders(void)
+{
+    static LONG ready;
+    static BOOL loading;
+    package_info *packages = NULL;
+    ULONG_PTR cookie;
+    ULONG i, count = 0;
 
-            free(info);
-        }
+    if (ReadAcquire(&ready)) return;
+
+    /* RPC can load DLLs and wait for SamSs. Never wait for it under the loader
+     * lock, including when another thread is already querying the service. */
+    if (!RtlIsCriticalSectionLockedByThread(NtCurrentTeb()->Peb->LoaderLock))
+        packages = get_lsass_packages(&count);
+
+    /* Serialize registration with DLL loading. A provider can call back into
+     * secur32 on this thread while it is being initialized. */
+    LdrLockLoaderLock(0, NULL, &cookie);
+    if (!ready && !loading)
+    {
+        loading = TRUE;
+        SECUR32_initSchannelSP();
+        load_auth_packages(packages, count);
+        SECUR32_loadRegistryProviders();
+        loading = FALSE;
+        WriteRelease(&ready, TRUE);
+    }
+    LdrUnlockLoaderLock(0, cookie);
+
+    if (!packages) return;
+    for (i = 0; i < count; i++)
+    {
+        MIDL_user_free(packages[i].module_name);
+        MIDL_user_free(packages[i].info.Name);
+        MIDL_user_free(packages[i].info.Comment);
+    }
+    MIDL_user_free(packages);
+}
+
+void free_auth_packages(void)
+{
+    struct lsa_package *package, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE(package, next, &loaded_packages, struct lsa_package, entry)
+    {
+        list_remove(&package->entry);
+        free_package(package);
     }
 }
 
 NTSTATUS WINAPI LsaLookupAuthenticationPackage(HANDLE lsa_handle,
         PLSA_STRING package_name, PULONG package_id)
 {
-    ULONG i;
+    struct lsa_package *package;
 
     TRACE("%p %s %p\n", lsa_handle, debugstr_as(package_name), package_id);
 
-    for (i = 0; i < loaded_packages_count; i++)
+    SECUR32_ensureProviders();
+    LIST_FOR_EACH_ENTRY(package, &loaded_packages, struct lsa_package, entry)
     {
-        if (!RtlCompareString(loaded_packages[i].name, package_name, FALSE))
+        if (!RtlCompareString(package->name, package_name, FALSE))
         {
-            *package_id = loaded_packages[i].package_id;
+            *package_id = package->package_id;
             return STATUS_SUCCESS;
         }
     }
