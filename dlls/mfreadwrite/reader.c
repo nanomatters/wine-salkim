@@ -1108,7 +1108,10 @@ static HRESULT source_reader_drain_transform_samples(struct source_reader *reade
      * from a transform, but it's not an issue if a later call succeeds. */
     if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry))
             && hr != MF_E_TRANSFORM_NEED_MORE_INPUT)
+    {
         WARN("Failed to pull pending samples, hr %#lx.\n", hr);
+        return hr;
+    }
 
     return next ? source_reader_drain_transform_samples(reader, stream, next) : S_OK;
 }
@@ -1302,21 +1305,34 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
             switch (event_type)
             {
                 case MEEndOfStream:
-                    media_stream->state = STREAM_STATE_DRAINING;
+                    media_stream->state = STREAM_STATE_EOS;
                     media_stream->sample_requested = FALSE;
 
-                    if ((ptr = list_head(&media_stream->transforms)))
-                    {
-                        struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
-                        if (FAILED(hr = source_reader_drain_transform_samples(reader, media_stream, entry)))
-                            WARN("Failed to drain pending samples, hr %#lx.\n", hr);
-                    }
-
+                    /* Complete outstanding reads with drained samples before reporting EOS. */
                     while (media_stream->requests)
-                        source_reader_queue_response(reader, media_stream, S_OK,
-                                MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL);
+                    {
+                        unsigned int requests = media_stream->requests;
 
-                    media_stream->state = STREAM_STATE_EOS;
+                        if ((ptr = list_head(&media_stream->transforms)))
+                        {
+                            struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
+
+                            if (FAILED(hr = source_reader_drain_transform_samples(reader, media_stream, entry)))
+                            {
+                                source_reader_fail_requests(reader, media_stream, hr);
+                                break;
+                            }
+                            if (media_stream->requests < requests)
+                                continue;
+                        }
+
+                        if (FAILED(hr = source_reader_queue_response(reader, media_stream, S_OK,
+                                MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL)))
+                        {
+                            source_reader_fail_requests(reader, media_stream, hr);
+                            break;
+                        }
+                    }
 
                     break;
                 case MEStreamSeeked:
