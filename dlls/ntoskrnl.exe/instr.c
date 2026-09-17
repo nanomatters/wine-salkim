@@ -912,6 +912,10 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
 }
 
 
+#ifndef __arm64ec__
+extern const char driver_init_return[];
+#endif
+
 /***********************************************************************
  *           vectored_handler
  *
@@ -922,6 +926,17 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
 {
     EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
     CONTEXT *context = ptrs->ContextRecord;
+
+#ifndef __arm64ec__
+    /* DriverEntry returned to the kernel half address set by call_driver_init. */
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        context->Rip == ((ULONG_PTR)driver_init_return | 0xffff800000000000))
+    {
+        context->Rip = (ULONG_PTR)driver_init_return;
+        TRACE( "driver init returns to rip=%Ix\n", context->Rip );
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+#endif
 
     if (record->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION ||
         (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&

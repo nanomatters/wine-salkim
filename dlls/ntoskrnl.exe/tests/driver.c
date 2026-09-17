@@ -3757,6 +3757,9 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, PUNICODE_STRING registry)
     ok(registry && RtlEqualUnicodeString(registry, &nameW, TRUE), "Unexpected driver registry path.\n");
     check_service_key_name(driver);
     check_hardware_database(driver);
+#ifdef __x86_64__
+    ok((LONG_PTR)__builtin_return_address(0) < 0, "Unexpected return address %p.\n", __builtin_return_address(0));
+#endif
 
     driver_obj = driver;
 
