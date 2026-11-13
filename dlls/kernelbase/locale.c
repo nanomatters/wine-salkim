@@ -6327,6 +6327,135 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformation( TIME_ZONE_INFORMATION *in
 }
 
 
+struct tzinfo_for_year_cache_entry
+{
+    WCHAR key_name[128];
+    LCID lcid;
+    BOOLEAN dlt_disabled;
+    USHORT year;
+    DWORD std_name_size, dlt_name_size;
+    TIME_ZONE_INFORMATION info;
+};
+
+static struct tzinfo_for_year_cache_entry tzinfo_for_year_cache[4];
+static HANDLE tzinfo_for_year_changed;
+static ULONGLONG tzinfo_for_year_generation;
+
+/* Called with tzname_section held. */
+static BOOL refresh_tzinfo_for_year_cache(void)
+{
+    static const LARGE_INTEGER timeout = {0};
+    static ULONGLONG last_checked;
+    ULONGLONG now = GetTickCount64();
+    NTSTATUS status = STATUS_SUCCESS;
+    unsigned int i;
+
+    if (tzinfo_for_year_changed)
+        status = NtWaitForSingleObject( tzinfo_for_year_changed, FALSE, &timeout );
+    if (status == STATUS_TIMEOUT && now - last_checked < 5000) return TRUE;
+
+    for (i = 0; i < ARRAY_SIZE(tzinfo_for_year_cache); ++i) tzinfo_for_year_cache[i].year = 0;
+    ++tzinfo_for_year_generation;
+    last_checked = now;
+    if (status == STATUS_TIMEOUT) return TRUE;
+
+    if (status)
+    {
+        NtClose( tzinfo_for_year_changed );
+        tzinfo_for_year_changed = NULL;
+    }
+    if (!tzinfo_for_year_changed &&
+        NtCreateEvent( &tzinfo_for_year_changed, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE ))
+        return FALSE;
+    if (!RegNotifyChangeKeyValue( tz_key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET |
+                                  REG_NOTIFY_THREAD_AGNOSTIC, tzinfo_for_year_changed, TRUE ))
+        return TRUE;
+
+    NtClose( tzinfo_for_year_changed );
+    tzinfo_for_year_changed = NULL;
+    return FALSE;
+}
+
+static void copy_tzinfo_for_year( TIME_ZONE_INFORMATION *dst, const TIME_ZONE_INFORMATION *src,
+                                 DWORD std_name_size, DWORD dlt_name_size )
+{
+    dst->Bias = src->Bias;
+    dst->StandardBias = src->StandardBias;
+    dst->DaylightBias = src->DaylightBias;
+    dst->StandardDate = src->StandardDate;
+    dst->DaylightDate = src->DaylightDate;
+    memcpy( dst->StandardName, src->StandardName, std_name_size );
+    memcpy( dst->DaylightName, src->DaylightName, dlt_name_size );
+}
+
+static struct tzinfo_for_year_cache_entry *find_tzinfo_for_year( USHORT year, LCID lcid,
+        const DYNAMIC_TIME_ZONE_INFORMATION *dynamic )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(tzinfo_for_year_cache); ++i)
+    {
+        struct tzinfo_for_year_cache_entry *entry = &tzinfo_for_year_cache[i];
+        if (entry->year == year && entry->lcid == lcid &&
+            entry->dlt_disabled == !!dynamic->DynamicDaylightTimeDisabled &&
+            !wcsncmp( entry->key_name, dynamic->TimeZoneKeyName, ARRAY_SIZE(entry->key_name) ))
+            return entry;
+    }
+    return NULL;
+}
+
+static BOOL get_cached_tzinfo_for_year( USHORT year, LCID lcid, const DYNAMIC_TIME_ZONE_INFORMATION *dynamic,
+                                       TIME_ZONE_INFORMATION *info, ULONGLONG *generation )
+{
+    struct tzinfo_for_year_cache_entry *entry = NULL, tmp;
+
+    if (!year) return FALSE;
+    RtlEnterCriticalSection( &tzname_section );
+    if (refresh_tzinfo_for_year_cache())
+    {
+        *generation = tzinfo_for_year_generation;
+        if ((entry = find_tzinfo_for_year( year, lcid, dynamic )))
+        {
+            copy_tzinfo_for_year( info, &entry->info, entry->std_name_size, entry->dlt_name_size );
+            if (entry != tzinfo_for_year_cache)
+            {
+                tmp = *entry;
+                memmove( &tzinfo_for_year_cache[1], tzinfo_for_year_cache,
+                         (entry - tzinfo_for_year_cache) * sizeof(*entry) );
+                tzinfo_for_year_cache[0] = tmp;
+            }
+        }
+    }
+    RtlLeaveCriticalSection( &tzname_section );
+    return !!entry;
+}
+
+static void cache_tzinfo_for_year( USHORT year, LCID lcid, const DYNAMIC_TIME_ZONE_INFORMATION *dynamic,
+                                   const TIME_ZONE_INFORMATION *info, DWORD std_name_size,
+                                   DWORD dlt_name_size, ULONGLONG generation )
+{
+    struct tzinfo_for_year_cache_entry *entry;
+
+    RtlEnterCriticalSection( &tzname_section );
+    if (refresh_tzinfo_for_year_cache() && generation == tzinfo_for_year_generation)
+    {
+        if (!(entry = find_tzinfo_for_year( year, lcid, dynamic )))
+        {
+            memmove( &tzinfo_for_year_cache[1], tzinfo_for_year_cache,
+                     sizeof(tzinfo_for_year_cache) - sizeof(*entry) );
+            entry = &tzinfo_for_year_cache[0];
+            memcpy( entry->key_name, dynamic->TimeZoneKeyName, sizeof(entry->key_name) );
+            entry->lcid = lcid;
+            entry->dlt_disabled = !!dynamic->DynamicDaylightTimeDisabled;
+            entry->year = year;
+        }
+        entry->std_name_size = std_name_size;
+        entry->dlt_name_size = dlt_name_size;
+        copy_tzinfo_for_year( &entry->info, info, std_name_size, dlt_name_size );
+    }
+    RtlLeaveCriticalSection( &tzname_section );
+}
+
 /***********************************************************************
  *	GetTimeZoneInformationForYear   (kernelbase.@)
  */
@@ -6336,7 +6465,9 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformationForYear( USHORT year,
 {
     DYNAMIC_TIME_ZONE_INFORMATION local_info;
     HKEY key = 0, dst_key;
-    DWORD count;
+    DWORD count, std_name_size, dlt_name_size;
+    ULONGLONG generation = 0;
+    LCID lcid;
     LRESULT ret;
     struct
     {
@@ -6355,19 +6486,22 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformationForYear( USHORT year,
         dynamic = &local_info;
     }
 
+    lcid = GetThreadLocale();
+    if (get_cached_tzinfo_for_year( year, lcid, dynamic, info, &generation )) return TRUE;
+
     if ((ret = RegOpenKeyExW( tz_key, dynamic->TimeZoneKeyName, 0, KEY_ALL_ACCESS, &key ))) goto done;
     if (RegLoadMUIStringW( key, L"MUI_Std", info->StandardName,
-                           sizeof(info->StandardName), NULL, 0, system_dir ))
+                           sizeof(info->StandardName), &std_name_size, 0, system_dir ))
     {
-        count = sizeof(info->StandardName);
-        if ((ret = RegQueryValueExW( key, L"Std", NULL, NULL, (BYTE *)info->StandardName, &count )))
+        std_name_size = sizeof(info->StandardName);
+        if ((ret = RegQueryValueExW( key, L"Std", NULL, NULL, (BYTE *)info->StandardName, &std_name_size )))
             goto done;
     }
     if (RegLoadMUIStringW( key, L"MUI_Dlt", info->DaylightName,
-                           sizeof(info->DaylightName), NULL, 0, system_dir ))
+                           sizeof(info->DaylightName), &dlt_name_size, 0, system_dir ))
     {
-        count = sizeof(info->DaylightName);
-        if ((ret = RegQueryValueExW( key, L"Dlt", NULL, NULL, (BYTE *)info->DaylightName, &count )))
+        dlt_name_size = sizeof(info->DaylightName);
+        if ((ret = RegQueryValueExW( key, L"Dlt", NULL, NULL, (BYTE *)info->DaylightName, &dlt_name_size )))
             goto done;
     }
 
@@ -6376,20 +6510,20 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformationForYear( USHORT year,
         !RegOpenKeyExW( key, L"Dynamic DST", 0, KEY_ALL_ACCESS, &dst_key ))
     {
         WCHAR yearW[16];
-        DWORD edge_year, type;
+        DWORD edge_year, type, use_year = year;
 
         count = sizeof(edge_year);
         if (!RegQueryValueExW( dst_key, L"LastEntry", NULL, &type, (BYTE *)&edge_year, &count ) &&
             type == REG_DWORD && count == sizeof(edge_year) && year > edge_year)
-            year = edge_year;
+            use_year = edge_year;
         else
         {
             count = sizeof(edge_year);
             if (!RegQueryValueExW( dst_key, L"FirstEntry", NULL, &type, (BYTE *)&edge_year, &count ) &&
                 type == REG_DWORD && count == sizeof(edge_year) && year < edge_year)
-                year = edge_year;
+                use_year = edge_year;
         }
-        swprintf( yearW, ARRAY_SIZE(yearW), L"%u", year );
+        swprintf( yearW, ARRAY_SIZE(yearW), L"%lu", use_year );
         count = sizeof(data);
         ret = RegQueryValueExW( dst_key, yearW, NULL, NULL, (BYTE *)&data, &count );
         RegCloseKey( dst_key );
@@ -6407,6 +6541,9 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetTimeZoneInformationForYear( USHORT year,
         info->DaylightBias = data.dlt_bias;
         info->StandardDate = data.std_date;
         info->DaylightDate = data.dlt_date;
+        if (generation && count == sizeof(data) && std_name_size <= sizeof(info->StandardName) &&
+            dlt_name_size <= sizeof(info->DaylightName))
+            cache_tzinfo_for_year( year, lcid, dynamic, info, std_name_size, dlt_name_size, generation );
     }
 
 done:
