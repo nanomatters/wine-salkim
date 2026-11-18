@@ -916,6 +916,7 @@ static HRESULT WINAPI test_media_sink_Shutdown(IMFMediaSink *iface)
         sink->stream = NULL;
     }
 
+    todo_wine_if(sink->shutdown)
     ok(!sink->shutdown, "Unexpected call.\n");
     sink->shutdown = TRUE;
     return S_OK;
@@ -999,6 +1000,8 @@ struct test_stream_sink
     IMFMediaEventQueue *event_queue;
     HANDLE marker_event;
     HANDLE sample_event;
+    LONG sample_count;
+    BOOL allow_multiple_samples;
 };
 
 static struct test_stream_sink *impl_from_IMFStreamSink(IMFStreamSink *iface)
@@ -1146,6 +1149,7 @@ DEFINE_EXPECT(test_stream_sink_PlaceMarker);
 
 static HRESULT WINAPI test_stream_sink_ProcessSample(IMFStreamSink *iface, IMFSample *sample)
 {
+    struct test_stream_sink *sink = impl_from_IMFStreamSink(iface);
     HRESULT hr;
 
     if (expect_test_stream_sink_ProcessSample)
@@ -1153,9 +1157,13 @@ static HRESULT WINAPI test_stream_sink_ProcessSample(IMFStreamSink *iface, IMFSa
     else
         hr = E_NOTIMPL;
 
-    CHECK_EXPECT(test_stream_sink_ProcessSample);
+    if (sink->allow_multiple_samples)
+        CHECK_EXPECT2(test_stream_sink_ProcessSample);
+    else
+        CHECK_EXPECT(test_stream_sink_ProcessSample);
     add_object_state(&actual_object_state_record, SINK_PROCESS_SAMPLE);
-    SetEvent(impl_from_IMFStreamSink(iface)->sample_event);
+    InterlockedIncrement(&sink->sample_count);
+    SetEvent(sink->sample_event);
 
     return hr;
 }
@@ -9630,6 +9638,181 @@ static void test_media_session_unused_stream_selection(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
 }
 
+static void test_topology_reuse(void)
+{
+    media_type_desc video_rgb32_desc =
+    {
+        ATTR_GUID(MF_MT_MAJOR_TYPE, MFMediaType_Video),
+        ATTR_GUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32),
+        ATTR_RATIO(MF_MT_FRAME_SIZE, 640, 480),
+    };
+    struct end_of_presentation_clock_sink clock_sink = {{&end_of_presentation_clock_vtbl}};
+    IMFPresentationClock *presentation_clock;
+    IMFClock *clock;
+    IMFTopology *topology, *raw_topology;
+    struct test_stream_sink *stream_sink;
+    struct test_media_sink *media_sink;
+    struct test_handler *handler;
+    IMFAsyncCallback *callback;
+    IMFTopoLoader *topo_loader;
+    IMFMediaType *output_type;
+    IMFMediaSession *session;
+    LONG samples_count = 0;
+    IMFMediaSource *source;
+    PROPVARIANT propvar;
+    HRESULT hr;
+
+    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    ok(hr == S_OK, "Failed to start up, hr %#lx.\n", hr);
+
+    source = create_test_source(TRUE);
+
+    hr = MFCreateMediaType(&output_type);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    init_media_type(output_type, video_rgb32_desc, -1);
+
+    handler = create_test_handler();
+    handler->media_types_count = 1;
+    handler->media_types = &output_type;
+    IMFMediaType_AddRef((handler->current_type = output_type));
+    media_sink = create_test_media_sink(&handler->IMFMediaTypeHandler_iface);
+    IMFMediaTypeHandler_Release(&handler->IMFMediaTypeHandler_iface);
+    media_sink->characteristics = MEDIASINK_FIXED_STREAMS;
+    stream_sink = impl_from_IMFStreamSink(media_sink->stream);
+    clock_sink.stream = media_sink->stream;
+
+    raw_topology = create_test_topology_unk(source, (IUnknown *)stream_sink, NULL, NULL);
+    hr = MFCreateTopoLoader(&topo_loader);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFTopoLoader_Load(topo_loader, raw_topology, &topology, NULL);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IMFTopology_Release(raw_topology);
+    IMFTopoLoader_Release(topo_loader);
+    if (FAILED(hr))
+    {
+        IMFMediaSource_Shutdown(source);
+        goto cleanup;
+    }
+
+    hr = MFCreateMediaSession(NULL, &session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaSession_SetTopology(session, 0, topology);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    callback = create_test_callback(TRUE);
+    PropVariantInit(&propvar);
+    hr = wait_media_event_until_blocking(session, callback, MESessionTopologySet, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+
+    hr = IMFMediaSession_GetClock(session, &clock);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFClock_QueryInterface(clock, &IID_IMFPresentationClock, (void **)&presentation_clock);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IMFClock_Release(clock);
+    hr = IMFPresentationClock_AddClockStateSink(presentation_clock, &clock_sink.IMFClockStateSink_iface);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    SET_EXPECT(test_media_sink_GetPresentationClock);
+    SET_EXPECT(test_media_sink_SetPresentationClock);
+    SET_EXPECT(test_media_sink_GetStreamSinkCount);
+    stream_sink->allow_multiple_samples = TRUE;
+    SET_EXPECT(test_stream_sink_ProcessSample);
+
+    propvar.vt = VT_EMPTY;
+    hr = IMFMediaSession_Start(session, &GUID_NULL, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionStarted, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+    if (hr != S_OK) goto shutdown;
+
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+
+    while ((samples_count = InterlockedCompareExchange(&stream_sink->sample_count, 0, 0)) < 2)
+    {
+        hr = WaitForSingleObject(stream_sink->sample_event, 1000);
+        ok(hr == WAIT_OBJECT_0, "Unexpected hr %#lx.\n", hr);
+        if (hr != WAIT_OBJECT_0) break;
+    }
+    ok(samples_count == 2, "Unexpected samples count %ld.\n", samples_count);
+    CLEAR_CALLED(test_stream_sink_ProcessSample);
+
+    SET_EXPECT(test_stream_sink_Flush);
+    hr = IMFMediaSession_Stop(session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionStopped, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IMFMediaSession_SetTopology(session, MFSESSION_SETTOPOLOGY_IMMEDIATE, topology);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionTopologySet, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+
+    InterlockedExchange(&stream_sink->sample_count, 0);
+
+    SET_EXPECT(test_media_sink_GetPresentationClock);
+    SET_EXPECT(test_media_sink_SetPresentationClock);
+    SET_EXPECT(test_media_sink_GetStreamSinkCount);
+    SET_EXPECT(test_stream_sink_ProcessSample);
+    SET_EXPECT(test_stream_sink_PlaceMarker);
+
+    /* Request samples before starting. Reusing the topology means the sink may still be subscribed to events. */
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+
+    propvar.vt = VT_I8;
+    propvar.hVal.QuadPart = 0;
+    hr = IMFMediaSession_Start(session, &GUID_NULL, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionStarted, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    PropVariantClear(&propvar);
+    if (hr != S_OK) goto shutdown;
+
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+    IMFStreamSink_QueueEvent(&stream_sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
+
+    samples_count = 0;
+    while ((samples_count = InterlockedCompareExchange(&stream_sink->sample_count, 0, 0)) < 4)
+    {
+        SET_EXPECT(test_media_sink_GetStreamSinkCount);
+        hr = WaitForSingleObject(stream_sink->sample_event, 1000);
+        ok(hr == WAIT_OBJECT_0, "Unexpected hr %#lx.\n", hr);
+        if (hr != WAIT_OBJECT_0) break;
+    }
+    ok(samples_count == 4, "Unexpected samples count %ld.\n", samples_count);
+    CLEAR_CALLED(test_stream_sink_ProcessSample);
+
+    SET_EXPECT(test_stream_sink_Flush);
+    hr = IMFMediaSession_Close(session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = wait_media_event_until_blocking(session, callback, MESessionClosed, 1000, &propvar);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+shutdown:
+    hr = IMFPresentationClock_RemoveClockStateSink(presentation_clock, &clock_sink.IMFClockStateSink_iface);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IMFPresentationClock_Release(presentation_clock);
+    hr = IMFMediaSource_Shutdown(source);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IMFMediaSession_Shutdown(session);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    IMFAsyncCallback_Release(callback);
+    IMFMediaSession_Release(session);
+    IMFTopology_Release(topology);
+cleanup:
+    IMFMediaSink_Release(&media_sink->IMFMediaSink_iface);
+    IMFMediaType_Release(output_type);
+    IMFMediaSource_Release(source);
+
+    hr = MFShutdown();
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+}
+
 START_TEST(mf)
 {
     init_functions();
@@ -9673,4 +9856,5 @@ START_TEST(mf)
     test_media_session_sink_shutdown();
     test_media_session_unused_stream_selection();
     test_async_transform();
+    test_topology_reuse();
 }
