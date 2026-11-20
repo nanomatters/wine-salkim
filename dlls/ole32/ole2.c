@@ -625,29 +625,40 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
   HANDLE map;
   IStream *stream;
   HRESULT hr;
+  DWORD tid, pid;
 
   TRACE("(%p)\n", hwnd);
 
-  if (!IsWindow(hwnd))
+  if (!(tid = GetWindowThreadProcessId(hwnd, &pid)))
   {
     ERR("invalid hwnd %p\n", hwnd);
     return DRAGDROP_E_INVALIDHWND;
   }
 
   /* no registration data */
-  if (!is_droptarget(hwnd) || !(map = get_droptarget_handle(hwnd)))
+  if (!is_droptarget(hwnd))
     return DRAGDROP_E_NOTREGISTERED;
+  if (pid != GetCurrentProcessId())
+    return RPC_E_WRONG_THREAD;
+  if (!(map = RemovePropW(hwnd, prop_marshalleddroptarget)))
+    return DRAGDROP_E_NOTREGISTERED;
+  RemovePropW(hwnd, prop_oledroptarget);
 
-  hr = create_stream_from_map(map, &stream);
-  if(SUCCEEDED(hr))
+  if (tid == GetCurrentThreadId())
   {
-      CoReleaseMarshalData(stream);
-      IStream_Release(stream);
+      hr = create_stream_from_map(map, &stream);
+      if(SUCCEEDED(hr))
+      {
+          CoReleaseMarshalData(stream);
+          IStream_Release(stream);
+      }
+  }
+  else
+  {
+      WARN("Wrong thread.\n");
+      hr = RPC_E_WRONG_THREAD;
   }
   CloseHandle(map);
-
-  RemovePropW(hwnd, prop_oledroptarget);
-  RemovePropW(hwnd, prop_marshalleddroptarget);
 
   return hr;
 }
