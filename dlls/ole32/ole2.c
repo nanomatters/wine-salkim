@@ -276,7 +276,7 @@ static inline HANDLE get_droptarget_handle(HWND hwnd)
  */
 static inline BOOL is_droptarget(HWND hwnd)
 {
-    return get_droptarget_handle(hwnd) != 0;
+    return GetPropW(hwnd, prop_oledroptarget) != 0;
 }
 
 /*************************************************************
@@ -593,10 +593,18 @@ HRESULT WINAPI RegisterDragDrop(HWND hwnd, LPDROPTARGET pDropTarget)
     hr = create_map_from_stream(stream, &map);
     if(SUCCEEDED(hr))
     {
-      SetPropW(hwnd, prop_oledroptarget, pDropTarget);
-      SetPropW(hwnd, prop_marshalleddroptarget, map);
+      HANDLE stale_map = RemovePropW(hwnd, prop_marshalleddroptarget);
+      if (stale_map) CloseHandle(stale_map);
+
+      if (!SetPropW(hwnd, prop_marshalleddroptarget, map) ||
+          !SetPropW(hwnd, prop_oledroptarget, pDropTarget))
+      {
+        hr = E_OUTOFMEMORY;
+        RemovePropW(hwnd, prop_marshalleddroptarget);
+        CloseHandle(map);
+      }
     }
-    else
+    if (FAILED(hr))
     {
       LARGE_INTEGER zero;
       zero.QuadPart = 0;
@@ -627,7 +635,7 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
   }
 
   /* no registration data */
-  if (!(map = get_droptarget_handle(hwnd)))
+  if (!is_droptarget(hwnd) || !(map = get_droptarget_handle(hwnd)))
     return DRAGDROP_E_NOTREGISTERED;
 
   hr = create_stream_from_map(map, &stream);

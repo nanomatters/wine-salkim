@@ -613,7 +613,9 @@ static ATOM register_dummy_class(void)
 
 static void test_Register_Revoke(void)
 {
-    HANDLE prop;
+    HANDLE prop, stale_map;
+    DWORD flags;
+    BOOL ret;
     HRESULT hr;
     HWND hwnd;
 
@@ -663,8 +665,8 @@ static void test_Register_Revoke(void)
 
     RemovePropA(hwnd, "OleDropTargetInterface");
     hr = RegisterDragDrop(hwnd, &DropTarget);
-    todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
-    todo_wine ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
+    ok(hr == S_OK, "got %#lx.\n", hr);
+    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
 
     SetPropA(hwnd, "OleDropTargetInterface", (void *)0xdeadbeef);
     hr = RevokeDragDrop(hwnd);
@@ -676,15 +678,21 @@ static void test_Register_Revoke(void)
     ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
     RemovePropA(hwnd, "OleDropTargetInterface");
     hr = RevokeDragDrop(hwnd);
-    todo_wine ok(hr == DRAGDROP_E_NOTREGISTERED, "got %#lx.\n", hr);
-    todo_wine ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
+    ok(hr == DRAGDROP_E_NOTREGISTERED, "got %#lx.\n", hr);
+    ok(droptarget_refs == 1, "got %d.\n", droptarget_refs);
 
     OleUninitialize();
     ok(!droptarget_refs, "got %d.\n", droptarget_refs);
 
     OleInitialize(NULL);
+    stale_map = GetPropA(hwnd, "WineMarshalledDropTarget");
     hr = RegisterDragDrop(hwnd, &DropTarget);
     ok(hr == S_OK, "got %#lx.\n", hr);
+    if (winetest_platform_is_wine && stale_map)
+    {
+        ret = GetHandleInformation(stale_map, &flags);
+        ok(!ret, "Stale mapping handle %p was left open.\n", stale_map);
+    }
     DestroyWindow(hwnd);
 
     hr = RevokeDragDrop(hwnd);
