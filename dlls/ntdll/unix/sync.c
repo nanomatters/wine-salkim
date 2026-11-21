@@ -2647,6 +2647,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         return status;
     }
 
+    if (timeout && !timeout->QuadPart) return NtYieldExecution();
+
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
         for (;;) select( 0, NULL, NULL, NULL, NULL );
@@ -2661,11 +2663,6 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             NtQuerySystemTime( &now );
             when = now.QuadPart - when;
         }
-
-        /* Note that we yield after establishing the desired timeout, but
-           we only care about the result of the yield for zero timeouts */
-        status = NtYieldExecution();
-        if (!when) return status;
 
         for (;;)
         {
