@@ -2239,10 +2239,13 @@ AC_CHECK_FUNCS(\
 )
 CFLAGS="$ac_save_CFLAGS"
 
-dnl Check for clock_gettime which may be in -lrt
+dnl Check for clock functions which may be in -lrt
 ac_save_LIBS=$LIBS
 AC_SEARCH_LIBS(clock_gettime, rt,
                [AC_DEFINE(HAVE_CLOCK_GETTIME, 1, [Define to 1 if you have the 'clock_gettime' function.])
+                test "$ac_res" = "none required" || AC_SUBST(RT_LIBS,"$ac_res")])
+AC_SEARCH_LIBS(clock_nanosleep, rt,
+               [AC_DEFINE(HAVE_CLOCK_NANOSLEEP, 1, [Define to 1 if you have the 'clock_nanosleep' function.])
                 test "$ac_res" = "none required" || AC_SUBST(RT_LIBS,"$ac_res")])
 LIBS=$ac_save_LIBS
 

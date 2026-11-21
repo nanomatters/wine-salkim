@@ -2624,16 +2624,83 @@ NTSTATUS WINAPI NtYieldExecution(void)
 }
 
 
+static BOOL get_monotonic_sleep_ticks( ULONGLONG *ticks )
+{
+#ifdef HAVE_CLOCK_NANOSLEEP
+    struct timespec ts;
+
+    /* The deadline passed to clock_nanosleep must use CLOCK_MONOTONIC, even
+     * when the performance counter uses CLOCK_MONOTONIC_RAW. */
+    if (clock_gettime( CLOCK_MONOTONIC, &ts ) == -1) return FALSE;
+    *ticks = (ULONGLONG)ts.tv_sec * TICKSPERSEC + (ts.tv_nsec + 99) / 100;
+#else
+    *ticks = monotonic_counter();
+#endif
+    return TRUE;
+}
+
+static NTSTATUS sleep_for_timeout( LONGLONG timeout )
+{
+    ULONGLONG now, end;
+    struct timespec ts;
+
+    if (timeout < 0)
+    {
+        if (!get_monotonic_sleep_ticks( &now )) return errno_to_status( errno );
+        end = now - timeout;
+    }
+    else
+    {
+        if ((ULONGLONG)timeout <= ticks_from_time_t( 0 )) return STATUS_SUCCESS;
+        end = timeout - ticks_from_time_t( 0 );
+    }
+
+#ifdef HAVE_CLOCK_NANOSLEEP
+    /* Long waits can exceed the range of a 32-bit time_t. */
+    ts.tv_sec = end / TICKSPERSEC;
+    ts.tv_nsec = end % TICKSPERSEC * 100;
+    if ((ULONGLONG)ts.tv_sec == end / TICKSPERSEC)
+    {
+        clockid_t clock = timeout < 0 ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+        int ret;
+
+        do ret = clock_nanosleep( clock, TIMER_ABSTIME, &ts, NULL ); while (ret == EINTR);
+        if (!ret) return STATUS_SUCCESS;
+    }
+#endif
+
+    /* The server keeps absolute timeouts on its wall-clock timer list. */
+    if (timeout > 0)
+    {
+        unsigned int status = server_select( NULL, 0, SELECT_INTERRUPTIBLE, timeout, NULL, NULL );
+        return status == STATUS_TIMEOUT ? STATUS_SUCCESS : status;
+    }
+
+    for (;;)
+    {
+        ULONGLONG left;
+
+        if (!get_monotonic_sleep_ticks( &now )) return errno_to_status( errno );
+        if (now >= end) break;
+        left = end - now;
+        ts.tv_sec = min( left / TICKSPERSEC, INT_MAX );
+        ts.tv_nsec = left % TICKSPERSEC * 100;
+        if (nanosleep( &ts, NULL ) == -1 && errno != EINTR) return errno_to_status( errno );
+    }
+    return STATUS_SUCCESS;
+}
+
+
 /******************************************************************
  *		NtDelayExecution (NTDLL.@)
  */
 NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
-    unsigned int status = STATUS_SUCCESS;
-
     /* if alertable, we need to query the server */
     if (alertable)
     {
+        unsigned int status;
+
         if (do_fsync())
         {
             NTSTATUS ret = fsync_wait_objects( 0, NULL, TRUE, TRUE, timeout );
@@ -2647,35 +2714,13 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         return status;
     }
 
-    if (timeout && !timeout->QuadPart) return NtYieldExecution();
-
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
         for (;;) select( 0, NULL, NULL, NULL, NULL );
     }
-    else
-    {
-        LARGE_INTEGER now;
-        timeout_t when, diff;
 
-        if ((when = timeout->QuadPart) < 0)
-        {
-            NtQuerySystemTime( &now );
-            when = now.QuadPart - when;
-        }
-
-        for (;;)
-        {
-            struct timeval tv;
-            NtQuerySystemTime( &now );
-            diff = (when - now.QuadPart + 9) / 10;
-            if (diff <= 0) break;
-            tv.tv_sec  = diff / 1000000;
-            tv.tv_usec = diff % 1000000;
-            if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
-        }
-    }
-    return STATUS_SUCCESS;
+    if (!timeout->QuadPart) return NtYieldExecution();
+    return sleep_for_timeout( timeout->QuadPart );
 }
 
 

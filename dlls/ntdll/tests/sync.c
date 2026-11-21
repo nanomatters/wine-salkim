@@ -1130,7 +1130,7 @@ static void test_delayexecution(void)
         { TRUE,  -10000, TRUE,  "alertable sleep with APC" },
     };
     unsigned int i;
-    LARGE_INTEGER timeout;
+    LARGE_INTEGER timeout, now;
     ULONG apc_count;
     NTSTATUS status;
     DWORD ret;
@@ -1195,6 +1195,18 @@ static void test_delayexecution(void)
 
         winetest_pop_context();
     }
+
+    timeout.QuadPart = 1; /* already expired, before the Unix epoch */
+    status = pNtDelayExecution( FALSE, &timeout );
+    ok( status == STATUS_SUCCESS, "got status %#lx.\n", status );
+
+    pNtQuerySystemTime( &timeout );
+    timeout.QuadPart += 30 * 10000;
+    status = pNtDelayExecution( FALSE, &timeout );
+    pNtQuerySystemTime( &now );
+    ok( status == STATUS_SUCCESS, "got status %#lx.\n", status );
+    ok( now.QuadPart >= timeout.QuadPart, "returned %s ticks before the deadline.\n",
+        wine_dbgstr_longlong( timeout.QuadPart - now.QuadPart ) );
 }
 
 static jmp_buf call_exception_jmpbuf;
