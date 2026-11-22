@@ -7478,6 +7478,8 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
         len += lstrlenW( features );
     else
         len += ARRAY_SIZE( L"ALL" );
+    if (package->ProductCode)
+        len += ARRAY_SIZE( L" UPGRADINGPRODUCTCODE=" ) + lstrlenW( package->ProductCode );
 
     if (!(cmd = malloc( len * sizeof(WCHAR) )))
     {
@@ -7485,7 +7487,9 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
         free( features );
         return ERROR_OUTOFMEMORY;
     }
-    swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s", product, features ? features : L"ALL" );
+    swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s%s%s", product, features ? features : L"ALL",
+              package->ProductCode ? L" UPGRADINGPRODUCTCODE=" : L"",
+              package->ProductCode ? package->ProductCode : L"" );
     free( product );
     free( features );
 

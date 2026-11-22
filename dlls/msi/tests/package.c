@@ -3696,6 +3696,10 @@ static void test_states(void)
     r = MsiOpenDatabaseA(msifile2, (const char*)MSIDBOPEN_DIRECT, &hdb);
     ok(r == ERROR_SUCCESS, "failed to open database: %d\n", r);
     update_ProductVersion_property( hdb, "1.1.2" );
+    create_launchcondition_table( hdb );
+    add_launchcondition_entry( hdb, "'NOT REMOVE OR UPGRADINGPRODUCTCODE = \"{333DB27A-C25E-4EBC-9BEC-0F49546C19A6}\"', "
+                                    "'Expected the upgrading product code'" );
+    add_install_execute_sequence_entry( hdb, "'LaunchConditions', '', '1100'" );
     r = MsiDatabaseCommit(hdb);
     ok(r == ERROR_SUCCESS, "MsiDatabaseCommit failed: %d\n", r);
     MsiCloseHandle(hdb);
@@ -3717,6 +3721,9 @@ static void test_states(void)
     /* major upgrade test */
     r = MsiOpenDatabaseA(msifile2, (const char*)MSIDBOPEN_DIRECT, &hdb);
     ok(r == ERROR_SUCCESS, "failed to open database: %d\n", r);
+    r = run_query( hdb, 0, "DELETE FROM `LaunchCondition`" );
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    add_launchcondition_entry( hdb, "'NOT UPGRADINGPRODUCTCODE', 'Unexpected upgrading product code'" );
     add_install_execute_sequence_entry( hdb, "'FindRelatedProducts', '', '100'" );
     add_install_execute_sequence_entry( hdb, "'RemoveExistingProducts', '', '1401'" );
     create_upgrade_table( hdb );
