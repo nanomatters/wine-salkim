@@ -7531,6 +7531,8 @@ static UINT ACTION_RemoveExistingProducts( MSIPACKAGE *package )
     MSIQUERY *view;
     UINT r;
 
+    if (msi_get_property_int( package->db, L"Installed", 0 )) return ERROR_SUCCESS;
+
     r = MSI_DatabaseOpenViewW( package->db, L"SELECT * FROM `Upgrade`", &view );
     if (r == ERROR_SUCCESS)
     {

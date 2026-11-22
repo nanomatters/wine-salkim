@@ -3795,8 +3795,20 @@ static void test_states(void)
     ok(!strcmp(value, "1.1.3"), "ProductVersion = %s\n", value);
     MsiCloseHandle(hprod);
 
-    /* uninstall the product */
-    r = MsiInstallProductA(msifile2, "REMOVE=ALL");
+    /* Maintenance and uninstall ignore the upgrade list, even when supplied explicitly. */
+    r = MsiInstallProductA(msifile3, "");
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    r = MsiInstallProductA(msifile2, "REINSTALL=ALL "
+                           "OLDERVERSIONBEINGUPGRADED={148D5C2F-BA79-44F0-A620-8942DA9F4263}");
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    state = MsiQueryProductStateA("{148D5C2F-BA79-44F0-A620-8942DA9F4263}");
+    ok(state == INSTALLSTATE_DEFAULT, "got %d\n", state);
+    r = MsiInstallProductA(msifile2, "REMOVE=ALL "
+                           "OLDERVERSIONBEINGUPGRADED={148D5C2F-BA79-44F0-A620-8942DA9F4263}");
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    state = MsiQueryProductStateA("{148D5C2F-BA79-44F0-A620-8942DA9F4263}");
+    ok(state == INSTALLSTATE_DEFAULT, "got %d\n", state);
+    r = MsiInstallProductA(msifile3, "REMOVE=ALL");
     ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %d\n", r);
 
     DeleteFileA(msifile);
