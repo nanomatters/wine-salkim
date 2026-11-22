@@ -56,22 +56,13 @@ static BOOL check_language(DWORD lang1, LPCWSTR lang2, DWORD attributes)
 
 static BOOL find_product( const WCHAR *list, const WCHAR *product )
 {
-    const WCHAR *p = list, *q;
+    size_t len = wcslen( product );
 
-    if (!list) return FALSE;
-    for (;;)
+    while (list)
     {
-        while (*p && *p != '{') p++;
-        if (*p != '{') return FALSE;
-        q = p;
-        while (*q && *q != '}') q++;
-        if (*q != '}') return FALSE;
-        q++;
-        if (q - p < lstrlenW( product )) return FALSE;
-        if (!memcmp( p, product, (q - p) * sizeof(WCHAR) )) return TRUE;
-        p = q + 1;
-        while (*p && *p != ';') p++;
-        if (*p != ';') break;
+        if (!wcsnicmp( list, product, len ) && (!list[len] || list[len] == ';')) return TRUE;
+        if (!(list = wcschr( list, ';' ))) break;
+        list++;
     }
 
     return FALSE;
@@ -116,7 +107,7 @@ static UINT ITERATE_FindRelatedProducts(MSIRECORD *rec, LPVOID param)
 {
     MSIPACKAGE *package = param;
     WCHAR product[SQUASHED_GUID_SIZE];
-    DWORD index = 0, attributes = 0, sz = ARRAY_SIZE(product);
+    DWORD index = 0, attributes = 0;
     LPCWSTR upgrade_code;
     HKEY hkey = 0;
     UINT rc = ERROR_SUCCESS;
@@ -133,7 +124,9 @@ static UINT ITERATE_FindRelatedProducts(MSIRECORD *rec, LPVOID param)
 
     while (rc == ERROR_SUCCESS)
     {
-        rc = RegEnumValueW(hkey, index, product, &sz, NULL, NULL, NULL, NULL);
+        DWORD len = ARRAY_SIZE(product);
+
+        rc = RegEnumValueW(hkey, index, product, &len, NULL, NULL, NULL, NULL);
         if (rc == ERROR_SUCCESS)
         {
             WCHAR productid[GUID_SIZE];

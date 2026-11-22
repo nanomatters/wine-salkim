@@ -2927,6 +2927,10 @@ static void test_component_states( UINT line, MSIHANDLE package, const char *com
 
 static void test_states(void)
 {
+    static const char old_products[] =
+        "{7262AC98-EEBD-4364-8CE3-D654F6A425B9};{148D5C2F-BA79-44F0-A620-8942DA9F4263}";
+    static const char reverse_products[] =
+        "{148D5C2F-BA79-44F0-A620-8942DA9F4263};{7262AC98-EEBD-4364-8CE3-D654F6A425B9}";
     static const char msifile2[] = "winetest2-package.msi";
     static const char msifile3[] = "winetest3-package.msi";
     static const char msifile4[] = "winetest4-package.msi";
@@ -3718,6 +3722,17 @@ static void test_states(void)
     ok(!strcmp(value, "1.1.2"), "ProductVersion = %s\n", value);
     MsiCloseHandle(hprod);
 
+    /* Install a second product in the same upgrade family. */
+    r = MsiOpenDatabaseA(msifile3, (const char *)MSIDBOPEN_DIRECT, &hdb);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    update_ProductCode_property( hdb, "{148D5C2F-BA79-44F0-A620-8942DA9F4263}" );
+    set_summary_str(hdb, PID_REVNUMBER, "{7A82E425-6695-47CF-84FD-62C30ECE9D26}");
+    r = MsiDatabaseCommit(hdb);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    MsiCloseHandle(hdb);
+    r = MsiInstallProductA(msifile3, "");
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+
     /* major upgrade test */
     r = MsiOpenDatabaseA(msifile2, (const char*)MSIDBOPEN_DIRECT, &hdb);
     ok(r == ERROR_SUCCESS, "failed to open database: %d\n", r);
@@ -3734,6 +3749,28 @@ static void test_states(void)
     r = MsiDatabaseCommit(hdb);
     ok(r == ERROR_SUCCESS, "MsiDatabaseCommit failed: %d\n", r);
     MsiCloseHandle(hdb);
+
+    r = MsiOpenPackageA(msifile2, &hpkg);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    r = MsiDoActionA(hpkg, "FindRelatedProducts");
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    size = sizeof(value);
+    r = MsiGetPropertyA(hpkg, "OLDERVERSIONBEINGUPGRADED", value, &size);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    ok(!strcmp(value, old_products) || !strcmp(value, reverse_products), "got %s\n", value);
+    MsiCloseHandle(hpkg);
+
+    r = MsiOpenPackageA(msifile2, &hpkg);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    r = MsiSetPropertyA(hpkg, "OLDERVERSIONBEINGUPGRADED", old_products);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    r = MsiDoActionA(hpkg, "FindRelatedProducts");
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    check_prop(hpkg, "OLDERVERSIONBEINGUPGRADED", old_products, 1, 0);
+    MsiCloseHandle(hpkg);
+
+    r = MsiInstallProductA(msifile3, "REMOVE=ALL");
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
 
     r = MsiInstallProductA(msifile2, "");
     ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %d\n", r);
