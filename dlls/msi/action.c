@@ -5080,21 +5080,21 @@ static void remove_product_upgrade_code( MSIPACKAGE *package )
     if (!MSIREG_OpenUpgradeCodesKey( code, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteUpgradeCodesKey( code );
     }
     if (!MSIREG_OpenUserUpgradeCodesKey( code, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteUserUpgradeCodesKey( code );
     }
     if (!MSIREG_OpenClassesUpgradeCodesKey( code, &hkey, FALSE ))
     {
         RegDeleteValueW( hkey, product );
-        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL );
+        res = RegQueryInfoKeyW( hkey, NULL, NULL, NULL, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL );
         RegCloseKey( hkey );
         if (!res && !count) MSIREG_DeleteClassesUpgradeCodesKey( code );
     }

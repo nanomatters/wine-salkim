@@ -1164,12 +1164,15 @@ static const char vp_install_exec_seq_dat[] =
     "UnpublishFeatures\t\t1850\n"
     "InstallFinalize\t\t1900\n";
 
+#define SHC_UPGRADE_CODE "{4F19A3D0-8D6E-4508-A6EB-EFEAA54D0700}"
+
 static const char shc_property_dat[] =
     "Property\tValue\n"
     "s72\tl0\n"
     "Property\tProperty\n"
     "INSTALLLEVEL\t3\n"
     "ProductCode\t{5CD99CD0-69C7-409B-9905-82DD743CC840}\n"
+    "UpgradeCode\t" SHC_UPGRADE_CODE "\n"
     "ProductName\tMSITEST\n"
     "ProductVersion\t1.1.1\n"
     "MSIFASTINSTALL\t1\n";
@@ -1180,6 +1183,7 @@ static const char shc2_property_dat[] =
     "Property\tProperty\n"
     "INSTALLLEVEL\t3\n"
     "ProductCode\t{4CEFADE5-DAFB-4C21-8EF2-4ED4F139F340}\n"
+    "UpgradeCode\t" SHC_UPGRADE_CODE "\n"
     "ProductName\tMSITEST2\n"
     "ProductVersion\t1.1.1\n"
     "MSIFASTINSTALL\t1\n";
@@ -6053,6 +6057,7 @@ static void test_volume_props(void)
 
 static void test_shared_component(void)
 {
+    char product[39];
     UINT r;
 
     if (!is_process_elevated())
@@ -6078,16 +6083,23 @@ static void test_shared_component(void)
     ok(r == ERROR_SUCCESS, "got %u\n", r);
 
     ok(pf_exists("msitest\\sharedcomponent.txt"), "file not installed\n");
+    r = MsiEnumRelatedProductsA(SHC_UPGRADE_CODE, 0, 1, product);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
 
     r = MsiInstallProductA(msifile, "REMOVE=ALL");
     ok(r == ERROR_SUCCESS, "got %u\n", r);
 
     ok(pf_exists("msitest\\sharedcomponent.txt"), "file removed\n");
+    r = MsiEnumRelatedProductsA(SHC_UPGRADE_CODE, 0, 0, product);
+    ok(r == ERROR_SUCCESS, "got %u\n", r);
+    if (!r) ok(!strcmp(product, "{4CEFADE5-DAFB-4C21-8EF2-4ED4F139F340}"), "got %s\n", product);
 
     r = MsiInstallProductA(msifile2, "REMOVE=ALL");
     ok(r == ERROR_SUCCESS, "got %u\n", r);
 
     ok(!pf_exists("msitest\\sharedcomponent.txt"), "file not removed\n");
+    r = MsiEnumRelatedProductsA(SHC_UPGRADE_CODE, 0, 0, product);
+    ok(r == ERROR_NO_MORE_ITEMS, "got %u\n", r);
 
     DeleteFileA("msitest\\sharedcomponent.txt");
     RemoveDirectoryA("msitest");
