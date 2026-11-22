@@ -3727,11 +3727,22 @@ static void test_states(void)
     ok(r == ERROR_SUCCESS, "got %u\n", r);
     update_ProductCode_property( hdb, "{148D5C2F-BA79-44F0-A620-8942DA9F4263}" );
     set_summary_str(hdb, PID_REVNUMBER, "{7A82E425-6695-47CF-84FD-62C30ECE9D26}");
+    add_install_execute_sequence_entry( hdb, "'RemoveExistingProducts', '', '1401'" );
+    create_upgrade_table( hdb );
+    add_upgrade_entry( hdb, "'{3494EEEA-4221-4A66-802E-DED8916BC5C5}', NULL, '1.1.3', NULL, 0, NULL, 'REQUIREDOLD'" );
+    add_upgrade_entry( hdb, "'{3494EEEA-4221-4A66-802E-DED8916BC5C5}', NULL, '1.1.4', NULL, 4, NULL, 'OPTIONALOLD'" );
     r = MsiDatabaseCommit(hdb);
     ok(r == ERROR_SUCCESS, "got %u\n", r);
     MsiCloseHandle(hdb);
-    r = MsiInstallProductA(msifile3, "");
+    /* The old product's launch condition rejects this product as its upgrader. */
+    r = MsiInstallProductA(msifile3, "REQUIREDOLD={7262AC98-EEBD-4364-8CE3-D654F6A425B9}");
+    ok(r == ERROR_INSTALL_FAILURE, "got %u\n", r);
+    state = MsiQueryProductStateA("{148D5C2F-BA79-44F0-A620-8942DA9F4263}");
+    ok(state == INSTALLSTATE_UNKNOWN, "got %d\n", state);
+    r = MsiInstallProductA(msifile3, "OPTIONALOLD={7262AC98-EEBD-4364-8CE3-D654F6A425B9}");
     ok(r == ERROR_SUCCESS, "got %u\n", r);
+    state = MsiQueryProductStateA("{7262AC98-EEBD-4364-8CE3-D654F6A425B9}");
+    ok(state == INSTALLSTATE_DEFAULT, "got %d\n", state);
 
     /* major upgrade test */
     r = MsiOpenDatabaseA(msifile2, (const char*)MSIDBOPEN_DIRECT, &hdb);

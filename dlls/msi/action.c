@@ -7478,20 +7478,22 @@ static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, 
     }
     free( cmd );
     CloseHandle( info.hThread );
-    WaitForSingleObject( info.hProcess, INFINITE );
+    if (WaitForSingleObject( info.hProcess, INFINITE ) == WAIT_FAILED || !GetExitCodeProcess( info.hProcess, &r ))
+        r = GetLastError();
     CloseHandle( info.hProcess );
-    return ERROR_SUCCESS;
+    return r;
 }
 
 static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
 {
     MSIPACKAGE *package = param;
     const WCHAR *remove = MSI_RecordGetString( rec, 6 );
+    int attrs = MSI_RecordGetInteger( rec, 5 );
     WCHAR *products, *product, *next, *features = NULL;
     UINT r = ERROR_SUCCESS;
     GUID guid;
 
-    if (MSI_RecordGetInteger( rec, 5 ) & msidbUpgradeAttributesOnlyDetect) return ERROR_SUCCESS;
+    if (attrs & msidbUpgradeAttributesOnlyDetect) return ERROR_SUCCESS;
     if (!(products = msi_dup_property( package->db, MSI_RecordGetString( rec, 7 ) ))) return ERROR_SUCCESS;
     if (remove)
     {
@@ -7505,7 +7507,18 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
         if ((next = wcschr( product, ';' ))) *next++ = 0;
         if (*product != '{' || FAILED(CLSIDFromString( product, &guid ))) continue;
         r = remove_existing_product( package, product, features ? features : L"ALL" );
-        if (r != ERROR_SUCCESS) break;
+        if (r == ERROR_SUCCESS_REBOOT_REQUIRED || r == ERROR_SUCCESS_REBOOT_INITIATED)
+            package->need_reboot_at_end = 1;
+        else if (r != ERROR_SUCCESS)
+        {
+            WARN( "Failed to remove product %s: %u\n", debugstr_w(product), r );
+            if (!(attrs & msidbUpgradeAttributesIgnoreRemoveFailure))
+            {
+                r = ERROR_INSTALL_FAILURE;
+                break;
+            }
+        }
+        r = ERROR_SUCCESS;
     }
 done:
     free( features );
