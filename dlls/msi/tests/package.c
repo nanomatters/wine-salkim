@@ -3769,14 +3769,13 @@ static void test_states(void)
     check_prop(hpkg, "OLDERVERSIONBEINGUPGRADED", old_products, 1, 0);
     MsiCloseHandle(hpkg);
 
-    r = MsiInstallProductA(msifile3, "REMOVE=ALL");
-    ok(r == ERROR_SUCCESS, "got %u\n", r);
-
     r = MsiInstallProductA(msifile2, "");
     ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %d\n", r);
 
     r = MsiOpenProductA("{7262AC98-EEBD-4364-8CE3-D654F6A425B9}", &hprod);
     ok(r == ERROR_UNKNOWN_PRODUCT, "Expected ERROR_UNKNOWN_PRODUCT, got %d\n", r);
+    r = MsiOpenProductA("{148D5C2F-BA79-44F0-A620-8942DA9F4263}", &hprod);
+    ok(r == ERROR_UNKNOWN_PRODUCT, "got %u\n", r);
     r = MsiOpenProductA("{333DB27A-C25E-4EBC-9BEC-0F49546C19A6}", &hprod);
     ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %d\n", r);
     size = MAX_PATH;

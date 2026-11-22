@@ -7457,51 +7457,60 @@ static UINT ACTION_SetODBCFolders( MSIPACKAGE *package )
     return ERROR_SUCCESS;
 }
 
-static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
+static UINT remove_existing_product( MSIPACKAGE *package, const WCHAR *product, const WCHAR *features )
 {
-    MSIPACKAGE *package = param;
-    const WCHAR *property = MSI_RecordGetString( rec, 7 );
-    int attrs = MSI_RecordGetInteger( rec, 5 );
-    UINT len = ARRAY_SIZE( L"msiexec /qn /i %s REMOVE=%s" );
-    WCHAR *product, *features, *cmd;
-    STARTUPINFOW si;
+    static const WCHAR fmt[] = L"msiexec /qn /i %s REMOVE=%s%s%s";
+    const WCHAR *prop = package->ProductCode ? L" UPGRADINGPRODUCTCODE=" : L"";
+    const WCHAR *code = package->ProductCode ? package->ProductCode : L"";
+    size_t len = ARRAY_SIZE(fmt) + wcslen( product ) + wcslen( features ) + wcslen( prop ) + wcslen( code );
+    STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION info;
-    BOOL ret;
+    WCHAR *cmd;
+    DWORD r;
 
-    if (attrs & msidbUpgradeAttributesOnlyDetect) return ERROR_SUCCESS;
-    if (!(product = msi_dup_property( package->db, property ))) return ERROR_SUCCESS;
-
-    deformat_string( package, MSI_RecordGetString( rec, 6 ), &features );
-
-    len += lstrlenW( product );
-    if (features)
-        len += lstrlenW( features );
-    else
-        len += ARRAY_SIZE( L"ALL" );
-    if (package->ProductCode)
-        len += ARRAY_SIZE( L" UPGRADINGPRODUCTCODE=" ) + lstrlenW( package->ProductCode );
-
-    if (!(cmd = malloc( len * sizeof(WCHAR) )))
+    if (!(cmd = malloc( len * sizeof(*cmd) ))) return ERROR_OUTOFMEMORY;
+    swprintf( cmd, len, fmt, product, features, prop, code );
+    if (!CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info ))
     {
-        free( product );
-        free( features );
-        return ERROR_OUTOFMEMORY;
+        r = GetLastError();
+        free( cmd );
+        return r;
     }
-    swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s%s%s", product, features ? features : L"ALL",
-              package->ProductCode ? L" UPGRADINGPRODUCTCODE=" : L"",
-              package->ProductCode ? package->ProductCode : L"" );
-    free( product );
-    free( features );
-
-    memset( &si, 0, sizeof(STARTUPINFOW) );
-    ret = CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info );
     free( cmd );
-    if (!ret) return GetLastError();
     CloseHandle( info.hThread );
-
     WaitForSingleObject( info.hProcess, INFINITE );
     CloseHandle( info.hProcess );
     return ERROR_SUCCESS;
+}
+
+static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
+{
+    MSIPACKAGE *package = param;
+    const WCHAR *remove = MSI_RecordGetString( rec, 6 );
+    WCHAR *products, *product, *next, *features = NULL;
+    UINT r = ERROR_SUCCESS;
+    GUID guid;
+
+    if (MSI_RecordGetInteger( rec, 5 ) & msidbUpgradeAttributesOnlyDetect) return ERROR_SUCCESS;
+    if (!(products = msi_dup_property( package->db, MSI_RecordGetString( rec, 7 ) ))) return ERROR_SUCCESS;
+    if (remove)
+    {
+        deformat_string( package, remove, &features );
+        if (!features) r = ERROR_OUTOFMEMORY;
+        if (!features || !*features) goto done;
+    }
+
+    for (product = products; product; product = next)
+    {
+        if ((next = wcschr( product, ';' ))) *next++ = 0;
+        if (*product != '{' || FAILED(CLSIDFromString( product, &guid ))) continue;
+        r = remove_existing_product( package, product, features ? features : L"ALL" );
+        if (r != ERROR_SUCCESS) break;
+    }
+done:
+    free( features );
+    free( products );
+    return r;
 }
 
 static UINT ACTION_RemoveExistingProducts( MSIPACKAGE *package )
