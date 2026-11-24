@@ -5526,7 +5526,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     /* DOOM Eternal and DOOM: The Dark Ages rely on an extra image to continue
      * acquiring while an earlier image is still pending presentation. Request
      * one when the application asks for exactly the surface minimum. */
-    if (capabilities.minImageCount < UINT32_MAX &&
+    if (capabilities.minImageCount == 2 &&
         create_info_host.minImageCount == capabilities.minImageCount &&
         (!capabilities.maxImageCount || capabilities.minImageCount < capabilities.maxImageCount))
     {
