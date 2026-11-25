@@ -64,7 +64,7 @@ from enum import Enum
 LOGGER = logging.Logger("vulkan")
 LOGGER.addHandler(logging.StreamHandler())
 
-VK_XML_VERSION = "1.4.363"
+VK_XML_VERSION = "1.4.369"
 WINE_VK_VERSION = (1, 4)
 
 # Filenames to create.
@@ -102,6 +102,7 @@ UNSUPPORTED_EXTENSIONS = [
     "VK_KHR_video_maintenance2", # Inline decode parameters still need WoW64 verification.
     "VK_NV_external_memory_rdma", # Needs shared resources work.
     "VK_NV_external_compute_queue", # Has a new dispatchable handle
+    "VK_NV_internal_handle", # Questionable use case across wine boundary
     "VK_NV_private_data_base_handle", # Questionable use case across wine boundary
 
     # Extensions for other platforms
