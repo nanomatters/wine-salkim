@@ -1718,7 +1718,7 @@ static WORD get_window_word( HWND hwnd, INT offset )
     return get_window_long_size( hwnd, offset, sizeof(WORD), TRUE );
 }
 
-UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits )
+static UINT set_window_style_bits_internal( HWND hwnd, UINT set_bits, UINT clear_bits, BOOL suspend_redraw )
 {
     BOOL ok, made_visible = FALSE;
     STYLESTRUCT style;
@@ -1754,6 +1754,10 @@ UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits )
     if (ok && ((style.styleOld ^ style.styleNew) & WS_VISIBLE))
     {
         made_visible = (style.styleNew & WS_VISIBLE) != 0;
+        win->flags &= ~WIN_KEEP_SURFACE;
+        if (suspend_redraw && win->surface && win->surface != &dummy_surface &&
+            win->parent == get_desktop_window() && !(win->dwExStyle & WS_EX_LAYERED))
+            win->flags |= WIN_KEEP_SURFACE;
         invalidate_dce( win, NULL );
     }
     release_win_ptr( win );
@@ -1764,6 +1768,17 @@ UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits )
     if (made_visible) update_window_state( hwnd );
 
     return style.styleOld;
+}
+
+UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits )
+{
+    return set_window_style_bits_internal( hwnd, set_bits, clear_bits, FALSE );
+}
+
+void set_window_redraw( HWND hwnd, BOOL enable )
+{
+    if (!enable) NtUserRedrawWindow( hwnd, NULL, 0, RDW_ALLCHILDREN | RDW_VALIDATE );
+    set_window_style_bits_internal( hwnd, enable ? WS_VISIBLE : 0, enable ? 0 : WS_VISIBLE, !enable );
 }
 
 /**********************************************************************
@@ -1950,6 +1965,7 @@ LONG_PTR set_window_long( HWND hwnd, INT offset, UINT size, LONG_PTR newval, BOO
             switch (offset)
             {
             case GWL_STYLE:
+                if ((win->dwStyle ^ newval) & WS_VISIBLE) win->flags &= ~WIN_KEEP_SURFACE;
                 win->dwStyle = newval;
                 win->dwExStyle = fix_exstyle(win->dwStyle, win->dwExStyle);
                 retval = reply->old_info;
@@ -2646,7 +2662,8 @@ static BOOL get_surface_rect( const RECT *visible_rect, RECT *surface_rect )
     return TRUE;
 }
 
-static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, struct window_surface **surface )
+static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, struct window_surface **surface,
+                                        BOOL *redraw_suspended )
 {
     struct window_surface *previous;
     WND *win;
@@ -2655,6 +2672,7 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
 
     if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
 
+    *redraw_suspended = (win->flags & WIN_KEEP_SURFACE) && !win->clip_clients;
     if ((previous = win->surface) && EqualRect( &previous->rect, surface_rect ))
     {
         window_surface_add_ref( (*surface = previous) );
@@ -2695,6 +2713,7 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
                                                   struct window_rects *rects, RECT *surface_rect )
 {
     BOOL shaped, needs_surface, create_opaque, is_layered, is_child;
+    BOOL keep_surface = FALSE, redraw_suspended;
     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
     struct window_surface *new_surface;
     struct window_rects monitor_rects;
@@ -2726,13 +2745,17 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     else if (is_child) needs_surface = (ex_style & WS_EX_LAYERED) || NtUserGetWindowCloaked( hwnd );
     else if (swp_flags & SWP_HIDEWINDOW) needs_surface = FALSE;
     else if (swp_flags & SWP_SHOWWINDOW) needs_surface = TRUE;
-    else needs_surface = !!(style & WS_VISIBLE);
+    else
+    {
+        needs_surface = !!(style & WS_VISIBLE);
+        keep_surface = !needs_surface && !(style & WS_MINIMIZE) && !(ex_style & WS_EX_LAYERED) && !create_layered;
+    }
 
     if (is_child) rects->visible = rects->window;
     else rects->visible = get_visible_rect( hwnd, shaped, style, ex_style, rects );
     if (!has_present_rect) presentation_rect = rects->visible;
-    if (!get_surface_rect( &presentation_rect, surface_rect )) needs_surface = FALSE;
-    if (!get_default_window_surface( hwnd, surface_rect, &new_surface )) return NULL;
+    if (!get_surface_rect( &presentation_rect, surface_rect )) needs_surface = keep_surface = FALSE;
+    if (!get_default_window_surface( hwnd, surface_rect, &new_surface, &redraw_suspended )) return NULL;
 
     is_layered = new_surface && new_surface->alpha_mask;
     create_opaque = !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED);
@@ -2744,7 +2767,7 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     }
     else if (!create_opaque && is_layered) create_layered = TRUE;
 
-    if (IsRectEmpty( surface_rect )) needs_surface = FALSE;
+    if (IsRectEmpty( surface_rect )) needs_surface = keep_surface = FALSE;
     else if (create_layered || is_layered) needs_surface = TRUE;
 
     /* At the present time, winewayland requires a toplevel surfaces for its client surfaces */
@@ -2758,6 +2781,14 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
         create_window_surface( hwnd, create_layered, surface_rect, raw_dpi, &new_surface );
     else if (new_surface && new_surface != &dummy_surface)
     {
+        if (keep_surface && redraw_suspended && !IsRectEmpty( &presentation_rect ))
+        {
+            struct window_surface *driver_surface = get_driver_window_surface( new_surface, raw_dpi );
+
+            /* Redraw suspension leaves the previously painted pixels visible. */
+            if (driver_surface && driver_surface != &dummy_surface &&
+                (driver_surface != new_surface || raw_dpi == get_dpi_for_window( hwnd ))) return new_surface;
+        }
         window_surface_release( new_surface );
         /* A child leaving redirection must draw into its parent again. */
         new_surface = is_child ? NULL : &dummy_surface;
@@ -2872,6 +2903,8 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
 
         if ((ret = !wine_server_call( req )))
         {
+            if ((win->flags & WIN_KEEP_SURFACE) && (old_surface != new_surface || (reply->new_style & WS_VISIBLE)))
+                win->flags &= ~WIN_KEEP_SURFACE;
             win->dwStyle      = reply->new_style;
             win->dwExStyle    = reply->new_ex_style;
             win->rects        = *new_rects;
@@ -4690,7 +4723,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     RECT valid_rects[2], surface_rect;
     struct window_surface *surface;
     struct window_rects old_rects, new_rects;
-    UINT orig_flags, context, driver_flags = 0;
+    UINT orig_flags, context, driver_flags = 0, surface_hide;
     HWND stacked_after = NULL;
     BOOL ret = FALSE;
 
@@ -4739,6 +4772,7 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 
     if (!calc_winpos( winpos, &old_rects, &new_rects )) goto done;
 
+    surface_hide = winpos->flags & SWP_HIDEWINDOW;
     /* Fix redundant flags */
     if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y, &stacked_after )) goto done;
 
@@ -4752,7 +4786,9 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
 
     calc_ncsize( winpos, &old_rects, &new_rects, valid_rects, parent_x, parent_y );
 
-    surface = get_window_surface( winpos->hwnd, winpos->flags, FALSE, &new_rects, &surface_rect );
+    /* Surface reuse needs the hide request even when the style is already invisible. */
+    if (winpos->flags & SWP_SHOWWINDOW) surface_hide = 0;
+    surface = get_window_surface( winpos->hwnd, winpos->flags | surface_hide, FALSE, &new_rects, &surface_rect );
     if (stacked_after && stacked_after == winpos->hwndInsertAfter) driver_flags |= WINE_SWP_STACKED_AFTER;
     if (!apply_window_pos( winpos->hwnd, winpos->hwndInsertAfter, winpos->flags, surface,
                            &new_rects, valid_rects, driver_flags ))
