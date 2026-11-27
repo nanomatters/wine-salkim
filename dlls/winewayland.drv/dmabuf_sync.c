@@ -260,17 +260,17 @@ done:
 
 BOOL wayland_syncobj_init(void)
 {
-    struct wayland_dmabuf_feedback *feedback = &process_wayland.dmabuf_default_feedback;
+    dev_t main_device = wayland_dmabuf_get_main_device();
     drmDevicePtr device = NULL;
     const char *node = NULL;
     uint64_t cap;
     int fd = -1;
 
     if (syncobj_ready) return TRUE;
-    if (!process_wayland.wp_linux_drm_syncobj_manager_v1 || !feedback->has_main_device)
+    if (!process_wayland.wp_linux_drm_syncobj_manager_v1 || !main_device)
         return FALSE;
     if (getenv("WINE_WAYLAND_NO_SYNCOBJ")) return FALSE;
-    if (drmGetDeviceFromDevId(feedback->main_device, 0, &device)) return FALSE;
+    if (drmGetDeviceFromDevId(main_device, 0, &device)) return FALSE;
     if (device->available_nodes & (1 << DRM_NODE_RENDER)) node = device->nodes[DRM_NODE_RENDER];
     else if (device->available_nodes & (1 << DRM_NODE_PRIMARY)) node = device->nodes[DRM_NODE_PRIMARY];
     if (node) fd = open(node, O_RDWR | O_CLOEXEC);

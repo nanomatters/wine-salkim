@@ -294,6 +294,8 @@ enum hwnd_dmabuf_status
 
 #define HWND_DMABUF_RELEASE_CAP_FD_READINESS       0x00000400
 
+#define HWND_DMABUF_RELEASE_IMPORT_FAILED          0x00000800
+
 
 #define HWND_DMABUF_PRESENTATION_VSYNC          0x00000001
 #define HWND_DMABUF_PRESENTATION_HW_CLOCK       0x00000002
@@ -321,6 +323,7 @@ enum hwnd_dmabuf_status
 #define HWND_DMABUF_FLAG_ALPHA_MODIFIER    0x00000040
 
 #define HWND_DMABUF_FLAG_PRESENTATION_FEEDBACK 0x00000080
+#define HWND_DMABUF_FLAG_SAMPLING_DEVICE   0x00000100
 
 #define HWND_DMABUF_FRAME_OPENED          0x00000001
 #define HWND_DMABUF_FRAME_GDI_OVERLAY     0x00000002
@@ -347,7 +350,7 @@ typedef struct
     unsigned short   dirty_rects[HWND_DMABUF_MAX_DIRTY_RECTS][4];
     unsigned __int64 modifier;
     unsigned __int64 producer_unique_id;
-    unsigned __int64 sync_timeline_point;
+    unsigned __int64 sampling_device;
     unsigned __int64 release_token;
     unsigned int     dxgi_format;
     unsigned int     alpha_mode;
@@ -7579,6 +7582,6 @@ union generic_reply
     struct set_process_layout_reply set_process_layout_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 953
+#define SERVER_PROTOCOL_VERSION 954
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

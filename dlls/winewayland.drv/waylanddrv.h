@@ -305,6 +305,8 @@ struct wayland_dmabuf_format
     uint32_t tranche_index;
     uint32_t tranche_flags;
     uint64_t modifier;
+    dev_t target_device;
+    BOOL default_device;
 };
 
 #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffull
@@ -324,8 +326,9 @@ struct wayland_dmabuf_feedback
     struct wl_list pending_formats;
     uint32_t tranche_index;
     uint32_t tranche_flags;
+    dev_t tranche_device;
+    dev_t pending_main_device;
     dev_t main_device;
-    BOOL has_main_device;
     BOOL valid;
 };
 
@@ -339,6 +342,7 @@ struct wayland
     struct wl_compositor *wl_compositor;
     struct xdg_wm_base *xdg_wm_base;
     struct wl_shm *wl_shm;
+    struct wl_array shm_formats;
     struct wp_viewporter *wp_viewporter;
     struct wp_presentation *wp_presentation;
     clockid_t presentation_clock_id;
@@ -739,6 +743,8 @@ struct wayland_surface
 
 BOOL wayland_dmabuf_format_supported(uint32_t format, uint64_t modifier);
 BOOL wayland_dmabuf_get_main_device_pci_id(struct pci_id *pci_id);
+dev_t wayland_dmabuf_get_main_device(void);
+BOOL wayland_shm_supports_fourcc(uint32_t fourcc);
 BOOL wayland_vulkan_proxy_create_surface(const struct vulkan_instance *instance,
                                          struct wl_surface *wl_surface,
                                          VkSurfaceKHR *surface, VkResult *result);

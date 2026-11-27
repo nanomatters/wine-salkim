@@ -27,6 +27,7 @@
 #include "waylanddrv.h"
 
 #include "wine/debug.h"
+#include "wine/hwnd_dmabuf.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -359,6 +360,31 @@ static int wayland_disable_ssd(void)
     return disabled;
 }
 
+static void shm_format(void *data, struct wl_shm *shm, uint32_t format)
+{
+    uint32_t *entry;
+
+    pthread_mutex_lock(&process_wayland.dmabuf_mutex);
+    if ((entry = wl_array_add(&process_wayland.shm_formats, sizeof(*entry)))) *entry = format;
+    pthread_mutex_unlock(&process_wayland.dmabuf_mutex);
+}
+
+static const struct wl_shm_listener shm_listener = {shm_format};
+
+BOOL wayland_shm_supports_fourcc(uint32_t fourcc)
+{
+    uint32_t *entry;
+    BOOL found = FALSE;
+
+    if (!process_wayland.wl_shm) return FALSE;
+    if (fourcc == HWND_DMABUF_SHM_FORMAT_XRGB8888 || fourcc == HWND_DMABUF_SHM_FORMAT_ARGB8888) return TRUE;
+    pthread_mutex_lock(&process_wayland.dmabuf_mutex);
+    wl_array_for_each(entry, &process_wayland.shm_formats)
+        if (*entry == fourcc) { found = TRUE; break; }
+    pthread_mutex_unlock(&process_wayland.dmabuf_mutex);
+    return found;
+}
+
 static void wayland_dmabuf_clear_format_list(struct wl_list *list)
 {
     struct wayland_dmabuf_format *entry, *next;
@@ -377,10 +403,10 @@ static BOOL wayland_dmabuf_add_format_to_list(struct wl_list *list, uint32_t for
 {
     struct wayland_dmabuf_format *entry;
 
-    wl_list_for_each(entry, list, link)
+    wl_list_for_each_reverse(entry, list, link)
     {
-        if (entry->format == format && entry->modifier == modifier)
-            return TRUE;
+        if (entry->tranche_index != tranche_index) break;
+        if (entry->format == format && entry->modifier == modifier) return TRUE;
     }
 
     if (!(entry = calloc(1, sizeof(*entry)))) return FALSE;
@@ -418,22 +444,37 @@ static const struct zwp_linux_dmabuf_v1_listener zwp_linux_dmabuf_v1_listener =
     zwp_linux_dmabuf_v1_handle_modifier
 };
 
+static BOOL same_drm_device(dev_t a, dev_t b);
+
 static void zwp_linux_dmabuf_feedback_v1_handle_done(void *data,
                                                      struct zwp_linux_dmabuf_feedback_v1 *feedback)
 {
     struct wayland_dmabuf_feedback *state = data;
     struct wayland_dmabuf_format *entry, *next;
     unsigned int count = 0;
+    dev_t previous_device = 0;
+    BOOL default_device = FALSE;
 
     if (!state->valid)
     {
         wayland_dmabuf_clear_format_list(&state->pending_formats);
         state->tranche_index = 0;
         state->tranche_flags = 0;
+        state->pending_main_device = 0;
         return;
     }
 
+    wl_list_for_each(entry, &state->pending_formats, link)
+    {
+        if (previous_device != entry->target_device)
+        {
+            previous_device = entry->target_device;
+            default_device = same_drm_device(state->pending_main_device, previous_device);
+        }
+        entry->default_device = default_device;
+    }
     pthread_mutex_lock(&process_wayland.dmabuf_mutex);
+    state->main_device = state->pending_main_device;
     wayland_dmabuf_clear_format_list(&process_wayland.dmabuf_formats);
     wl_list_for_each_safe(entry, next, &state->pending_formats, link)
     {
@@ -445,6 +486,7 @@ static void zwp_linux_dmabuf_feedback_v1_handle_done(void *data,
     wl_list_init(&state->pending_formats);
     state->tranche_index = 0;
     state->tranche_flags = 0;
+    state->pending_main_device = 0;
 
     TRACE("default dmabuf feedback advertised %u format/modifier pairs.\n", count);
 }
@@ -491,8 +533,27 @@ static void zwp_linux_dmabuf_feedback_v1_handle_main_device(void *data,
 {
     struct wayland_dmabuf_feedback *state = data;
 
-    state->has_main_device = device->size == sizeof(state->main_device);
-    if (state->has_main_device) memcpy(&state->main_device, device->data, device->size);
+    if (device->size == sizeof(dev_t)) memcpy(&state->pending_main_device, device->data, sizeof(dev_t));
+}
+
+static BOOL same_drm_device(dev_t a, dev_t b)
+{
+#ifdef HAVE_XF86DRM_H
+    drmDevicePtr first, second;
+    BOOL equal = FALSE;
+
+    if (a == b) return TRUE;
+    if (!a || !b || drmGetDeviceFromDevId(a, 0, &first)) return FALSE;
+    if (!drmGetDeviceFromDevId(b, 0, &second))
+    {
+        equal = drmDevicesEqual(first, second);
+        drmFreeDevice(&second);
+    }
+    drmFreeDevice(&first);
+    return equal;
+#else
+    return a == b;
+#endif
 }
 
 static void zwp_linux_dmabuf_feedback_v1_handle_tranche_done(void *data,
@@ -501,19 +562,28 @@ static void zwp_linux_dmabuf_feedback_v1_handle_tranche_done(void *data,
     struct wayland_dmabuf_feedback *state = data;
     struct wayland_dmabuf_format *entry;
 
-    wl_list_for_each(entry, &state->pending_formats, link)
+    /* Since v6 the preferred sampling tranche replaces main_device. */
+    if (!state->pending_main_device && (state->tranche_flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING))
+        state->pending_main_device = state->tranche_device;
+
+    wl_list_for_each_reverse(entry, &state->pending_formats, link)
     {
-        if (entry->tranche_index == state->tranche_index)
-            entry->tranche_flags = state->tranche_flags;
+        if (entry->tranche_index != state->tranche_index) break;
+        entry->tranche_flags = state->tranche_flags;
+        entry->target_device = state->tranche_device;
     }
 
     state->tranche_index++;
     state->tranche_flags = 0;
+    state->tranche_device = 0;
 }
 
 static void zwp_linux_dmabuf_feedback_v1_handle_tranche_target_device(void *data,
         struct zwp_linux_dmabuf_feedback_v1 *feedback, struct wl_array *device)
 {
+    struct wayland_dmabuf_feedback *state = data;
+
+    if (device->size == sizeof(dev_t)) memcpy(&state->tranche_device, device->data, sizeof(dev_t));
 }
 
 static void zwp_linux_dmabuf_feedback_v1_handle_tranche_formats(void *data,
@@ -582,21 +652,32 @@ BOOL wayland_dmabuf_format_supported(uint32_t format, uint64_t modifier)
     return supported;
 }
 
+dev_t wayland_dmabuf_get_main_device(void)
+{
+    dev_t device;
+
+    pthread_mutex_lock(&process_wayland.dmabuf_mutex);
+    device = process_wayland.dmabuf_default_feedback.main_device;
+    pthread_mutex_unlock(&process_wayland.dmabuf_mutex);
+    return device;
+}
+
 BOOL wayland_dmabuf_get_main_device_pci_id(struct pci_id *pci_id)
 {
-    *pci_id = (struct pci_id){.revision = PCI_REVISION_UNKNOWN};
-
 #ifdef HAVE_XF86DRM_H
-    struct wayland_dmabuf_feedback *feedback = &process_wayland.dmabuf_default_feedback;
+    dev_t main_device = wayland_dmabuf_get_main_device();
     uint32_t flags = DRM_DEVICE_GET_PCI_REVISION;
     drmDevicePtr device = NULL;
     BOOL ret = FALSE;
+#endif
 
-    if (!feedback->has_main_device) return FALSE;
-    if (drmGetDeviceFromDevId(feedback->main_device, flags, &device))
+    *pci_id = (struct pci_id){.revision = PCI_REVISION_UNKNOWN};
+#ifdef HAVE_XF86DRM_H
+    if (!main_device) return FALSE;
+    if (drmGetDeviceFromDevId(main_device, flags, &device))
     {
         flags = 0;
-        if (drmGetDeviceFromDevId(feedback->main_device, flags, &device)) return FALSE;
+        if (drmGetDeviceFromDevId(main_device, flags, &device)) return FALSE;
     }
 
     if (device->bustype == DRM_BUS_PCI && device->deviceinfo.pci)
@@ -658,6 +739,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     else if (strcmp(interface, "wl_shm") == 0)
     {
         process_wayland.wl_shm = wl_registry_bind(registry, id, &wl_shm_interface, 1);
+        wl_shm_add_listener(process_wayland.wl_shm, &shm_listener, NULL);
     }
     else if (strcmp(interface, "wl_seat") == 0)
     {
@@ -822,7 +904,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     {
         process_wayland.zwp_linux_dmabuf_v1 =
             wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface,
-                             version < 5 ? version : 5);
+                             min(version, 6));
         zwp_linux_dmabuf_v1_add_listener(process_wayland.zwp_linux_dmabuf_v1,
                                          &zwp_linux_dmabuf_v1_listener, NULL);
         if (version >= 4)

@@ -309,6 +309,8 @@ enum hwnd_dmabuf_status
 #define HWND_DMABUF_RELEASE_PRESENTATION_DISCARDED 0x00000200
 /* Sent with CONSUMER_ACTIVE only after successful readiness registration. */
 #define HWND_DMABUF_RELEASE_CAP_FD_READINESS       0x00000400
+/* The compositor rejected the backing of an fd-bearing frame. */
+#define HWND_DMABUF_RELEASE_IMPORT_FAILED          0x00000800
 
 /* hwnd_dmabuf_release_t.presentation_flags bits */
 #define HWND_DMABUF_PRESENTATION_VSYNC          0x00000001
@@ -337,6 +339,7 @@ enum hwnd_dmabuf_status
 #define HWND_DMABUF_FLAG_ALPHA_MODIFIER    0x00000040
 /* Request a frame-correlated presentation result from the Wayland consumer. */
 #define HWND_DMABUF_FLAG_PRESENTATION_FEEDBACK 0x00000080
+#define HWND_DMABUF_FLAG_SAMPLING_DEVICE   0x00000100
 
 #define HWND_DMABUF_FRAME_OPENED          0x00000001
 #define HWND_DMABUF_FRAME_GDI_OVERLAY     0x00000002
@@ -363,7 +366,7 @@ typedef struct
     unsigned short   dirty_rects[HWND_DMABUF_MAX_DIRTY_RECTS][4];
     unsigned __int64 modifier;
     unsigned __int64 producer_unique_id;
-    unsigned __int64 sync_timeline_point;
+    unsigned __int64 sampling_device; /* advertised DRM dev_t when SAMPLING_DEVICE is set */
     unsigned __int64 release_token;
     unsigned int     dxgi_format;
     unsigned int     alpha_mode;

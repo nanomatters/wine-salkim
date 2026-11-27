@@ -94,7 +94,7 @@ struct VkDevice_T
 #include "wine/list.h"
 
 /* Wine internal vulkan driver version, needs to be bumped upon vulkan_funcs changes. */
-#define WINE_VULKAN_DRIVER_VERSION 52
+#define WINE_VULKAN_DRIVER_VERSION 53
 
 struct vulkan_object
 {
@@ -429,6 +429,14 @@ struct vulkan_surface_fullscreen_info
     enum vulkan_surface_fullscreen_target target;
 };
 
+struct vulkan_dmabuf_target
+{
+    VkPhysicalDeviceDrmPropertiesEXT drm;
+    unsigned int fourcc;
+    BOOL shm_supported;
+    UINT64 sampling_device;
+};
+
 struct vulkan_driver_funcs
 {
     VkResult (*p_vulkan_surface_create)(HWND, BOOL, const struct vulkan_instance *, VkSurfaceKHR *, struct client_surface **);
@@ -445,7 +453,8 @@ struct vulkan_driver_funcs
                                              enum vulkan_surface_fullscreen_action,
                                              const struct vulkan_surface_fullscreen_info * );
     VkBool32 (*p_get_physical_device_presentation_support)(struct vulkan_physical_device *, uint32_t);
-    UINT (*p_vulkan_get_hwnd_dmabuf_caps)( HWND, void *, void *, UINT, UINT * );
+    UINT (*p_vulkan_get_hwnd_dmabuf_caps)( HWND, void *, void *, UINT, UINT *,
+                                          struct vulkan_dmabuf_target * );
     UINT (*p_get_vulkan_instance_layers)( const char *const **layers );
     void (*p_map_instance_extensions)( struct vulkan_instance_extensions *extensions );
     void (*p_map_device_extensions)( struct vulkan_device_extensions *extensions );

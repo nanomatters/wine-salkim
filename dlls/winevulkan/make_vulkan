@@ -106,7 +106,6 @@ UNSUPPORTED_EXTENSIONS = [
 
     # Extensions for other platforms
     "VK_EXT_metal_objects",
-    "VK_EXT_physical_device_drm",
     "VK_GOOGLE_surfaceless_query",
     "VK_SEC_amigo_profiling", # Angle specific.
 
@@ -124,6 +123,7 @@ UNSUPPORTED_EXTENSIONS = [
 UNEXPOSED_EXTENSIONS = {
     "VK_EXT_map_memory_placed",
     "VK_EXT_headless_surface",
+    "VK_EXT_physical_device_drm",
     # Extensions for other platforms
     "VK_EXT_metal_surface",
     "VK_KHR_external_fence_fd",

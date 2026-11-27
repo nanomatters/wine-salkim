@@ -1127,7 +1127,7 @@ static BOOL wayland_hwnd_dmabuf_desc_is_shm(const hwnd_dmabuf_frame_desc_t *desc
 static struct wl_buffer *wayland_hwnd_dmabuf_create_shm_wl_buffer(
         struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd);
 static struct wl_buffer *wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(
-        struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd);
+        struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd, BOOL *rejected);
 static BOOL wayland_hwnd_dmabuf_prepare_frame_sync(
         struct wayland_hwnd_dmabuf_surface *surface,
         struct wayland_hwnd_dmabuf_frame_sync *sync);
@@ -1173,7 +1173,7 @@ static struct wl_buffer *wayland_hwnd_dmabuf_buffer_create_slice_wl_buffer(
     if (wayland_hwnd_dmabuf_desc_is_shm(&buffer->desc))
         wl_buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(buffer->surface, &buffer->desc, fd);
     else
-        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(buffer->surface, &buffer->desc, fd);
+        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(buffer->surface, &buffer->desc, fd, NULL);
     close(fd);
     return wl_buffer;
 }
@@ -4987,7 +4987,9 @@ static BOOL wayland_hwnd_shm_format_from_fourcc(unsigned int fourcc, uint32_t *f
         if (format) *format = WL_SHM_FORMAT_ARGB8888;
         return TRUE;
     default:
-        return FALSE;
+        if (!wayland_shm_supports_fourcc(fourcc)) return FALSE;
+        if (format) *format = fourcc;
+        return TRUE;
     }
 }
 
@@ -5016,41 +5018,86 @@ static struct wl_buffer *wayland_hwnd_dmabuf_create_shm_wl_buffer(
     return wl_buffer;
 }
 
-static struct wl_buffer *wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(
-        struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd)
+struct dmabuf_import
 {
+    struct wl_buffer *buffer;
+    BOOL done;
+};
+
+static void dmabuf_import_created(void *data, struct zwp_linux_buffer_params_v1 *params, struct wl_buffer *buffer)
+{
+    struct dmabuf_import *import = data;
+    import->buffer = buffer;
+    import->done = TRUE;
+}
+
+static void dmabuf_import_failed(void *data, struct zwp_linux_buffer_params_v1 *params)
+{
+    struct dmabuf_import *import = data;
+    import->done = TRUE;
+}
+
+static const struct zwp_linux_buffer_params_v1_listener dmabuf_import_listener =
+{
+    dmabuf_import_created,
+    dmabuf_import_failed,
+};
+
+static struct wl_buffer *wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(
+        struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd, BOOL *rejected)
+{
+    struct dmabuf_import import = {0};
+    struct zwp_linux_dmabuf_v1 *wrapper;
     struct zwp_linux_buffer_params_v1 *params;
+    struct wl_event_queue *queue;
     unsigned int i, plane_count = desc->plane_count;
-    struct wl_buffer *wl_buffer;
 
     if (!process_wayland.zwp_linux_dmabuf_v1 || fd < 0) return NULL;
 
     if (plane_count < 1) plane_count = 1;
     if (plane_count > HWND_DMABUF_MAX_PLANES) plane_count = HWND_DMABUF_MAX_PLANES;
 
-    if (!(params = zwp_linux_dmabuf_v1_create_params(process_wayland.zwp_linux_dmabuf_v1)))
-        return NULL;
+    /* Import is fallible even for an advertised format. Dispatch only the
+     * import reply here: the caller may hold the surface lock. */
+    if (!(queue = wl_display_create_queue(process_wayland.wl_display))) return NULL;
+    if (!(wrapper = wl_proxy_create_wrapper(process_wayland.zwp_linux_dmabuf_v1))) goto done;
+    wl_proxy_set_queue((struct wl_proxy *)wrapper, queue);
+    params = zwp_linux_dmabuf_v1_create_params(wrapper);
+    wl_proxy_wrapper_destroy(wrapper);
+    if (!params) goto done;
+    zwp_linux_buffer_params_v1_add_listener(params, &dmabuf_import_listener, &import);
     /* all planes share the one exported memory fd */
     for (i = 0; i < plane_count; i++)
         zwp_linux_buffer_params_v1_add(params, fd, i, desc->plane_offsets[i], desc->plane_strides[i],
                                        desc->modifier >> 32, desc->modifier & 0xffffffff);
-    wl_buffer = zwp_linux_buffer_params_v1_create_immed(params, desc->width, desc->height,
-                                                        desc->fourcc, 0);
+    if ((desc->flags & HWND_DMABUF_FLAG_SAMPLING_DEVICE) &&
+        zwp_linux_buffer_params_v1_get_version(params) >= ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION)
+    {
+        dev_t target = desc->sampling_device;
+        struct wl_array device = {.size = sizeof(target), .data = &target};
+        zwp_linux_buffer_params_v1_set_sampling_device(params, &device);
+    }
+    zwp_linux_buffer_params_v1_create(params, desc->width, desc->height, desc->fourcc, 0);
+    while (!import.done && wl_display_dispatch_queue(process_wayland.wl_display, queue) >= 0) {}
+    if (rejected && import.done && !import.buffer) *rejected = TRUE;
+    if (import.buffer) wl_proxy_set_queue((struct wl_proxy *)import.buffer, process_wayland.wl_event_queue);
     zwp_linux_buffer_params_v1_destroy(params);
-    if (!wl_buffer)
+done:
+    wl_event_queue_destroy(queue);
+    if (!import.buffer)
         WARN("hwnd=%p failed to create dmabuf buffer size=%ux%u fourcc=%#x "
              "modifier=0x%08x%08x stride=%u alpha=%u\n",
              surface->hwnd, desc->width, desc->height, desc->fourcc,
              (unsigned int)(desc->modifier >> 32), (unsigned int)desc->modifier,
              desc->stride, desc->alpha_mode);
-    return wl_buffer;
+    return import.buffer;
 }
 
 /* Build a wl_buffer wrapping the producer fd plus its tracking buffer, cached on the
  * surface. Does not close fd (caller owns it). Returns NULL on failure. */
 static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_create_buffer(
         struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc,
-        int fd, BOOL stable_slot)
+        int fd, BOOL stable_slot, BOOL *rejected)
 {
     struct wayland_hwnd_dmabuf_buffer *buffer;
     struct wl_buffer *wl_buffer;
@@ -5062,7 +5109,7 @@ static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_create_buffer(
     if (wayland_hwnd_dmabuf_desc_is_shm(desc))
         wl_buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, desc, fd);
     else
-        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(surface, desc, fd);
+        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(surface, desc, fd, rejected);
     if (!wl_buffer)
     {
         close(data_fd);
@@ -5117,7 +5164,7 @@ static BOOL wayland_hwnd_dmabuf_buffer_enable_wl_release(
     if (wayland_hwnd_dmabuf_desc_is_shm(&buffer->desc))
         wl_buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(buffer->surface, &buffer->desc, fd);
     else
-        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(buffer->surface, &buffer->desc, fd);
+        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(buffer->surface, &buffer->desc, fd, NULL);
     close(fd);
     if (!wl_buffer) return FALSE;
 
@@ -5401,7 +5448,7 @@ static BOOL wayland_hwnd_dmabuf_surface_set_suppressed(
  * Stale slots (new producer/ring generation or a changed layout) are reaped first. */
 static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_cache_slot(
         struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc,
-        int fd)
+        int fd, BOOL *rejected)
 {
     struct wayland_hwnd_dmabuf_buffer *buffer = NULL, *it, *it_next;
 
@@ -5419,6 +5466,8 @@ static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_cache_slot(
         if (it->image_id != desc->image_id) continue;
         if (it->width == (int)desc->width && it->height == (int)desc->height &&
             it->fourcc == desc->fourcc && it->modifier == desc->modifier &&
+            !((it->desc.flags ^ desc->flags) & (HWND_DMABUF_FLAG_SHM | HWND_DMABUF_FLAG_SAMPLING_DEVICE)) &&
+            (!(desc->flags & HWND_DMABUF_FLAG_SAMPLING_DEVICE) || it->desc.sampling_device == desc->sampling_device) &&
             it->stride == desc->stride && it->offset == desc->offset)
             buffer = it;
         else
@@ -5437,7 +5486,7 @@ static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_cache_slot(
               surface->hwnd, desc->image_id);
         return NULL;
     }
-    if (!(buffer = wayland_hwnd_dmabuf_create_buffer(surface, desc, fd, TRUE))) return NULL;
+    if (!(buffer = wayland_hwnd_dmabuf_create_buffer(surface, desc, fd, TRUE, rejected))) return NULL;
     TRACE("hwnd=%p cache-miss import slot=%u gen=%u frame_seq=%u\n",
           surface->hwnd, desc->image_id, desc->ring_generation, desc->frame_seq);
     return buffer;
@@ -5451,12 +5500,13 @@ static void wayland_hwnd_dmabuf_retire_frame(struct wayland_hwnd_dmabuf_surface 
 {
     struct wayland_hwnd_dmabuf_buffer *buffer = NULL;
     unsigned int flags = HWND_DMABUF_RELEASE_DROPPED;
+    BOOL rejected = FALSE;
 
     if (desc->flags & HWND_DMABUF_FLAG_STABLE_SLOT)
     {
-        buffer = wayland_hwnd_dmabuf_cache_slot(surface, desc, fd);
+        buffer = wayland_hwnd_dmabuf_cache_slot(surface, desc, fd, &rejected);
         if (buffer) flags |= HWND_DMABUF_RELEASE_CACHED;
-        else flags = HWND_DMABUF_RELEASE_FAILED;
+        else flags = HWND_DMABUF_RELEASE_FAILED | (rejected ? HWND_DMABUF_RELEASE_IMPORT_FAILED : 0);
     }
     if (fd >= 0) close(fd);
     wayland_hwnd_dmabuf_discard_presentation_desc(surface, desc);
@@ -5490,7 +5540,7 @@ static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_surface_import_buf
 {
     struct wayland_hwnd_dmabuf_buffer *buffer = NULL;
     hwnd_dmabuf_frame_desc_t pdesc, desc;
-    BOOL have_pending = FALSE;
+    BOOL have_pending = FALSE, rejected = FALSE;
     BOOL retried = FALSE;
     int pfd = -1, psync_fd = -1, fd, sync_fd, r;
 
@@ -5510,7 +5560,8 @@ retry:
     {
         BOOL desc_valid = wayland_hwnd_dmabuf_desc_is_valid(&desc);
         BOOL format_supported = desc_valid &&
-                wayland_hwnd_dmabuf_desc_format_supported(&desc);
+                ((fd < 0 && (desc.flags & HWND_DMABUF_FLAG_STABLE_SLOT)) ||
+                 wayland_hwnd_dmabuf_desc_format_supported(&desc));
         BOOL overlay_frame = (desc.flags & HWND_DMABUF_FLAG_GDI_OVERLAY) != 0;
         BOOL host_frame = (desc.flags & HWND_DMABUF_FLAG_HOST_SURFACE) != 0;
         BOOL expect_host_frame = surface->gdi_overlay && surface->host_surface;
@@ -5537,7 +5588,8 @@ retry:
             {
                 wayland_hwnd_dmabuf_discard_presentation_desc(surface, &desc);
                 wayland_hwnd_dmabuf_send_release(surface, desc.producer_unique_id, desc.release_token,
-                                                 HWND_DMABUF_RELEASE_FAILED,
+                                                 HWND_DMABUF_RELEASE_FAILED | (desc_valid && !format_supported ?
+                                                 HWND_DMABUF_RELEASE_IMPORT_FAILED : 0),
                                                  desc.image_id, desc.ring_generation);
             }
             continue;
@@ -5576,8 +5628,8 @@ retry:
 
     /* Show the newest drained frame. */
     if (pdesc.flags & HWND_DMABUF_FLAG_STABLE_SLOT)
-        buffer = wayland_hwnd_dmabuf_cache_slot(surface, &pdesc, pfd);
-    else if ((buffer = wayland_hwnd_dmabuf_create_buffer(surface, &pdesc, pfd, FALSE)))
+        buffer = wayland_hwnd_dmabuf_cache_slot(surface, &pdesc, pfd, &rejected);
+    else if ((buffer = wayland_hwnd_dmabuf_create_buffer(surface, &pdesc, pfd, FALSE, &rejected)))
     {
         if (!surface->logged_first_import)
         {
@@ -5598,7 +5650,7 @@ retry:
     {
         wayland_hwnd_dmabuf_discard_presentation_desc(surface, &pdesc);
         wayland_hwnd_dmabuf_send_release(surface, pdesc.producer_unique_id, pdesc.release_token,
-                                         HWND_DMABUF_RELEASE_FAILED,
+                                         HWND_DMABUF_RELEASE_FAILED | (rejected ? HWND_DMABUF_RELEASE_IMPORT_FAILED : 0),
                                          pdesc.image_id, pdesc.ring_generation);
         if (psync_fd >= 0) close(psync_fd);
         return surface->current;

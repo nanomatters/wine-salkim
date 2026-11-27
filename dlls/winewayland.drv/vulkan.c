@@ -27,6 +27,9 @@
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -609,15 +612,30 @@ static void wayland_vulkan_surface_set_alpha(VkCompositeAlphaFlagBitsKHR alpha_b
     wayland_client_surface_set_alpha(client, !(alpha_bits & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR));
 }
 
+static BOOL dmabuf_device_matches(dev_t device, const VkPhysicalDeviceDrmPropertiesEXT *drm)
+{
+#ifdef __linux__
+    return drm && device &&
+           ((drm->hasRender && device == makedev(drm->renderMajor, drm->renderMinor)) ||
+            (drm->hasPrimary && device == makedev(drm->primaryMajor, drm->primaryMinor)));
+#else
+    return FALSE;
+#endif
+}
+
 static UINT wayland_vulkan_get_hwnd_dmabuf_caps(HWND hwnd, void *caps_ptr, void *format_modifiers_ptr,
-                                                UINT max_format_modifiers, UINT *format_modifier_count)
+                                                UINT max_format_modifiers, UINT *format_modifier_count,
+                                                struct vulkan_dmabuf_target *request)
 {
     hwnd_dmabuf_host_caps_t *caps = caps_ptr;
     hwnd_dmabuf_format_modifier_t *format_modifiers = format_modifiers_ptr;
     struct wayland_dmabuf_format *entry;
+    dev_t target = 0, main_device;
+    BOOL per_device;
     UINT count = 0, copied = 0;
 
     if (format_modifier_count) *format_modifier_count = 0;
+    if (request) request->sampling_device = 0;
     if (!caps || !format_modifier_count || (max_format_modifiers && !format_modifiers))
         return HWND_DMABUF_INVALID_ARGS;
     if (!process_wayland.zwp_linux_dmabuf_v1)
@@ -653,15 +671,27 @@ static UINT wayland_vulkan_get_hwnd_dmabuf_caps(HWND hwnd, void *caps_ptr, void 
         }
     }
 
+    if (request) request->shm_supported = wayland_shm_supports_fourcc(request->fourcc);
     pthread_mutex_lock(&process_wayland.dmabuf_mutex);
-    wl_list_for_each(entry, &process_wayland.dmabuf_formats, link)
-        count++;
-
+    main_device = process_wayland.dmabuf_default_feedback.main_device;
+    per_device = zwp_linux_dmabuf_v1_get_version(process_wayland.zwp_linux_dmabuf_v1) >= 6;
+    if (per_device && request)
+        wl_list_for_each(entry, &process_wayland.dmabuf_formats, link)
+            if ((entry->tranche_flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) &&
+                entry->format == request->fourcc && dmabuf_device_matches(entry->target_device, &request->drm))
+            {
+                request->sampling_device = target = entry->target_device;
+                break;
+            }
     memset(caps, 0, sizeof(*caps));
+    if (request && main_device && !target && !dmabuf_device_matches(main_device, &request->drm))
+        caps->flags |= HWND_DMABUF_HOST_CAP_CROSS_DEVICE;
     wl_list_for_each(entry, &process_wayland.dmabuf_formats, link)
     {
-        if (copied >= max_format_modifiers)
-            break;
+        if (per_device && !(entry->tranche_flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING)) continue;
+        if (target ? entry->target_device != target : main_device && !entry->default_device) continue;
+        count++;
+        if (copied >= max_format_modifiers) continue;
         format_modifiers[copied].fourcc = entry->format;
         format_modifiers[copied].tranche_index = entry->tranche_index;
         format_modifiers[copied].tranche_flags = entry->tranche_flags;
