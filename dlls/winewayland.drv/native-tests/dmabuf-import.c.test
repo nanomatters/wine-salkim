@@ -1,0 +1,166 @@
+/* Exercise both linux-dmabuf import replies without a DRM device. */
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <wayland-server.h>
+#include "client.h"
+#include "server.h"
+#include "wine/hwnd_dmabuf.h"
+
+static struct
+{
+    struct wl_display *wl_display;
+    struct wl_event_queue *wl_event_queue;
+    struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf_v1;
+} process_wayland;
+
+struct wayland_hwnd_dmabuf_surface { HWND hwnd; };
+#undef WARN
+#define WARN(...) ((void)0)
+#include "import.inc"
+
+static unsigned int version, creates, planes, targets;
+static struct wl_display *server;
+
+static void destroy(struct wl_client *client, struct wl_resource *res)
+{
+    wl_resource_destroy(res);
+}
+
+static void add_plane(struct wl_client *client, struct wl_resource *res, int fd, uint32_t plane,
+                      uint32_t offset, uint32_t stride, uint32_t hi, uint32_t lo)
+{
+    assert(fcntl(fd, F_GETFD) >= 0 && !plane && !offset && stride == 8 && !hi && !lo);
+    close(fd);
+    planes++;
+}
+
+static void set_target(struct wl_client *client, struct wl_resource *res, struct wl_array *array)
+{
+    dev_t device;
+    assert(array->size == sizeof(device));
+    memcpy(&device, array->data, sizeof(device));
+    assert(device == makedev(226, 129));
+    targets++;
+}
+
+static void create_buffer(struct wl_client *client, struct wl_resource *res, int32_t width, int32_t height,
+                          uint32_t format, uint32_t flags)
+{
+    static const struct wl_buffer_interface buffer_ops = { .destroy = destroy };
+    struct wl_resource *buffer;
+
+    assert(width == 2 && height == 1 && format == HWND_DMABUF_SHM_FORMAT_XRGB8888 && !flags);
+    if (++creates == 1) zwp_linux_buffer_params_v1_send_failed(res);
+    else
+    {
+        assert((buffer = wl_resource_create(client, &wl_buffer_interface, 1, 0)));
+        wl_resource_set_implementation(buffer, &buffer_ops, NULL, NULL);
+        zwp_linux_buffer_params_v1_send_created(res, buffer);
+    }
+}
+
+static void create_params(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+    static const struct zwp_linux_buffer_params_v1_interface ops =
+    {
+        .destroy = destroy, .add = add_plane, .create = create_buffer, .set_sampling_device = set_target,
+    };
+    struct wl_resource *params = wl_resource_create(client, &zwp_linux_buffer_params_v1_interface,
+                                                    wl_resource_get_version(res), id);
+    assert(params);
+    wl_resource_set_implementation(params, &ops, NULL, NULL);
+}
+
+static void bind_dmabuf(struct wl_client *client, void *data, uint32_t ver, uint32_t id)
+{
+    static const struct zwp_linux_dmabuf_v1_interface ops = { .destroy = destroy, .create_params = create_params };
+    struct wl_resource *res = wl_resource_create(client, &zwp_linux_dmabuf_v1_interface, ver, id);
+    assert(res);
+    wl_resource_set_implementation(res, &ops, NULL, NULL);
+}
+
+static void disconnect_client(struct wl_listener *listener, void *data)
+{
+    wl_display_terminate(server);
+}
+
+static void serve(int fd)
+{
+    struct wl_listener disconnected = { .notify = disconnect_client };
+    struct wl_client *client;
+
+    assert((server = wl_display_create()));
+    assert(wl_global_create(server, &zwp_linux_dmabuf_v1_interface, version, NULL, bind_dmabuf));
+    assert((client = wl_client_create(server, fd)));
+    wl_client_add_destroy_listener(client, &disconnected);
+    wl_display_run(server);
+    assert(creates == 3 && planes == 3 && targets == (version >= 6 ? 2 : 0));
+    wl_display_destroy(server);
+}
+
+static void global(void *data, struct wl_registry *registry, unsigned int name, const char *type, unsigned int ver)
+{
+    if (!strcmp(type, zwp_linux_dmabuf_v1_interface.name))
+        process_wayland.zwp_linux_dmabuf_v1 = wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, ver);
+}
+
+static void test_import(void)
+{
+    static const struct wl_registry_listener listener = { .global = global };
+    struct wayland_hwnd_dmabuf_surface surface = {0};
+    hwnd_dmabuf_frame_desc_t desc = { .width = 2, .height = 1, .fourcc = HWND_DMABUF_SHM_FORMAT_XRGB8888,
+        .plane_count = 1, .plane_strides = {8}, .flags = HWND_DMABUF_FLAG_SAMPLING_DEVICE,
+        .sampling_device = makedev(226, 129) };
+    struct wl_registry *registry;
+    struct wl_buffer *buffer;
+    int pair[2], fd, status;
+    BOOL rejected = FALSE;
+    pid_t pid;
+
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    assert((pid = fork()) >= 0);
+    if (!pid)
+    {
+        close(pair[0]);
+        serve(pair[1]);
+        _exit(0);
+    }
+    close(pair[1]);
+    assert((process_wayland.wl_display = wl_display_connect_to_fd(pair[0])));
+    assert((process_wayland.wl_event_queue = wl_display_create_queue(process_wayland.wl_display)));
+    registry = wl_display_get_registry(process_wayland.wl_display);
+    wl_registry_add_listener(registry, &listener, NULL);
+    assert(wl_display_roundtrip(process_wayland.wl_display) >= 0 && process_wayland.zwp_linux_dmabuf_v1);
+    assert((fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0);
+
+    /* A missing fd is a cache miss. Only a negative reply is an import failure. */
+    assert(!wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, -1, &rejected) && !rejected);
+    assert(!wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, fd, &rejected) && rejected);
+    rejected = FALSE;
+    assert((buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, fd, &rejected)) && !rejected);
+    wl_buffer_destroy(buffer);
+    desc.flags = 0;
+    assert((buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, fd, &rejected)) && !rejected);
+    wl_buffer_destroy(buffer);
+    close(fd);
+    zwp_linux_dmabuf_v1_destroy(process_wayland.zwp_linux_dmabuf_v1);
+    wl_registry_destroy(registry);
+    assert(wl_display_roundtrip(process_wayland.wl_display) >= 0);
+    wl_event_queue_destroy(process_wayland.wl_event_queue);
+    wl_display_disconnect(process_wayland.wl_display);
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+int main(void)
+{
+    for (version = 5; version <= 6; version++) test_import();
+    puts("DMA-BUF v5/v6 import, rejection, retry and sampling device passed");
+    return 0;
+}

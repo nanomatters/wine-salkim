@@ -5,7 +5,7 @@ CPPFLAGS += -D_GNU_SOURCE -D__WINESRC__ -I../../../include
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -UNDEBUG
 
-.PHONY: all check reader-check monitor-check keyboard-check presentation-check timing-check
+.PHONY: all check reader-check monitor-check keyboard-check presentation-check timing-check dmabuf-import-check
 all: $(BUILD_DIR)/dmabuf
 
 $(BUILD_DIR)/dmabuf: dmabuf.c.test ../dmabuf.h ../../../include/wine/hwnd_dmabuf.h ../../../include/wine/server_protocol.h
@@ -14,6 +14,9 @@ $(BUILD_DIR)/dmabuf: dmabuf.c.test ../dmabuf.h ../../../include/wine/hwnd_dmabuf
 
 check: $(BUILD_DIR)/dmabuf reader-check monitor-check keyboard-check presentation-check
 	$(BUILD_DIR)/dmabuf
+
+dmabuf-import-check:
+	python3 dmabuf-import.py --build-dir $(BUILD_DIR)/import --cc '$(CC)' --cflags '$(CFLAGS)'
 
 reader-check:
 	python3 reader-startup.py --build-dir $(BUILD_DIR)/reader --cc '$(CC)' \

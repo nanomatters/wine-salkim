@@ -1,0 +1,37 @@
+"""Run the Wine import code against a Wayland server over a private socket."""
+import argparse
+from pathlib import Path
+import shlex
+import subprocess
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--build-dir", required=True, type=Path)
+    parser.add_argument("--cc", default="cc")
+    parser.add_argument("--cflags", default="-O2 -g")
+    args = parser.parse_args()
+    here = Path(__file__).resolve().parent
+    out = args.build_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    source = (here.parent / "wayland_surface.c").read_text()
+    start = source.index("struct dmabuf_import\n")
+    function = source.index("static struct wl_buffer *wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(", start)
+    end = source.index("\n}\n", function) + 3
+    (out / "import.inc").write_text(source[start:end])
+    protocol = here.parent / "linux-dmabuf-unstable-v1.xml"
+    for mode, filename in [("client-header", "client.h"), ("server-header", "server.h"),
+                           ("private-code", "protocol.c")]:
+        subprocess.run(["wayland-scanner", mode, protocol, out / filename], check=True)
+    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "wayland-client",
+                                     "wayland-server"], text=True)
+    subprocess.run(shlex.split(args.cc) + shlex.split(args.cflags) + [
+        "-D_GNU_SOURCE", "-D__WINESRC__", "-UNDEBUG", "-Wno-unused-parameter",
+        "-I" + str(here.parents[2] / "include"), "-I" + str(out),
+        "-x", "c", str(here / "dmabuf-import.c.test"), str(out / "protocol.c"),
+        "-o", str(out / "test")] + shlex.split(flags), check=True)
+    subprocess.run([out / "test"], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    main()

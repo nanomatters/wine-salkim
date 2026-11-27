@@ -20,6 +20,12 @@ are injected, to exercise those branches deterministically. No sleeps,
 compositor, GPU, Wine installation or full Proton build are needed. No test
 binaries are installed.
 
+`make dmabuf-import-check` runs the production buffer importer against a small
+Wayland server on a private socket. The server rejects the first import and
+accepts the next two on the same connection. It also checks that only v6
+receives the requested DRM sampling device. This test requires the Wayland
+scanner and the client and server development libraries.
+
 Coverage includes descriptor ownership on malformed/truncated messages,
 drain-to-EAGAIN, late watch registration, subsequent readiness, stale surface
 identities, deferred-fence readiness, and legacy versus readiness-driven
