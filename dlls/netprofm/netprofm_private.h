@@ -17,3 +17,4 @@
  */
 
 HRESULT list_manager_create(void **);
+void free_adapter_cache(void);

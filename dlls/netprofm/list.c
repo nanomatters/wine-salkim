@@ -27,15 +27,16 @@
 #include "iphlpapi.h"
 #include "ifdef.h"
 #include "netioapi.h"
-#include "initguid.h"
 #include "objbase.h"
 #include "ocidl.h"
-#include "netlistmgr.h"
 #include "olectl.h"
+#include "initguid.h"
+#include "netlistmgr.h"
 
 #include "wine/debug.h"
 #include "wine/list.h"
 #include "netprofm_private.h"
+#include "network_change.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(netprofm);
 
@@ -1760,64 +1761,80 @@ static struct connection *create_connection( const GUID *id )
     return ret;
 }
 
-static IP_ADAPTER_ADDRESSES *get_network_adapters(void)
+struct adapter_snapshot
 {
-    ULONG err, size = 4096, flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                                    GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
-    IP_ADAPTER_ADDRESSES *tmp, *ret;
-
-    if (!(ret = malloc( size ))) return NULL;
-    err = GetAdaptersAddresses( AF_UNSPEC, flags, NULL, ret, &size );
-    while (err == ERROR_BUFFER_OVERFLOW)
+    unsigned int count;
+    BOOL complete;
+    struct
     {
-        if (!(tmp = realloc( ret, size ))) break;
-        ret = tmp;
-        err = GetAdaptersAddresses( AF_UNSPEC, flags, NULL, ret, &size );
+        GUID id;
+        VARIANT_BOOL connected, connected_to_internet;
+    } adapters[];
+};
+
+static SRWLOCK adapter_lock = SRWLOCK_INIT;
+static struct adapter_snapshot *cached_adapters;
+
+static struct adapter_snapshot *read_adapters(void)
+{
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
+                        GAA_FLAG_SKIP_FRIENDLY_NAME | GAA_FLAG_INCLUDE_GATEWAYS;
+    struct adapter_snapshot *snapshot;
+    unsigned int i, count = 0;
+    IP_ADAPTER_ADDRESSES *buf, *aa;
+    ULONG err, size = 15000;
+
+    for (;;)
+    {
+        if (!(buf = malloc( size ))) return NULL;
+        if (!(err = GetAdaptersAddresses( AF_UNSPEC, flags, NULL, buf, &size ))) break;
+        free( buf );
+        if (err == ERROR_NO_DATA)
+        {
+            buf = NULL;
+            break;
+        }
+        if (err != ERROR_BUFFER_OVERFLOW) return NULL;
     }
-    if (err == ERROR_SUCCESS) return ret;
-    free( ret );
-    return NULL;
+    for (aa = buf; aa; aa = aa->Next) ++count;
+    if ((snapshot = malloc( sizeof(*snapshot) + count * sizeof(snapshot->adapters[0]) )))
+    {
+        snapshot->count = count;
+        snapshot->complete = TRUE;
+        for (aa = buf, i = 0; aa; aa = aa->Next, ++i)
+        {
+            if (ConvertInterfaceLuidToGuid( &aa->Luid, &snapshot->adapters[i].id ))
+            {
+                memset( &snapshot->adapters[i].id, 0, sizeof(snapshot->adapters[i].id) );
+                snapshot->complete = FALSE;
+            }
+            snapshot->adapters[i].connected = aa->FirstUnicastAddress ? VARIANT_TRUE : VARIANT_FALSE;
+            snapshot->adapters[i].connected_to_internet = aa->FirstGatewayAddress ? VARIANT_TRUE : VARIANT_FALSE;
+        }
+    }
+    free( buf );
+    return snapshot;
 }
 
-static void init_networks( struct list_manager *mgr )
+static void add_networks( struct list_manager *mgr, const struct adapter_snapshot *snapshot )
 {
-    IP_ADAPTER_ADDRESSES *buf, *aa;
-    GUID id;
+    unsigned int i;
 
-    list_init( &mgr->networks );
-    list_init( &mgr->connections );
-
-    if (!(buf = get_network_adapters())) return;
-
-    memset( &id, 0, sizeof(id) );
-    for (aa = buf; aa; aa = aa->Next)
+    if (!snapshot) return;
+    for (i = 0; i < snapshot->count; ++i)
     {
         struct network *network;
         struct connection *connection;
-        NET_LUID luid;
-
-        ConvertInterfaceIndexToLuid(aa->IfIndex, &luid);
-        ConvertInterfaceLuidToGuid(&luid, &id);
 
         /* assume a one-to-one mapping between networks and connections */
-        if (!(network = create_network( &id ))) goto done;
-        if (!(connection = create_connection( &id )))
+        if (!(network = create_network( &snapshot->adapters[i].id ))) return;
+        if (!(connection = create_connection( &snapshot->adapters[i].id )))
         {
-            INetwork_Release( &network->INetwork_iface );
-            goto done;
+            free( network );
+            return;
         }
-
-        if (aa->FirstUnicastAddress)
-        {
-            network->connected = VARIANT_TRUE;
-            connection->connected = VARIANT_TRUE;
-        }
-        if (aa->FirstGatewayAddress)
-        {
-            network->connected_to_internet = VARIANT_TRUE;
-            connection->connected_to_internet = VARIANT_TRUE;
-        }
-
+        connection->connected = network->connected = snapshot->adapters[i].connected;
+        connection->connected_to_internet = network->connected_to_internet = snapshot->adapters[i].connected_to_internet;
         network->mgr = &mgr->INetworkListManager_iface;
         INetworkListManager_AddRef( network->mgr );
         connection->network = &network->INetwork_iface;
@@ -1826,9 +1843,41 @@ static void init_networks( struct list_manager *mgr )
         list_add_tail( &mgr->networks, &network->entry );
         list_add_tail( &mgr->connections, &connection->entry );
     }
+}
 
-done:
-    free( buf );
+static void init_networks( struct list_manager *mgr )
+{
+    struct adapter_snapshot *snapshot;
+    BOOL changed;
+
+    list_init( &mgr->networks );
+    list_init( &mgr->connections );
+
+    AcquireSRWLockExclusive( &adapter_lock );
+    if (watch_network_changes( &changed ))
+    {
+        if (changed || !cached_adapters || !cached_adapters->complete)
+        {
+            free( cached_adapters );
+            cached_adapters = read_adapters();
+        }
+        add_networks( mgr, cached_adapters );
+        ReleaseSRWLockExclusive( &adapter_lock );
+        return;
+    }
+    free( cached_adapters );
+    cached_adapters = NULL;
+    ReleaseSRWLockExclusive( &adapter_lock );
+
+    snapshot = read_adapters();
+    add_networks( mgr, snapshot );
+    free( snapshot );
+}
+
+void free_adapter_cache(void)
+{
+    free_network_change_monitor();
+    free( cached_adapters );
 }
 
 HRESULT list_manager_create( void **obj )

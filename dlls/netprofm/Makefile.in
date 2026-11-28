@@ -1,9 +1,11 @@
 MODULE    = netprofm.dll
-IMPORTS   = iphlpapi
+IMPORTS   = iphlpapi nsi uuid
+PARENTSRC = ../iphlpapi
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 
 SOURCES = \
 	list.c \
 	main.c \
-	netprofm.idl
+	netprofm.idl \
+	network_change.c

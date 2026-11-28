@@ -1,6 +1,7 @@
 EXTRADEFS = -D_WININET_INTERNAL_
 MODULE    = wininet.dll
 IMPORTLIB = wininet
+PARENTSRC = ../iphlpapi
 IMPORTS   = $(ZLIB_PE_LIBS) mpr shlwapi shell32 user32 ws2_32 advapi32 uuid
 EXTRAINCL = $(ZLIB_PE_CFLAGS)
 DELAYIMPORTS = secur32 crypt32 cryptui dhcpcsvc iphlpapi nsi
@@ -14,6 +15,7 @@ SOURCES = \
 	http.c \
 	internet.c \
 	netconnection.c \
+	network_change.c \
 	urlcache.c \
 	utility.c \
 	wininet.rc \
