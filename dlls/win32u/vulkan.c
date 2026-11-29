@@ -28,6 +28,7 @@
 #include <limits.h>
 #include <math.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -150,7 +151,7 @@ static void *mem_alloc( struct mempool *pool, size_t size )
 struct instance
 {
     struct vulkan_instance obj;
-    BOOL enable_win32_surface;
+    uint32_t api_version;
     BOOL nvidia_wayland_wsi;
 
     struct list utils_messengers;
@@ -423,6 +424,12 @@ struct wine_managed_swapchain
     VkBuffer readback_buffer;
     VkDeviceMemory readback_memory;
     void *readback_map;
+    struct
+    {
+        void *map;
+        size_t size, offset;
+        int fd;
+    } shm_pool;
     VkCommandPool readback_pool;
     VkCommandBuffer readback_cmd;
     uint32_t readback_family;
@@ -880,7 +887,8 @@ static void free_debug_report_callbacks( struct list *callbacks )
     }
 }
 
-static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCreateInfo *info, struct instance *instance )
+static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCreateInfo *info, struct instance *instance,
+                                              const struct vulkan_instance_extensions *host_extensions )
 {
     const VkBaseInStructure *header = (const VkBaseInStructure *)info;
     const VkDebugReportCallbackCreateInfoEXT *debug_report_callback;
@@ -926,6 +934,14 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
         info->enabledLayerCount = layer_count;
     }
 
+    instance->api_version = info->pApplicationInfo && info->pApplicationInfo->apiVersion ?
+                            info->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
+    if (use_external_memory() || (instance->obj.extensions.has_VK_KHR_win32_surface &&
+                                  host_extensions->has_VK_KHR_external_memory_capabilities &&
+                                  (host_extensions->has_VK_KHR_get_physical_device_properties2 ||
+                                   instance->api_version >= VK_API_VERSION_1_1)))
+        instance->obj.extensions.has_VK_KHR_external_memory_capabilities = 1;
+
     driver_funcs->p_map_instance_extensions( &instance->obj.extensions );
     instance->obj.extensions.has_VK_KHR_win32_surface = 0;
 
@@ -935,12 +951,10 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
         pthread_rwlock_init( &instance->objects_lock, NULL );
     }
 
-    if (instance->obj.extensions.has_VK_KHR_win32_surface && vulkan_funcs.host_extensions.has_VK_EXT_surface_maintenance1)
+    if (instance->obj.extensions.has_VK_KHR_win32_surface && host_extensions->has_VK_EXT_surface_maintenance1)
         instance->obj.extensions.has_VK_EXT_surface_maintenance1 = 1;
-    if (vulkan_funcs.host_extensions.has_VK_KHR_get_physical_device_properties2)
+    if (host_extensions->has_VK_KHR_get_physical_device_properties2)
         instance->obj.extensions.has_VK_KHR_get_physical_device_properties2 = 1;
-    if (use_external_memory())
-        instance->obj.extensions.has_VK_KHR_external_memory_capabilities = 1;
 
     /* VK_KHR_win32_keyed_mutex only requires external memory extensions, but we will use
      * external semaphore fds to implement it, so we enable the instance extensions too */
@@ -1235,7 +1249,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
 
     pthread_key_create(&instance->obj.transient_object_handle, free);
 
-    if ((res = convert_instance_create_info( &pool, create_info, instance ))) goto failed;
+    if ((res = convert_instance_create_info( &pool, create_info, instance, &vulkan_funcs.host_extensions ))) goto failed;
     driver_layer_count = create_info->enabledLayerCount;
     callback_info = pop_next_struct( (VkBaseOutStructure **)&create_info->pNext,
                                      VK_STRUCTURE_TYPE_CREATE_INFO_WINE_INSTANCE_CALLBACK );
@@ -1340,6 +1354,59 @@ static void parse_device_extensions( struct vulkan_device_extensions *extensions
     if (next > str) add_device_extension( str, next - str, extensions );
 }
 
+/* The managed presenter uses external memory and dedicated image allocations.
+ * Vulkan 1.0 exposes these and the modifier dependencies as extensions. */
+static void enable_managed_device_extensions( struct vulkan_physical_device *physical,
+                                              struct vulkan_device_extensions *enabled )
+{
+    const struct vulkan_device_extensions *available = &physical->extensions;
+    struct vulkan_instance *instance = physical->instance;
+    VkPhysicalDeviceProperties props;
+    uint32_t version;
+
+    if (!enabled->has_VK_KHR_swapchain || !available->has_VK_EXT_external_memory_dma_buf ||
+        !available->has_VK_KHR_external_memory_fd) return;
+    version = CONTAINING_RECORD( instance, struct instance, obj )->api_version;
+    if (version >= VK_API_VERSION_1_1)
+    {
+        instance->p_vkGetPhysicalDeviceProperties( physical->host.physical_device, &props );
+        version = min( version, props.apiVersion );
+    }
+    if (version < VK_API_VERSION_1_1)
+    {
+        if (!instance->extensions.has_VK_KHR_get_physical_device_properties2 ||
+            !instance->extensions.has_VK_KHR_external_memory_capabilities || !available->has_VK_KHR_external_memory ||
+            !available->has_VK_KHR_get_memory_requirements2 || !available->has_VK_KHR_dedicated_allocation) return;
+        enabled->has_VK_KHR_get_memory_requirements2 = 1;
+        enabled->has_VK_KHR_dedicated_allocation = 1;
+    }
+
+    enabled->has_VK_EXT_external_memory_dma_buf = 1;
+    enabled->has_VK_KHR_external_memory_fd = 1;
+    if (available->has_VK_KHR_external_memory) enabled->has_VK_KHR_external_memory = 1;
+    if (available->has_VK_EXT_external_memory_host) enabled->has_VK_EXT_external_memory_host = 1;
+
+    if (available->has_VK_EXT_image_drm_format_modifier &&
+        (version >= VK_API_VERSION_1_2 || available->has_VK_KHR_image_format_list) &&
+        (version >= VK_API_VERSION_1_1 || (available->has_VK_KHR_maintenance1 && !enabled->has_VK_AMD_negative_viewport_height &&
+                                          available->has_VK_KHR_bind_memory2 &&
+                                          available->has_VK_KHR_sampler_ycbcr_conversion)))
+    {
+        enabled->has_VK_EXT_image_drm_format_modifier = 1;
+        if (available->has_VK_KHR_image_format_list) enabled->has_VK_KHR_image_format_list = 1;
+        if (available->has_VK_KHR_bind_memory2) enabled->has_VK_KHR_bind_memory2 = 1;
+        if (available->has_VK_KHR_sampler_ycbcr_conversion) enabled->has_VK_KHR_sampler_ycbcr_conversion = 1;
+        if (version < VK_API_VERSION_1_1) enabled->has_VK_KHR_maintenance1 = 1;
+    }
+    if (available->has_VK_KHR_external_semaphore_fd &&
+        (version >= VK_API_VERSION_1_1 || (instance->extensions.has_VK_KHR_external_semaphore_capabilities &&
+                                          available->has_VK_KHR_external_semaphore)))
+    {
+        enabled->has_VK_KHR_external_semaphore_fd = 1;
+        if (available->has_VK_KHR_external_semaphore) enabled->has_VK_KHR_external_semaphore = 1;
+    }
+}
+
 static VkResult convert_device_create_info( struct vulkan_physical_device *physical_device, VkDeviceCreateInfo *info,
                                             struct mempool *pool, struct vulkan_device *device )
 {
@@ -1398,34 +1465,7 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
         physical_device->extensions.has_VK_EXT_swapchain_maintenance1)
         device->extensions.has_VK_EXT_swapchain_maintenance1 = 1;
 
-    /* Force-enable the extensions the cross-process producer needs so we can
-     * interpose a managed swapchain even when the app did not request them.
-     * Only meaningful for swapchain devices. */
-    if (device->extensions.has_VK_KHR_swapchain &&
-        physical_device->extensions.has_VK_EXT_external_memory_dma_buf)
-    {
-        device->extensions.has_VK_EXT_external_memory_dma_buf = 1;
-        device->extensions.has_VK_KHR_external_memory_fd = 1;
-        device->extensions.has_VK_KHR_external_memory = 1;
-        if (physical_device->extensions.has_VK_EXT_image_drm_format_modifier)
-        {
-            device->extensions.has_VK_EXT_image_drm_format_modifier = 1;
-            /* VK_EXT_image_drm_format_modifier requires VK_KHR_image_format_list +
-             * VK_KHR_bind_memory2 + VK_KHR_sampler_ycbcr_conversion (1.1 core).
-             * Enable the KHR aliases defensively when the host advertises them. */
-            if (physical_device->extensions.has_VK_KHR_image_format_list)
-                device->extensions.has_VK_KHR_image_format_list = 1;
-            if (physical_device->extensions.has_VK_KHR_bind_memory2)
-                device->extensions.has_VK_KHR_bind_memory2 = 1;
-            if (physical_device->extensions.has_VK_KHR_sampler_ycbcr_conversion)
-                device->extensions.has_VK_KHR_sampler_ycbcr_conversion = 1;
-        }
-        if (physical_device->extensions.has_VK_KHR_external_semaphore_fd)
-        {
-            device->extensions.has_VK_KHR_external_semaphore_fd = 1;
-            device->extensions.has_VK_KHR_external_semaphore = 1;
-        }
-    }
+    enable_managed_device_extensions( physical_device, &device->extensions );
 
     if (!(extensions = mem_alloc( pool, sizeof(device->extensions) * 8 * sizeof(*extensions) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 #define USE_VK_EXT(x) if (device->extensions.has_ ## x) extensions[count++] = #x;
@@ -3803,11 +3843,8 @@ static uint32_t vk_modifier_plane_count( struct vulkan_device *device, VkFormat 
     VkDrmFormatModifierPropertiesEXT *mods;
     uint32_t i, count = 0;
 
-    p_get_format_props = (PFN_vkGetPhysicalDeviceFormatProperties2)
-        p_vkGetInstanceProcAddr( instance->host.instance, "vkGetPhysicalDeviceFormatProperties2" );
-    if (!p_get_format_props)
-        p_get_format_props = (PFN_vkGetPhysicalDeviceFormatProperties2)
-            p_vkGetInstanceProcAddr( instance->host.instance, "vkGetPhysicalDeviceFormatProperties2KHR" );
+    p_get_format_props = instance->extensions.has_VK_KHR_get_physical_device_properties2 ?
+                         instance->p_vkGetPhysicalDeviceFormatProperties2KHR : instance->p_vkGetPhysicalDeviceFormatProperties2;
     if (!p_get_format_props) return 0;
 
     p_get_format_props( physical_device->host.physical_device, format, &props );
@@ -3833,6 +3870,8 @@ static BOOL vk_host_image_exportable( struct vulkan_device *device, VkFormat for
 {
     struct vulkan_physical_device *physical_device = device->physical_device;
     struct vulkan_instance *instance = physical_device->instance;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 get_image_props = instance->extensions.has_VK_KHR_get_physical_device_properties2 ?
+            instance->p_vkGetPhysicalDeviceImageFormatProperties2KHR : instance->p_vkGetPhysicalDeviceImageFormatProperties2;
     VkPhysicalDeviceExternalImageFormatInfo external_info =
     {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
@@ -3858,8 +3897,7 @@ static BOOL vk_host_image_exportable( struct vulkan_device *device, VkFormat for
         .pNext = &external_props,
     };
 
-    if (instance->p_vkGetPhysicalDeviceImageFormatProperties2( physical_device->host.physical_device,
-                                                               &format_info, &format_props ))
+    if (!get_image_props || get_image_props( physical_device->host.physical_device, &format_info, &format_props ))
         return FALSE;
     if (!(external_props.externalMemoryProperties.externalMemoryFeatures &
           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
@@ -3978,10 +4016,10 @@ static VkResult vk_select_managed_modifiers( struct vulkan_device *device, HWND 
     target->fourcc = fourcc_first;
     if (physical->extensions.has_VK_EXT_physical_device_drm)
     {
-        if (physical->instance->p_vkGetPhysicalDeviceProperties2)
-            physical->instance->p_vkGetPhysicalDeviceProperties2( physical->host.physical_device, &props );
-        else if (physical->instance->p_vkGetPhysicalDeviceProperties2KHR)
-            physical->instance->p_vkGetPhysicalDeviceProperties2KHR( physical->host.physical_device, &props );
+        struct vulkan_instance *instance = physical->instance;
+        PFN_vkGetPhysicalDeviceProperties2 get_props = instance->extensions.has_VK_KHR_get_physical_device_properties2 ?
+                instance->p_vkGetPhysicalDeviceProperties2KHR : instance->p_vkGetPhysicalDeviceProperties2;
+        if (get_props) get_props( physical->host.physical_device, &props );
     }
     if (driver_funcs->p_vulkan_get_hwnd_dmabuf_caps( hwnd, &caps, NULL, 0, &caps_count, target ) != HWND_DMABUF_OK)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -4174,21 +4212,31 @@ static void managed_destroy_image( struct vulkan_device *device, struct wine_man
     image->acquired = image->busy = FALSE;
 }
 
+static void managed_destroy_readback( struct vulkan_device *device, struct wine_managed_swapchain *managed )
+{
+    if (managed->readback_pool) device->p_vkDestroyCommandPool( device->host.device, managed->readback_pool, NULL );
+    if (managed->readback_fence) device->p_vkDestroyFence( device->host.device, managed->readback_fence, NULL );
+    if (managed->readback_buffer) device->p_vkDestroyBuffer( device->host.device, managed->readback_buffer, NULL );
+    if (managed->readback_map) device->p_vkUnmapMemory( device->host.device, managed->readback_memory );
+    if (managed->readback_memory) device->p_vkFreeMemory( device->host.device, managed->readback_memory, NULL );
+    if (managed->shm_pool.map)
+    {
+        munmap( managed->shm_pool.map, managed->shm_pool.size );
+        close( managed->shm_pool.fd );
+    }
+}
+
 static void managed_free( struct vulkan_device *device, struct wine_managed_swapchain *managed )
 {
     uint32_t i;
 
     if (!managed) return;
     managed_consumer_unregister( managed );
-    /* Wait only for writes to these images. The exported dmabufs stay alive
-     * for the compositor through their kernel references. */
+    /* Wait only for writes to these images. The exported buffers stay alive
+     * for the compositor through their file descriptors. */
     for (i = 0; i < managed->image_count; i++)
         managed_destroy_image( device, &managed->images[i] );
-    if (managed->readback_pool) device->p_vkDestroyCommandPool( device->host.device, managed->readback_pool, NULL );
-    if (managed->readback_fence) device->p_vkDestroyFence( device->host.device, managed->readback_fence, NULL );
-    if (managed->readback_buffer) device->p_vkDestroyBuffer( device->host.device, managed->readback_buffer, NULL );
-    if (managed->readback_map) device->p_vkUnmapMemory( device->host.device, managed->readback_memory );
-    if (managed->readback_memory) device->p_vkFreeMemory( device->host.device, managed->readback_memory, NULL );
+    managed_destroy_readback( device, managed );
     if (managed->present_fence) device->p_vkDestroyFence( device->host.device, managed->present_fence, NULL );
     if (managed->channel_fd >= 0) close( managed->channel_fd );
     if (managed->wake_fd >= 0) close( managed->wake_fd );
@@ -4275,11 +4323,151 @@ static BOOL managed_fd_is_dmabuf( int fd )
 #endif
 }
 
+static void *managed_map_shm( size_t size, int *fd )
+{
+#ifdef HAVE_MEMFD_CREATE
+    void *map;
+    int tmp;
+
+    if ((tmp = memfd_create( "wine-present", MFD_CLOEXEC | MFD_ALLOW_SEALING )) < 0) return NULL;
+    if (!ftruncate( tmp, size ) && (map = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, tmp, 0 )) != MAP_FAILED)
+    {
+        *fd = tmp;
+        return map;
+    }
+    close( tmp );
+#endif
+    return NULL;
+}
+
+/* Presentation can switch queue families. Keep all slots readable while
+ * another family is writing a different slot in the same buffer. */
+static VkResult managed_create_readback_buffer( struct vulkan_device *device, VkBufferCreateInfo info, VkBuffer *buffer )
+{
+    uint32_t *families = NULL, count = 0, i, j;
+    VkResult res;
+
+    if (device->queue_count > 1)
+    {
+        if (!(families = calloc( device->queue_count, sizeof(*families) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        for (i = 0; i < device->queue_count; ++i)
+        {
+            uint32_t family = device->queues[i].info.queueFamilyIndex;
+            if (!(device->queue_props[family].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)))
+                continue;
+            for (j = 0; j < count && families[j] != family; ++j) {}
+            if (j == count) families[count++] = family;
+        }
+    }
+    if (count > 1)
+    {
+        info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = count;
+        info.pQueueFamilyIndices = families;
+    }
+    res = device->p_vkCreateBuffer( device->host.device, &info, NULL, buffer );
+    free( families );
+    return res;
+}
+
+/* Give each image a separate region of a wl_shm pool. Import the pool into
+ * the rendering device so the transfer writes the pixels the compositor reads. */
+static VkResult managed_import_shm_buffer( struct vulkan_device *device, struct wine_managed_swapchain *managed,
+                                          VkDeviceSize size )
+{
+    const VkExternalMemoryHandleTypeFlagBits handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    struct vulkan_physical_device *physical = device->physical_device;
+    struct vulkan_instance *instance = physical->instance;
+    PFN_vkGetPhysicalDeviceExternalBufferProperties get_buffer_props = instance->extensions.has_VK_KHR_external_memory_capabilities ?
+            instance->p_vkGetPhysicalDeviceExternalBufferPropertiesKHR : instance->p_vkGetPhysicalDeviceExternalBufferProperties;
+    PFN_vkGetPhysicalDeviceProperties2 get_props = instance->extensions.has_VK_KHR_get_physical_device_properties2 ?
+            instance->p_vkGetPhysicalDeviceProperties2KHR : instance->p_vkGetPhysicalDeviceProperties2;
+    VkPhysicalDeviceExternalBufferInfo info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .handleType = handle};
+    VkExternalBufferProperties props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host};
+    VkExternalMemoryBufferCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = handle};
+    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external, .usage = info.usage};
+    VkImportMemoryHostPointerInfoEXT import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .handleType = handle};
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import};
+    VkMemoryHostPointerPropertiesEXT ptr_props = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    VkMemoryRequirements req;
+    VkDeviceSize alignment;
+    VkDeviceMemory memory;
+    VkBuffer buffer;
+    size_t map_size, offset;
+    VkResult res;
+    void *map, *coherent_map;
+    int fd;
+
+    if (!device->extensions.has_VK_EXT_external_memory_host || !device->p_vkGetMemoryHostPointerPropertiesEXT ||
+        size > INT_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!get_buffer_props || !get_props) return VK_ERROR_FEATURE_NOT_PRESENT;
+    get_buffer_props( physical->host.physical_device, &info, &props );
+    if (!(props.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
+        (props.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    get_props( physical->host.physical_device, &props2 );
+    alignment = host.minImportedHostPointerAlignment;
+    if (!alignment || alignment > INT_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+    buffer_info.size = (size + alignment - 1) & ~(alignment - 1);
+    if ((res = managed_create_readback_buffer( device, buffer_info, &buffer ))) return res;
+    device->p_vkGetBufferMemoryRequirements( device->host.device, buffer, &req );
+    res = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (req.size % alignment || req.size > INT_MAX - (alignment - 1)) goto destroy_buffer;
+
+    /* mmap only guarantees page alignment. Publish the file offset of the
+     * aligned import as well, including when the driver needs larger alignment. */
+    map_size = req.size + alignment - 1;
+    res = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!(map = managed_map_shm( map_size, &fd ))) goto destroy_buffer;
+#ifdef F_ADD_SEALS
+    if (fcntl( fd, F_ADD_SEALS, F_SEAL_SHRINK ) < 0) goto unmap;
+#endif
+    offset = -(uintptr_t)map & (alignment - 1);
+    import.pHostPointer = (char *)map + offset;
+    if ((res = device->p_vkGetMemoryHostPointerPropertiesEXT( device->host.device, handle,
+                                                              import.pHostPointer, &ptr_props ))) goto unmap;
+    alloc.memoryTypeIndex = managed_find_memory_type( device, req.memoryTypeBits & ptr_props.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, TRUE );
+    res = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (alloc.memoryTypeIndex == UINT32_MAX) goto unmap;
+    alloc.allocationSize = req.size;
+    if ((res = device->p_vkAllocateMemory( device->host.device, &alloc, NULL, &memory ))) goto unmap;
+    /* Coherency is guaranteed for Vulkan's mapping. The compositor reads the
+     * original pages without any driver-specific cache maintenance. */
+    if ((res = device->p_vkMapMemory( device->host.device, memory, 0, VK_WHOLE_SIZE, 0, &coherent_map ))) goto free_memory;
+    res = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (coherent_map == import.pHostPointer &&
+        !(res = device->p_vkBindBufferMemory( device->host.device, buffer, memory, 0 )))
+    {
+        managed->readback_buffer = buffer;
+        managed->readback_memory = memory;
+        managed->readback_map = coherent_map;
+        managed->shm_pool.map = map;
+        managed->shm_pool.size = map_size;
+        managed->shm_pool.offset = offset;
+        managed->shm_pool.fd = fd;
+        return VK_SUCCESS;
+    }
+    device->p_vkUnmapMemory( device->host.device, memory );
+free_memory:
+    device->p_vkFreeMemory( device->host.device, memory, NULL );
+unmap:
+    munmap( map, map_size );
+    close( fd );
+destroy_buffer:
+    device->p_vkDestroyBuffer( device->host.device, buffer, NULL );
+    return res;
+}
+
 /* The window owner may be unable to import any allocation from the rendering
  * device. Keep the application's images on that device and copy into wl_shm
  * only on this fallback path. The release token also protects each shm slot. */
 static VkResult managed_init_readback( struct vulkan_device *device, struct wine_managed_swapchain *managed,
-                                       const struct vulkan_dmabuf_target *target, BOOL opaque )
+                                       const struct vulkan_dmabuf_target *target, BOOL opaque, unsigned int count )
 {
     VkBufferCreateInfo buffer = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -4299,8 +4487,18 @@ static VkResult managed_init_readback( struct vulkan_device *device, struct wine
     }
     if (!managed->extents.height || !managed->extents.width ||
         managed->extents.width > INT_MAX / bpp / managed->extents.height) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if ((res = device->p_vkCreateFence( device->host.device, &fence, NULL, &managed->readback_fence ))) return res;
+    managed->layout = WINE_MANAGED_IMAGE_LAYOUT_SHM;
+    managed->alpha_mode = opaque ? HWND_DMABUF_ALPHA_MODE_IGNORE : HWND_DMABUF_ALPHA_MODE_UNSPECIFIED;
+    managed->explicit_sync = FALSE;
     buffer.size = (VkDeviceSize)managed->extents.width * bpp * managed->extents.height;
-    if ((res = device->p_vkCreateBuffer( device->host.device, &buffer, NULL, &managed->readback_buffer ))) return res;
+    if (!managed->swizzle_shm)
+    {
+        res = managed_import_shm_buffer( device, managed, buffer.size * count );
+        if (!res || res == VK_ERROR_DEVICE_LOST) return res;
+        TRACE( "wl_shm host memory import unavailable, res %d\n", res );
+    }
+    if ((res = managed_create_readback_buffer( device, buffer, &managed->readback_buffer ))) return res;
     device->p_vkGetBufferMemoryRequirements( device->host.device, managed->readback_buffer, &req );
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = managed_find_memory_type( device, req.memoryTypeBits,
@@ -4311,12 +4509,7 @@ static VkResult managed_init_readback( struct vulkan_device *device, struct wine
     if (alloc.memoryTypeIndex == UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
     if ((res = device->p_vkAllocateMemory( device->host.device, &alloc, NULL, &managed->readback_memory ))) return res;
     if ((res = device->p_vkBindBufferMemory( device->host.device, managed->readback_buffer, managed->readback_memory, 0 ))) return res;
-    if ((res = device->p_vkMapMemory( device->host.device, managed->readback_memory, 0, VK_WHOLE_SIZE, 0, &managed->readback_map ))) return res;
-    if ((res = device->p_vkCreateFence( device->host.device, &fence, NULL, &managed->readback_fence ))) return res;
-    managed->layout = WINE_MANAGED_IMAGE_LAYOUT_SHM;
-    managed->alpha_mode = opaque ? HWND_DMABUF_ALPHA_MODE_IGNORE : HWND_DMABUF_ALPHA_MODE_UNSPECIFIED;
-    managed->explicit_sync = FALSE;
-    return VK_SUCCESS;
+    return device->p_vkMapMemory( device->host.device, managed->readback_memory, 0, VK_WHOLE_SIZE, 0, &managed->readback_map );
 }
 
 static VkResult managed_create_shm_slot( struct wine_managed_swapchain *managed, struct wine_managed_image *image )
@@ -4324,13 +4517,16 @@ static VkResult managed_create_shm_slot( struct wine_managed_swapchain *managed,
 #ifdef HAVE_MEMFD_CREATE
     unsigned int stride = managed->extents.width * (managed->format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
     size_t size = (size_t)stride * managed->extents.height;
-    void *map;
 
-    if ((image->dmabuf_fd = memfd_create( "wine-present", MFD_CLOEXEC | MFD_ALLOW_SEALING )) < 0 ||
-        ftruncate( image->dmabuf_fd, size )) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if ((map = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, image->dmabuf_fd, 0 )) == MAP_FAILED)
+    if (managed->shm_pool.map)
+    {
+        /* A consumer that retains one slot keeps the whole backing file alive. */
+        if ((image->dmabuf_fd = fcntl( managed->shm_pool.fd, F_DUPFD_CLOEXEC, 0 )) < 0)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        image->desc.plane_offsets[0] = managed->shm_pool.offset + (image - managed->images) * size;
+    }
+    else if (!(image->shm = managed_map_shm( size, &image->dmabuf_fd )))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    image->shm = map;
     image->desc.plane_strides[0] = stride;
     return VK_SUCCESS;
 #else
@@ -4383,8 +4579,7 @@ static VkResult managed_create_image( struct vulkan_device *device, struct wine_
         .pNext = &dedicated,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
     };
-    VkImageMemoryRequirementsInfo2 req_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 };
-    VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+    VkMemoryRequirements req;
     VkMemoryAllocateInfo alloc_info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &export_mem };
     VkImageDrmFormatModifierPropertiesEXT mod_props = { .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT };
     VkMemoryGetFdInfoKHR get_fd = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
@@ -4420,15 +4615,14 @@ static VkResult managed_create_image( struct vulkan_device *device, struct wine_
         return res;
     }
 
-    req_info.image = image->image;
-    device->p_vkGetImageMemoryRequirements2( device->host.device, &req_info, &req );
+    device->p_vkGetImageMemoryRequirements( device->host.device, image->image, &req );
 
     mem_type_index = managed_find_memory_type(
-            device, req.memoryRequirements.memoryTypeBits, 0, !shm && managed->prefer_shared );
+            device, req.memoryTypeBits, 0, !shm && managed->prefer_shared );
     if (mem_type_index == UINT32_MAX) { res = VK_ERROR_OUT_OF_DEVICE_MEMORY; goto failed; }
 
     dedicated.image = image->image;
-    alloc_info.allocationSize = req.memoryRequirements.size;
+    alloc_info.allocationSize = req.size;
     alloc_info.memoryTypeIndex = mem_type_index;
     if ((res = device->p_vkAllocateMemory( device->host.device, &alloc_info, NULL, &image->memory )))
     {
@@ -4708,12 +4902,13 @@ allocate_images:
 use_shm:
     while (managed->image_count)
         managed_destroy_image( device, &managed->images[--managed->image_count] );
-    if ((res = managed_init_readback( device, managed, &target, opaque_alpha )))
+    if ((res = managed_init_readback( device, managed, &target, opaque_alpha, count )))
     {
         managed_free( device, managed );
         return res;
     }
-    TRACE( "using shared-memory presentation for hwnd %p format %u\n", surface->hwnd, managed->format );
+    TRACE( "using %s wl_shm for hwnd %p format %u\n", managed->shm_pool.map ? "GPU-written" : "CPU-copied",
+           surface->hwnd, managed->format );
     goto allocate_images;
 }
 
@@ -5192,7 +5387,7 @@ static void managed_drain_releases( struct wine_managed_swapchain *managed )
 }
 
 /* The caller serializes the queue and consumes the application's present waits.
- * The staging buffer is reused only after its fence signals. */
+ * The fence makes the copy visible before publication. Consumer release governs slot reuse. */
 static VkResult managed_copy_to_shm( struct vulkan_queue *queue, struct wine_managed_swapchain *managed,
                                      struct wine_managed_image *image )
 {
@@ -5238,6 +5433,7 @@ static VkResult managed_copy_to_shm( struct vulkan_queue *queue, struct wine_man
     }
     else if ((res = device->p_vkResetCommandPool( device->host.device, managed->readback_pool, 0 ))) return res;
     if ((res = device->p_vkBeginCommandBuffer( managed->readback_cmd, &begin ))) return res;
+    if (managed->shm_pool.map) copy.bufferOffset = image->desc.offset - managed->shm_pool.offset;
     device->p_vkCmdPipelineBarrier( managed->readback_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier );
     device->p_vkCmdCopyImageToBuffer( managed->readback_cmd, image->image, barrier.newLayout,
@@ -5259,6 +5455,7 @@ static VkResult managed_copy_to_shm( struct vulkan_queue *queue, struct wine_man
         device->p_vkQueueWaitIdle( queue->host.queue );
         return res;
     }
+    if (managed->shm_pool.map) return VK_SUCCESS;
     if (managed->swizzle_shm)
     {
         const uint32_t *src = managed->readback_map;

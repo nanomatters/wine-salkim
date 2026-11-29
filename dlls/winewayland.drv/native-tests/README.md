@@ -26,6 +26,28 @@ accepts the next two on the same connection. It also checks that only v6
 receives the requested DRM sampling device. This test requires the Wayland
 scanner and the client and server development libraries.
 
+`make managed-shm-check` creates real Vulkan 1.0 and 1.1 instances and devices
+from Wine's translated extension lists. It exercises the 1.0 KHR queries, the
+1.1 core queries and device creation when external memory is unavailable.
+It also exports a linear dma-buf where the driver supports it.
+
+With two GPUs the test uploads each published shared-memory frame to the other
+GPU and checks the bytes in both directions. Both the GPU-written and CPU-copy
+paths use alternating queue families when available. The cases cover four pixel
+formats, slot reuse, a disabled extension, a rejected import, an imported buffer
+mapped at a different address, RGBA channel conversion and device loss. The
+receiver also checks the retained frames after the producer destroys its swapchain.
+
+Point `WINE_OBJDIR` at a configured Wine build. Set `WINE_SRCDIR` if its
+generated Vulkan and shader headers are in a separate source tree. To require
+the GPU-written path on a particular device, pass a substring of its name.
+
+```sh
+make -C dlls/winewayland.drv/native-tests managed-shm-check \
+    WINE_OBJDIR=/path/to/wine-build WINE_SRCDIR=/path/to/configured-source \
+    SHM_TEST_ARGS='--require-import NVIDIA'
+```
+
 Coverage includes descriptor ownership on malformed/truncated messages,
 drain-to-EAGAIN, late watch registration, subsequent readiness, stale surface
 identities, deferred-fence readiness, and legacy versus readiness-driven

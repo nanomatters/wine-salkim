@@ -5,7 +5,7 @@ CPPFLAGS += -D_GNU_SOURCE -D__WINESRC__ -I../../../include
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -UNDEBUG
 
-.PHONY: all check reader-check monitor-check keyboard-check presentation-check timing-check dmabuf-import-check
+.PHONY: all check reader-check monitor-check keyboard-check presentation-check timing-check dmabuf-import-check managed-shm-check
 all: $(BUILD_DIR)/dmabuf
 
 $(BUILD_DIR)/dmabuf: dmabuf.c.test ../dmabuf.h ../../../include/wine/hwnd_dmabuf.h ../../../include/wine/server_protocol.h
@@ -17,6 +17,18 @@ check: $(BUILD_DIR)/dmabuf reader-check monitor-check keyboard-check presentatio
 
 dmabuf-import-check:
 	python3 dmabuf-import.py --build-dir $(BUILD_DIR)/import --cc '$(CC)' --cflags '$(CFLAGS)'
+
+# Generated Vulkan and shader headers can live in the configured source or build tree.
+WINE_OBJDIR ?= ../../..
+WINE_SRCDIR ?= ../../..
+managed-shm-check:
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -UNDEBUG -DWINE_UNIX_LIB -D_WIN32U_ \
+	    -DWINE_NO_DEBUG_MSGS -DWINE_NO_TRACE_MSGS -ffunction-sections -fdata-sections \
+	    -I$(WINE_OBJDIR)/include -I$(WINE_SRCDIR)/include \
+	    -I$(WINE_OBJDIR)/dlls/win32u -I$(WINE_SRCDIR)/dlls/win32u \
+	    -x c managed-shm.c.test -x none $(LDFLAGS) -Wl,--gc-sections -lvulkan -o $(BUILD_DIR)/managed-shm
+	$(BUILD_DIR)/managed-shm $(SHM_TEST_ARGS)
 
 reader-check:
 	python3 reader-startup.py --build-dir $(BUILD_DIR)/reader --cc '$(CC)' \

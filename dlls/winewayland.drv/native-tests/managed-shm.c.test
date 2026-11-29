@@ -1,0 +1,499 @@
+/* Run the managed swapchain's image allocation and presentation copy on real Vulkan devices. */
+/* The standalone binary omits Wine's debug runtime and its log arguments. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#include "../../win32u/vulkan.c"
+#pragma GCC diagnostic pop
+#include <stdio.h>
+
+extern PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char *name);
+ULONG_PTR zero_bits;
+
+#define check_vk(call) do { VkResult result_ = (call); if (result_ != VK_SUCCESS) { \
+    fprintf(stderr, "%s:%d: %s returned %d\n", __FILE__, __LINE__, #call, result_); abort(); } } while (0)
+
+enum { WIDTH = 257, HEIGHT = 129, PIXELS = WIDTH * HEIGHT, SLOTS = 3 };
+static const char *require_import;
+static BOOL loss_injected;
+
+struct gpu
+{
+    struct VkPhysicalDevice_T client;
+    struct vulkan_physical_device physical;
+    struct vulkan_device device;
+    struct vulkan_queue queues[2];
+    uint32_t families[2];
+    VkCommandPool pool;
+    VkCommandBuffer cmd;
+    VkBuffer upload;
+    VkDeviceMemory memory;
+    void *map;
+    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+};
+
+static BOOL open_gpu(struct gpu *gpu, struct vulkan_instance *instance, VkPhysicalDevice handle)
+{
+    struct vulkan_device *d = &gpu->device;
+    VkPhysicalDeviceProperties props;
+    VkDeviceQueueCreateInfo queues[2] = {0};
+    const float priority = 1.0f;
+    VkDeviceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pQueueCreateInfos = queues};
+    struct mempool create_pool = {0};
+    VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandBufferAllocateInfo cmd = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkBufferCreateInfo upload = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .size = PIXELS * 8};
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryRequirements req;
+    uint32_t count, i;
+    check_vk(init_physical_device(&gpu->physical, handle, &gpu->client, instance));
+    d->physical_device = &gpu->physical;
+    d->queues = gpu->queues;
+    instance->p_vkGetPhysicalDeviceProperties(handle, &props);
+    strcpy(gpu->name, props.deviceName);
+    if (!gpu->physical.extensions.has_VK_KHR_swapchain) return FALSE;
+
+    instance->p_vkGetPhysicalDeviceQueueFamilyProperties(handle, &count, NULL);
+    assert((d->queue_props = calloc(count, sizeof(*d->queue_props))));
+    instance->p_vkGetPhysicalDeviceQueueFamilyProperties(handle, &count, d->queue_props);
+    for (i = 0; i < count; i++)
+        if (d->queue_props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) break;
+    if (i == count) { free(d->queue_props); return FALSE; }
+    gpu->families[d->queue_count++] = i;
+    for (i = 0; i < count; i++)
+        if (!(d->queue_props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+             (d->queue_props[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)))
+        {
+            gpu->families[d->queue_count++] = i;
+            break;
+        }
+    info.queueCreateInfoCount = d->queue_count;
+    for (i = 0; i < d->queue_count; i++)
+        queues[i] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = gpu->families[i], .queueCount = 1, .pQueuePriorities = &priority};
+    d->extensions.has_VK_KHR_swapchain = TRUE;
+    check_vk(convert_device_create_info(&gpu->physical, &info, &create_pool, d));
+    check_vk(instance->p_vkCreateDevice(handle, &info, NULL, &d->host.device));
+    mem_free(&create_pool);
+#define USE_VK_FUNC(x) d->p_##x = (PFN_##x)p_vkGetDeviceProcAddr(d->host.device, #x);
+    ALL_VK_DEVICE_FUNCS
+#undef USE_VK_FUNC
+    for (i = 0; i < d->queue_count; i++)
+    {
+        gpu->queues[i].device = d;
+        gpu->queues[i].info.queueFamilyIndex = gpu->families[i];
+        d->p_vkGetDeviceQueue(d->host.device, gpu->families[i], 0, &gpu->queues[i].host.queue);
+    }
+    pool.queueFamilyIndex = gpu->families[0];
+    check_vk(d->p_vkCreateCommandPool(d->host.device, &pool, NULL, &gpu->pool));
+    cmd.commandPool = gpu->pool;
+    check_vk(d->p_vkAllocateCommandBuffers(d->host.device, &cmd, &gpu->cmd));
+    check_vk(d->p_vkCreateBuffer(d->host.device, &upload, NULL, &gpu->upload));
+    d->p_vkGetBufferMemoryRequirements(d->host.device, gpu->upload, &req);
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = managed_find_memory_type(d, req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, TRUE);
+    assert(alloc.memoryTypeIndex != UINT32_MAX);
+    check_vk(d->p_vkAllocateMemory(d->host.device, &alloc, NULL, &gpu->memory));
+    check_vk(d->p_vkBindBufferMemory(d->host.device, gpu->upload, gpu->memory, 0));
+    check_vk(d->p_vkMapMemory(d->host.device, gpu->memory, 0, VK_WHOLE_SIZE, 0, &gpu->map));
+    return TRUE;
+}
+
+static void close_gpu(struct gpu *gpu)
+{
+    struct vulkan_device *d = &gpu->device;
+    d->p_vkUnmapMemory(d->host.device, gpu->memory);
+    d->p_vkDestroyBuffer(d->host.device, gpu->upload, NULL);
+    d->p_vkFreeMemory(d->host.device, gpu->memory, NULL);
+    d->p_vkDestroyCommandPool(d->host.device, gpu->pool, NULL);
+    d->p_vkDestroyDevice(d->host.device, NULL);
+    free(d->queue_props);
+}
+
+/* The queue wait stands in for the application's present waits when uploading a test pattern. */
+static void upload_pixels(struct gpu *gpu, VkImage image, const void *pixels, size_t size)
+{
+    struct vulkan_device *d = &gpu->device;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {WIDTH, HEIGHT, 1}};
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+        .pCommandBuffers = &gpu->cmd};
+
+    memcpy(gpu->map, pixels, size);
+    check_vk(d->p_vkResetCommandPool(d->host.device, gpu->pool, 0));
+    check_vk(d->p_vkBeginCommandBuffer(gpu->cmd, &begin));
+    d->p_vkCmdPipelineBarrier(gpu->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 1, &barrier);
+    d->p_vkCmdCopyBufferToImage(gpu->cmd, gpu->upload, image, barrier.newLayout, 1, &copy);
+    barrier.oldLayout = barrier.newLayout;
+    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    d->p_vkCmdPipelineBarrier(gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              0, 0, NULL, 0, NULL, 1, &barrier);
+    check_vk(d->p_vkEndCommandBuffer(gpu->cmd));
+    check_vk(d->p_vkQueueSubmit(gpu->queues[0].host.queue, 1, &submit, VK_NULL_HANDLE));
+    check_vk(d->p_vkQueueWaitIdle(gpu->queues[0].host.queue));
+}
+
+static void create_ring(struct gpu *gpu, struct wine_managed_swapchain *ring, VkFormat format, BOOL native_format, unsigned int count)
+{
+    struct vulkan_dmabuf_target target = {.shm_supported = native_format};
+    VkSwapchainCreateInfoKHR info = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+
+    ring->format = format;
+    ring->extents = (VkExtent2D){WIDTH, HEIGHT};
+    ring->usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (gpu->device.queue_count > 1)
+    {
+        info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = gpu->device.queue_count;
+        info.pQueueFamilyIndices = gpu->families;
+    }
+    check_vk(managed_init_readback(&gpu->device, ring, &target, TRUE, count));
+    while (ring->image_count < count)
+    {
+        check_vk(managed_create_image(&gpu->device, ring, &info, NULL, NULL, 0, &ring->images[ring->image_count]));
+        ring->image_count++;
+    }
+}
+
+static void destroy_ring(struct gpu *gpu, struct wine_managed_swapchain *ring)
+{
+    while (ring->image_count) managed_destroy_image(&gpu->device, &ring->images[--ring->image_count]);
+    managed_destroy_readback(&gpu->device, ring);
+}
+
+static VkResult reject_pointer(VkDevice device, VkExternalMemoryHandleTypeFlagBits type,
+        const void *pointer, VkMemoryHostPointerPropertiesEXT *properties)
+{
+    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+}
+
+static VkResult lose_device(VkDevice device, VkExternalMemoryHandleTypeFlagBits type,
+        const void *pointer, VkMemoryHostPointerPropertiesEXT *properties)
+{
+    loss_injected = TRUE;
+    return VK_ERROR_DEVICE_LOST;
+}
+
+/* Change only the address reported for a successfully imported allocation.
+ * The ordinary readback allocation still gets its real, usable mapping. */
+static PFN_vkAllocateMemory real_allocate;
+static PFN_vkMapMemory real_map;
+static VkDeviceMemory imported_memory;
+static void *imported_pointer;
+static BOOL alternate_returned;
+
+static VkResult track_import(VkDevice device, const VkMemoryAllocateInfo *info,
+        const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+    const VkImportMemoryHostPointerInfoEXT *import = find_next_struct(info->pNext,
+            VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+    VkResult res = real_allocate(device, info, allocator, memory);
+    if (!res && import)
+    {
+        imported_memory = *memory;
+        imported_pointer = import->pHostPointer;
+    }
+    return res;
+}
+
+static VkResult map_at_other_address(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
+        VkDeviceSize size, VkMemoryMapFlags flags, void **data)
+{
+    VkResult res = real_map(device, memory, offset, size, flags, data);
+    if (!res && memory == imported_memory)
+    {
+        *data = (char *)imported_pointer + 4096;
+        imported_memory = VK_NULL_HANDLE;
+        alternate_returned = TRUE;
+    }
+    return res;
+}
+
+enum path { NATIVE, EXTENSION_DISABLED, IMPORT_REJECTED, OTHER_ADDRESS, SWIZZLED };
+
+static BOOL supports_test_image(const struct gpu *gpu, VkFormat format)
+{
+    VkImageFormatProperties props;
+    VkResult res = gpu->physical.instance->p_vkGetPhysicalDeviceImageFormatProperties(
+            gpu->physical.host.physical_device, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            0, &props);
+
+    if (res == VK_ERROR_FORMAT_NOT_SUPPORTED) return FALSE;
+    check_vk(res);
+    return props.maxExtent.width >= WIDTH && props.maxExtent.height >= HEIGHT;
+}
+
+static void test_frames(struct gpu *producer, struct gpu *consumer, VkFormat format, enum path path)
+{
+    static const unsigned int slots[] = {2, 0, 1, 0, 2, 1};
+    struct vulkan_device *d = &producer->device;
+    BOOL extension = d->extensions.has_VK_EXT_external_memory_host;
+    PFN_vkGetMemoryHostPointerPropertiesEXT query = d->p_vkGetMemoryHostPointerPropertiesEXT;
+    struct wine_managed_swapchain ring = {0}, peer = {0};
+    unsigned int bpp = format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+    size_t size = PIXELS * bpp;
+    unsigned char *pixels, *expected[SLOTS], *maps[SLOTS], *peer_map;
+    unsigned int offsets[SLOTS];
+    unsigned int i, frame;
+    BOOL written[SLOTS] = {0};
+    VkFormat peer_format = path == SWIZZLED ? VK_FORMAT_B8G8R8A8_UNORM : format;
+
+    if (!supports_test_image(producer, format) || !supports_test_image(consumer, peer_format))
+    {
+        printf("%s -> %s: skipping unsupported image format %u\n", producer->name, consumer->name, format);
+        return;
+    }
+    if (path == EXTENSION_DISABLED) d->extensions.has_VK_EXT_external_memory_host = FALSE;
+    if (path == IMPORT_REJECTED) d->p_vkGetMemoryHostPointerPropertiesEXT = reject_pointer;
+    if (path == OTHER_ADDRESS)
+    {
+        alternate_returned = FALSE;
+        imported_memory = VK_NULL_HANDLE;
+        real_allocate = d->p_vkAllocateMemory;
+        real_map = d->p_vkMapMemory;
+        d->p_vkAllocateMemory = track_import;
+        d->p_vkMapMemory = map_at_other_address;
+    }
+    create_ring(producer, &ring, format, path != SWIZZLED, SLOTS);
+    if (path == OTHER_ADDRESS)
+    {
+        d->p_vkAllocateMemory = real_allocate;
+        d->p_vkMapMemory = real_map;
+        if (require_import && strstr(producer->name, require_import)) assert(alternate_returned);
+    }
+    d->extensions.has_VK_EXT_external_memory_host = extension;
+    d->p_vkGetMemoryHostPointerPropertiesEXT = query;
+    if (path != NATIVE) assert(!ring.shm_pool.map && ring.readback_map);
+    if (path == NATIVE && require_import && strstr(producer->name, require_import)) assert(ring.shm_pool.map);
+    assert(ring.swizzle_shm == (path == SWIZZLED));
+
+    /* The receiving GPU uploads from a separate mapping of the published fd,
+     * the same inputs a compositor has for a wl_shm buffer. */
+    create_ring(consumer, &peer, peer_format, TRUE, 1);
+    peer_map = mmap(NULL, peer.images[0].desc.offset + size, PROT_READ, MAP_SHARED, peer.images[0].dmabuf_fd, 0);
+    assert(peer_map != MAP_FAILED);
+    assert((pixels = malloc(size)));
+    for (i = 0; i < SLOTS; i++)
+    {
+        struct wine_managed_image *image = &ring.images[i];
+        assert(image->desc.stride == WIDTH * bpp);
+        assert(image->desc.flags & HWND_DMABUF_FLAG_SHM);
+        assert(image->desc.offset == (ring.shm_pool.map ? ring.shm_pool.offset + size * i : 0));
+        offsets[i] = image->desc.offset;
+        maps[i] = mmap(NULL, offsets[i] + size, PROT_READ, MAP_SHARED, image->dmabuf_fd, 0);
+        assert(maps[i] != MAP_FAILED);
+        assert((expected[i] = malloc(size)));
+    }
+    for (frame = 0; frame < ARRAY_SIZE(slots); frame++)
+    {
+        unsigned int index = slots[frame];
+        struct wine_managed_image *image = &ring.images[index];
+        const unsigned char *published = maps[index] + image->desc.offset;
+        for (size_t n = 0; n < size; n++) pixels[n] = (n * 37 + n / (WIDTH * bpp) + frame * 41) & 0xff;
+        memcpy(expected[index], pixels, size);
+        if (path == SWIZZLED)
+            for (size_t n = 0; n < size; n += 4)
+            {
+                expected[index][n] = pixels[n + 2];
+                expected[index][n + 2] = pixels[n];
+            }
+        upload_pixels(producer, image->image, pixels, size);
+        check_vk(managed_copy_to_shm(&producer->queues[frame % d->queue_count], &ring, image));
+        written[index] = TRUE;
+        for (i = 0; i < SLOTS; i++)
+            if (written[i]) assert(!memcmp(maps[i] + ring.images[i].desc.offset, expected[i], size));
+        upload_pixels(consumer, peer.images[0].image, published, size);
+        check_vk(managed_copy_to_shm(&consumer->queues[0], &peer, &peer.images[0]));
+        assert(!memcmp(peer_map + peer.images[0].desc.offset, expected[index], size));
+    }
+    printf("%s -> %s: format %u, %s, %u queue families, %zu frames byte-exact\n", producer->name, consumer->name,
+            format, ring.shm_pool.map ? "GPU-written" : path == SWIZZLED ? "swizzled" :
+            path == OTHER_ADDRESS && alternate_returned ? "alternate mapping rejected" :
+            path == IMPORT_REJECTED ? "rejected import" : "CPU-copied", (unsigned int)d->queue_count, ARRAY_SIZE(slots));
+    free(pixels);
+    destroy_ring(producer, &ring);
+    /* A compositor can retain its last frame after the swapchain is destroyed. */
+    for (i = 0; i < SLOTS; i++)
+    {
+        assert(!memcmp(maps[i] + offsets[i], expected[i], size));
+        munmap(maps[i], offsets[i] + size);
+        free(expected[i]);
+    }
+    munmap(peer_map, peer.images[0].desc.offset + size);
+    destroy_ring(consumer, &peer);
+}
+
+static void test_device_loss(struct gpu *gpu)
+{
+    struct wine_managed_swapchain ring = {.format = VK_FORMAT_B8G8R8A8_UNORM, .extents = {WIDTH, HEIGHT}};
+    struct vulkan_dmabuf_target target = {.shm_supported = TRUE};
+    PFN_vkGetMemoryHostPointerPropertiesEXT query = gpu->device.p_vkGetMemoryHostPointerPropertiesEXT;
+    VkResult res;
+
+    if (!query) return;
+    loss_injected = FALSE;
+    gpu->device.p_vkGetMemoryHostPointerPropertiesEXT = lose_device;
+    res = managed_init_readback(&gpu->device, &ring, &target, TRUE, SLOTS);
+    if (loss_injected) assert(res == VK_ERROR_DEVICE_LOST && !ring.readback_buffer);
+    else assert(res == VK_SUCCESS);
+    assert(!ring.shm_pool.map);
+    managed_destroy_readback(&gpu->device, &ring);
+    gpu->device.p_vkGetMemoryHostPointerPropertiesEXT = query;
+}
+
+static void test_dmabuf_export(struct gpu *gpu)
+{
+    struct wine_managed_swapchain ring = {.format = VK_FORMAT_B8G8R8A8_UNORM, .extents = {WIDTH, HEIGHT},
+        .layout = WINE_MANAGED_IMAGE_LAYOUT_MODIFIER, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    VkSwapchainCreateInfoKHR info = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    uint64_t linear = 0; /* DRM_FORMAT_MOD_LINEAR */
+
+    if (!gpu->device.extensions.has_VK_EXT_image_drm_format_modifier ||
+        !vk_host_modifier_exportable(&gpu->device, ring.format, ring.usage, linear, &info)) return;
+    ring.fourcc = vk_format_to_drm_fourcc(ring.format, TRUE);
+    check_vk(managed_create_image(&gpu->device, &ring, &info, &linear, &linear, 1, &ring.images[0]));
+    assert(ring.images[0].dmabuf_fd >= 0 && ring.images[0].desc.plane_count);
+    assert(!(ring.images[0].desc.flags & HWND_DMABUF_FLAG_SHM) && ring.realized_modifier == linear);
+    managed_destroy_image(&gpu->device, &ring.images[0]);
+    printf("%s: linear dma-buf exported\n", gpu->name);
+}
+
+/* Only the window-system translation is substituted. The host creates the
+ * instance and devices from the extension lists assembled by win32u. */
+static void map_test_surface(struct vulkan_instance_extensions *extensions)
+{
+    if (extensions->has_VK_KHR_win32_surface) extensions->has_VK_KHR_wayland_surface = TRUE;
+}
+
+static const struct vulkan_driver_funcs test_driver =
+{
+    .p_map_instance_extensions = map_test_surface,
+    .p_map_device_extensions = nulldrv_map_device_extensions,
+};
+
+static BOOL has_name(const VkInstanceCreateInfo *info, const char *name)
+{
+    for (uint32_t i = 0; i < info->enabledExtensionCount; i++)
+        if (!strcmp(info->ppEnabledExtensionNames[i], name)) return TRUE;
+    return FALSE;
+}
+
+static void run_devices(const struct vulkan_instance_extensions *host, uint32_t version)
+{
+    struct instance instance = {0};
+    struct mempool pool = {0};
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = version};
+    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkPhysicalDevice *handles;
+    struct gpu *gpus;
+    uint32_t count, active = 0, i;
+    BOOL matched = FALSE;
+
+    instance.obj.extensions.has_VK_KHR_surface = TRUE;
+    instance.obj.extensions.has_VK_KHR_win32_surface = TRUE;
+    check_vk(convert_instance_create_info(&pool, &info, &instance, host));
+    assert(has_name(&info, "VK_KHR_wayland_surface") && !has_name(&info, "VK_KHR_win32_surface"));
+    assert(has_name(&info, "VK_KHR_external_memory_capabilities") ==
+            (host->has_VK_KHR_external_memory_capabilities &&
+             (version >= VK_API_VERSION_1_1 || host->has_VK_KHR_get_physical_device_properties2)));
+    check_vk(p_vkCreateInstance(&info, NULL, &instance.obj.host.instance));
+    mem_free(&pool);
+    p_vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)vkGetInstanceProcAddr(instance.obj.host.instance, "vkGetDeviceProcAddr");
+#define USE_VK_FUNC(x) instance.obj.p_##x = (PFN_##x)vkGetInstanceProcAddr(instance.obj.host.instance, #x);
+    ALL_VK_INSTANCE_FUNCS
+#undef USE_VK_FUNC
+    if (version < VK_API_VERSION_1_1)
+    {
+        /* A loader may expose core pointers even though a 1.0 application cannot use them. */
+        instance.obj.p_vkGetPhysicalDeviceExternalBufferProperties = NULL;
+        instance.obj.p_vkGetPhysicalDeviceProperties2 = NULL;
+        instance.obj.p_vkGetPhysicalDeviceFormatProperties2 = NULL;
+        instance.obj.p_vkGetPhysicalDeviceImageFormatProperties2 = NULL;
+    }
+    check_vk(instance.obj.p_vkEnumeratePhysicalDevices(instance.obj.host.instance, &count, NULL));
+    assert(count && (handles = calloc(count, sizeof(*handles))) && (gpus = calloc(count, sizeof(*gpus))));
+    check_vk(instance.obj.p_vkEnumeratePhysicalDevices(instance.obj.host.instance, &count, handles));
+    for (i = 0; i < count; i++)
+    {
+        memset(&gpus[active], 0, sizeof(*gpus));
+        if (open_gpu(&gpus[active], &instance.obj, handles[i])) active++;
+    }
+    assert(active);
+    for (i = 0; i < active; i++)
+    {
+        struct gpu *other = &gpus[(i + 1) % active];
+        BOOL required = require_import && strstr(gpus[i].name, require_import);
+        if (required) matched = TRUE;
+        if (version < VK_API_VERSION_1_1 && !instance.obj.extensions.has_VK_KHR_external_memory_capabilities)
+        {
+            assert(!gpus[i].device.extensions.has_VK_EXT_external_memory_dma_buf);
+            assert(!gpus[i].device.extensions.has_VK_EXT_external_memory_host);
+            printf("%s: swapchain device created without managed extensions\n", gpus[i].name);
+            continue;
+        }
+        if (!gpus[i].device.extensions.has_VK_EXT_external_memory_dma_buf) { assert(!required); continue; }
+        if (!other->device.extensions.has_VK_EXT_external_memory_dma_buf) other = &gpus[i];
+        test_dmabuf_export(&gpus[i]);
+        test_frames(&gpus[i], other, VK_FORMAT_B8G8R8A8_UNORM, NATIVE);
+        test_frames(&gpus[i], other, VK_FORMAT_R8G8B8A8_UNORM, NATIVE);
+        test_frames(&gpus[i], other, VK_FORMAT_A2B10G10R10_UNORM_PACK32, NATIVE);
+        test_frames(&gpus[i], other, VK_FORMAT_R16G16B16A16_SFLOAT, NATIVE);
+        test_frames(&gpus[i], other, VK_FORMAT_B8G8R8A8_UNORM, EXTENSION_DISABLED);
+        test_frames(&gpus[i], other, VK_FORMAT_B8G8R8A8_UNORM, IMPORT_REJECTED);
+        test_frames(&gpus[i], other, VK_FORMAT_B8G8R8A8_UNORM, OTHER_ADDRESS);
+        test_frames(&gpus[i], other, VK_FORMAT_R8G8B8A8_UNORM, SWIZZLED);
+        test_device_loss(&gpus[i]);
+    }
+    for (i = 0; i < active; i++) close_gpu(&gpus[i]);
+    free(gpus);
+    free(handles);
+    instance.obj.p_vkDestroyInstance(instance.obj.host.instance, NULL);
+    assert(!require_import || matched);
+}
+
+int main(int argc, char **argv)
+{
+    struct vulkan_instance_extensions host = {0};
+    VkExtensionProperties *extensions;
+    uint32_t count;
+
+    if (argc == 3 && !strcmp(argv[1], "--require-import")) require_import = argv[2];
+    else if (argc != 1) { fprintf(stderr, "usage: %s [--require-import device-name]\n", argv[0]); return 2; }
+    driver_funcs = &test_driver;
+    p_vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    p_vkCreateInstance = (PFN_vkCreateInstance)vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+    p_vkEnumerateInstanceExtensionProperties = (PFN_vkEnumerateInstanceExtensionProperties)
+            vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
+    check_vk(p_vkEnumerateInstanceExtensionProperties(NULL, &count, NULL));
+    assert((extensions = calloc(count, sizeof(*extensions))));
+    check_vk(p_vkEnumerateInstanceExtensionProperties(NULL, &count, extensions));
+    for (uint32_t i = 0; i < count; i++)
+        add_instance_extension(extensions[i].extensionName, strlen(extensions[i].extensionName), &host);
+    free(extensions);
+
+    puts("Vulkan 1.0");
+    run_devices(&host, VK_API_VERSION_1_0);
+    puts("Vulkan 1.1");
+    run_devices(&host, VK_API_VERSION_1_1);
+    host.has_VK_KHR_external_memory_capabilities = FALSE;
+    puts("Vulkan 1.0 without external memory capabilities");
+    run_devices(&host, VK_API_VERSION_1_0);
+    puts("Vulkan 1.1 with promoted instance extensions masked");
+    host.has_VK_KHR_get_physical_device_properties2 = FALSE;
+    run_devices(&host, VK_API_VERSION_1_1);
+    return 0;
+}
