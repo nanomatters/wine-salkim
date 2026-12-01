@@ -188,6 +188,15 @@ cd .&&"cmd.exe" /c "echo hi"
 cd "."&&cmd.exe /c "echo hi"
 cd "."&&"cmd.exe" /c "echo hi"
 
+echo ------- Testing START with a quoted batch path ------------
+md "batch files"
+>"batch files\script with spaces.bat" echo @exit /b 42
+start "" /b /wait cmd /c "ver >nul & "%CD%\batch files\script with spaces.bat""
+echo Exit code %errorlevel%
+start "test title" /b /wait /d "batch files" "%ComSpec%" /c "cd . & "script with spaces.bat""
+echo Exit code %errorlevel%
+rd /s /q "batch files"
+
 echo ------- Testing CMD /C qualifier treatment ------------
 rem no need for space after /c
 cmd /csay one

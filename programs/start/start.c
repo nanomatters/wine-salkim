@@ -116,83 +116,23 @@ static void usage(void)
 	fatal_string(STRING_USAGE);
 }
 
-/***********************************************************************
- *           build_command_line
- *
- * Build the command line of a process from the argv array.
- *
- * We must quote and escape characters so that the argv array can be rebuilt
- * from the command line:
- * - spaces and tabs must be quoted
- *   'a b'   -> '"a b"'
- * - quotes must be escaped
- *   '"'     -> '\"'
- * - if '\'s are followed by a '"', they must be doubled and followed by '\"',
- *   resulting in an odd number of '\' followed by a '"'
- *   '\"'    -> '\\\"'
- *   '\\"'   -> '\\\\\"'
- * - '\'s are followed by the closing '"' must be doubled,
- *   resulting in an even number of '\' followed by a '"'
- *   ' \'    -> '" \\"'
- *   ' \\'    -> '" \\\\"'
- * - '\'s that are not followed by a '"' can be left as is
- *   'a\b'   == 'a\b'
- *   'a\\b'  == 'a\\b'
- */
-static WCHAR *build_command_line( WCHAR **wargv )
+static const WCHAR *skip_arguments( const WCHAR *cmdline, int count )
 {
-    int len;
-    WCHAR **arg, *ret;
-    LPWSTR p;
+    BOOL quoted = FALSE;
 
-    len = 1;
-    for (arg = wargv; *arg; arg++) len += 3 + 2 * wcslen( *arg );
-    if (!(ret = malloc( len * sizeof(WCHAR) ))) return NULL;
-
-    p = ret;
-    for (arg = wargv; *arg; arg++)
+    while (count && *cmdline)
     {
-        BOOL has_space, has_quote;
-        int i, bcount;
-        WCHAR *a;
-
-        /* check for quotes and spaces in this argument */
-        has_space = !**arg || wcschr( *arg, ' ' ) || wcschr( *arg, '\t' );
-        has_quote = wcschr( *arg, '"' ) != NULL;
-
-        /* now transfer it to the command line */
-        if (has_space) *p++ = '"';
-        if (has_quote || has_space)
+        if (!quoted && (*cmdline == ' ' || *cmdline == '\t'))
         {
-            bcount = 0;
-            for (a = *arg; *a; a++)
-            {
-                if (*a == '\\') bcount++;
-                else
-                {
-                    if (*a == '"') /* double all the '\\' preceding this '"', plus one */
-                        for (i = 0; i <= bcount; i++) *p++ = '\\';
-                    bcount = 0;
-                }
-                *p++ = *a;
-            }
+            cmdline += wcsspn( cmdline, L" \t" );
+            count--;
+            continue;
         }
-        else
-        {
-            wcscpy( p, *arg );
-            p += wcslen( p );
-        }
-        if (has_space)
-        {
-            /* Double all the '\' preceding the closing quote */
-            for (i = 0; i < bcount; i++) *p++ = '\\';
-            *p++ = '"';
-        }
-        *p++ = ' ';
+        if (*cmdline == '"') quoted = !quoted;
+        else if (*cmdline == '\\' && (cmdline[1] == '\\' || cmdline[1] == '"')) cmdline++;
+        cmdline++;
     }
-    if (p > ret) p--;  /* remove last space */
-    *p = 0;
-    return ret;
+    return cmdline;
 }
 
 static WCHAR *get_parent_dir(const WCHAR* path)
@@ -533,7 +473,8 @@ static void parse_command_line( int argc, WCHAR *argv[] )
     }
     else file = argv[i++];
 
-    opts.sei.lpParameters = build_command_line( &argv[i] );
+    /* A child such as cmd /c interprets the original quoting itself. */
+    opts.sei.lpParameters = skip_arguments( GetCommandLineW(), i );
 
     if ((unix_mode || progid_open) && file[0] == '/')
     {

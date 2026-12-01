@@ -92,6 +92,9 @@ Passed
 hi
 hi
 hi
+------- Testing START with a quoted batch path ------------
+Exit code 42
+Exit code 42
 ------- Testing CMD /C qualifier treatment ------------
 0@space@
 1@space@
