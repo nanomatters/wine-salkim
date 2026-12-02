@@ -448,7 +448,7 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
                                                             &tos, sizeof(INT) );
                             if (!ptr) goto error;
                         }
-                        if (ctrlrecv_options & SERVER_SOCKET_RECV_ECN)
+                        if (ctrlrecv_options & SERVER_SOCKET_RECV_IP_ECN)
                         {
                             tos &= 3;
                             ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_ECN, ptr, &ctlsize,
@@ -506,14 +506,14 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
 #if defined(IPV6_TCLASS)
                     case IPV6_TCLASS:
                     {
-                        INT tclass = *(unsigned char *)CMSG_DATA(cmsg_unix);
+                        INT tclass = *(const INT *)CMSG_DATA(cmsg_unix);
                         if (ctrlrecv_options & SERVER_SOCKET_RECV_TCLASS)
                         {
                             ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_TCLASS, ptr, &ctlsize,
                                                             &tclass, sizeof(INT) );
                             if (!ptr) goto error;
                         }
-                        if (ctrlrecv_options & SERVER_SOCKET_RECV_ECN)
+                        if (ctrlrecv_options & SERVER_SOCKET_RECV_IPV6_ECN)
                         {
                             tclass &= 3;
                             ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_ECN, ptr, &ctlsize,

@@ -2589,6 +2589,34 @@ static struct accept_req *alloc_accept_req( struct sock *sock, struct sock *acce
     return req;
 }
 
+#if defined(IP_RECVTOS) || defined(IPV6_RECVTCLASS)
+static void sock_set_recv_control_option( struct sock *sock, int fd, int level, int name,
+                                          unsigned int flag, unsigned int family_flags )
+{
+    unsigned int options = sock->ctrlrecv_options;
+    int enabled;
+
+    if (sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+    if (get_req_data_size() < sizeof(enabled))
+    {
+        set_error( STATUS_BUFFER_TOO_SMALL );
+        return;
+    }
+
+    if (*(const int *)get_req_data()) options |= flag;
+    else options &= ~flag;
+
+    /* The Unix option reports the whole header field for both Winsock options. */
+    enabled = !!(options & family_flags);
+    if (setsockopt( fd, level, name, &enabled, sizeof(enabled) )) set_error( sock_get_ntstatus( errno ));
+    else sock->ctrlrecv_options = options;
+}
+#endif
+
 static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
 {
     struct sock *sock = get_fd_user( fd );
@@ -3764,11 +3792,12 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
     case IOCTL_AFD_WINE_GET_IP_RECVECN:
     case IOCTL_AFD_WINE_GET_IP_RECVTOS:
     {
-        unsigned int flag = (code == IOCTL_AFD_WINE_GET_IP_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TOS);
+        unsigned int flag = (code == IOCTL_AFD_WINE_GET_IP_RECVECN ? SERVER_SOCKET_RECV_IP_ECN : SERVER_SOCKET_RECV_TOS);
         int value;
         socklen_t len = sizeof(value);
 
-        if ((sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW) || sock->family != WS_AF_INET)
+        if ((sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW) ||
+            (sock->family != WS_AF_INET && sock->family != WS_AF_INET6))
         {
             set_error( STATUS_INVALID_PARAMETER );
             return;
@@ -3786,26 +3815,10 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
     case IOCTL_AFD_WINE_SET_IP_RECVECN:
     case IOCTL_AFD_WINE_SET_IP_RECVTOS:
     {
-        unsigned int flag = (code == IOCTL_AFD_WINE_SET_IP_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TOS);
-        int value;
+        unsigned int flag = (code == IOCTL_AFD_WINE_SET_IP_RECVECN ? SERVER_SOCKET_RECV_IP_ECN : SERVER_SOCKET_RECV_TOS);
 
-        if (sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW)
-        {
-            set_error( STATUS_INVALID_PARAMETER );
-            return;
-        }
-        if (get_req_data_size() < sizeof(value))
-        {
-            set_error( STATUS_BUFFER_TOO_SMALL );
-            return;
-        }
-        value = *(int *)get_req_data();
-        if (setsockopt( unix_fd, IPPROTO_IP, IP_RECVTOS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
-        else
-        {
-            if (value) sock->ctrlrecv_options |= flag;
-            else       sock->ctrlrecv_options &= ~flag;
-        }
+        sock_set_recv_control_option( sock, unix_fd, IPPROTO_IP, IP_RECVTOS, flag,
+                                      SERVER_SOCKET_RECV_TOS | SERVER_SOCKET_RECV_IP_ECN );
         return;
     }
 #endif
@@ -3814,7 +3827,8 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
     case IOCTL_AFD_WINE_GET_IPV6_RECVECN:
     case IOCTL_AFD_WINE_GET_IPV6_RECVTCLASS:
     {
-        unsigned int flag = (code == IOCTL_AFD_WINE_GET_IPV6_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TCLASS);
+        unsigned int flag = (code == IOCTL_AFD_WINE_GET_IPV6_RECVECN ?
+                             SERVER_SOCKET_RECV_IPV6_ECN : SERVER_SOCKET_RECV_TCLASS);
         int value;
         socklen_t len = sizeof(value);
 
@@ -3836,26 +3850,11 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
     case IOCTL_AFD_WINE_SET_IPV6_RECVECN:
     case IOCTL_AFD_WINE_SET_IPV6_RECVTCLASS:
     {
-        unsigned int flag = (code == IOCTL_AFD_WINE_SET_IPV6_RECVECN ? SERVER_SOCKET_RECV_ECN : SERVER_SOCKET_RECV_TCLASS);
-        int value;
+        unsigned int flag = (code == IOCTL_AFD_WINE_SET_IPV6_RECVECN ?
+                             SERVER_SOCKET_RECV_IPV6_ECN : SERVER_SOCKET_RECV_TCLASS);
 
-        if (sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW)
-        {
-            set_error( STATUS_INVALID_PARAMETER );
-            return;
-        }
-        if (get_req_data_size() < sizeof(value))
-        {
-            set_error( STATUS_BUFFER_TOO_SMALL );
-            return;
-        }
-        value = *(int *)get_req_data();
-        if (setsockopt( unix_fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &value, sizeof(value) )) set_error( sock_get_ntstatus( errno ));
-        else
-        {
-            if (value) sock->ctrlrecv_options |= flag;
-            else       sock->ctrlrecv_options &= ~flag;
-        }
+        sock_set_recv_control_option( sock, unix_fd, IPPROTO_IPV6, IPV6_RECVTCLASS, flag,
+                                      SERVER_SOCKET_RECV_TCLASS | SERVER_SOCKET_RECV_IPV6_ECN );
         return;
     }
 #endif

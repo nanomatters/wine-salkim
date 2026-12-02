@@ -2903,8 +2903,12 @@ static void test_ipv4_cmsg(void)
 
     memset(control, 0, sizeof(control));
     msg.Control.len = sizeof(control);
+    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&on, sizeof(on));
+    ok(!rc, "failed to set IP_RECVECN, error %u\n", WSAGetLastError());
     rc = setsockopt(server, IPPROTO_IP, IP_RECVTOS, (const char *)&on, sizeof(on));
     ok(!rc, "failed to set IP_RECVTOS, error %u\n", WSAGetLastError());
+    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&off, sizeof(off));
+    ok(!rc, "failed to clear IP_RECVECN, error %u\n", WSAGetLastError());
     state = 0;
     count = sizeof(state);
     rc = getsockopt(server, IPPROTO_IP, IP_RECVTOS, (char *)&state, (INT *)&count);
@@ -2922,11 +2926,13 @@ static void test_ipv4_cmsg(void)
     ok(header->cmsg_len == sizeof(*header) + sizeof(INT),
        "expected length %Iu, got %Iu\n", sizeof(*header) + sizeof(INT), header->cmsg_len);
     ok(*int_data == 0, "expected 0, got %i\n", *int_data);
+    ok(!WSA_CMSG_NXTHDR(&msg, header), "unexpected second control message\n");
+    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&on, sizeof(on));
+    ok(!rc, "failed to set IP_RECVECN, error %u\n", WSAGetLastError());
     rc = setsockopt(server, IPPROTO_IP, IP_RECVTOS, (const char *)&off, sizeof(off));
     ok(!rc, "failed to clear IP_RECVTOS, error %u\n", WSAGetLastError());
 
-    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&on, sizeof(on));
-    ok(!rc, "got error %u\n", WSAGetLastError());
+    msg.Control.len = sizeof(control);
     rc = send(client, payload, sizeof(payload), 0);
     ok(rc == sizeof(payload), "send failed, error %u\n", WSAGetLastError());
     memset(control, 0xcc, sizeof(control));
@@ -2939,7 +2945,8 @@ static void test_ipv4_cmsg(void)
     ok(header->cmsg_len == sizeof(*header) + sizeof(INT),
        "expected length %Iu, got %Iu\n", sizeof(*header) + sizeof(INT), header->cmsg_len);
     ok(*int_data == 0, "expected 0, got %i\n", *int_data);
-    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&off, sizeof(on));
+    ok(!WSA_CMSG_NXTHDR(&msg, header), "unexpected second control message\n");
+    rc = setsockopt(server, IPPROTO_IP, IP_RECVECN, (const char *)&off, sizeof(off));
     ok(!rc, "got error %u\n", WSAGetLastError());
 
     closesocket(server);
@@ -3032,8 +3039,12 @@ static void test_ipv6_cmsg(void)
 
     memset(control, 0, sizeof(control));
     msg.Control.len = sizeof(control);
+    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&on, sizeof(on));
+    ok(!rc, "failed to set IPV6_RECVECN, error %u\n", WSAGetLastError());
     rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVTCLASS, (const char *)&on, sizeof(on));
     ok(!rc, "failed to set IPV6_RECVTCLASS, error %u\n", WSAGetLastError());
+    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&off, sizeof(off));
+    ok(!rc, "failed to clear IPV6_RECVECN, error %u\n", WSAGetLastError());
     state = 0;
     count = sizeof(state);
     rc = getsockopt(server, IPPROTO_IPV6, IPV6_RECVTCLASS, (char *)&state, (INT *)&count);
@@ -3050,11 +3061,13 @@ static void test_ipv6_cmsg(void)
     ok(header->cmsg_len == sizeof(*header) + sizeof(INT),
        "expected length %Iu, got %Iu\n", sizeof(*header) + sizeof(INT), header->cmsg_len);
     ok(*int_data == 0, "expected 0, got %i\n", *int_data);
+    ok(!WSA_CMSG_NXTHDR(&msg, header), "unexpected second control message\n");
+    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&on, sizeof(on));
+    ok(!rc, "failed to set IPV6_RECVECN, error %u\n", WSAGetLastError());
     rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVTCLASS, (const char *)&off, sizeof(off));
     ok(!rc, "failed to clear IPV6_RECVTCLASS, error %u\n", WSAGetLastError());
 
-    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&on, sizeof(on));
-    ok(!rc, "got error %u\n", WSAGetLastError());
+    msg.Control.len = sizeof(control);
     rc = send(client, payload, sizeof(payload), 0);
     ok(rc == sizeof(payload), "send failed, error %u\n", WSAGetLastError());
     memset(control, 0xcc, sizeof(control));
@@ -3066,13 +3079,62 @@ static void test_ipv6_cmsg(void)
     ok(header->cmsg_len == sizeof(*header) + sizeof(INT),
        "expected length %Iu, got %Iu\n", sizeof(*header) + sizeof(INT), header->cmsg_len);
     ok(*int_data == 0, "expected 0, got %i\n", *int_data);
-    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVTCLASS, (const char *)&off, sizeof(off));
+    ok(!WSA_CMSG_NXTHDR(&msg, header), "unexpected second control message\n");
+    rc = setsockopt(server, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&off, sizeof(off));
     ok(!rc, "got error %u\n", WSAGetLastError());
 
 
 cleanup:
     closesocket(server);
     closesocket(client);
+}
+
+static void test_dual_stack_recv_options(void)
+{
+    static const DWORD off = 0, on = 1;
+    DWORD value;
+    int ret, len;
+    SOCKET sock;
+
+    sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET && WSAGetLastError() == WSAEAFNOSUPPORT)
+    {
+        skip("IPv6 is unavailable\n");
+        return;
+    }
+    ok(sock != INVALID_SOCKET, "socket failed, error %u\n", WSAGetLastError());
+    if (sock == INVALID_SOCKET) return;
+
+    ret = setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof(off));
+    ok(!ret, "failed to clear IPV6_V6ONLY, error %u\n", WSAGetLastError());
+    ret = setsockopt(sock, IPPROTO_IP, IP_RECVTOS, (const char *)&on, sizeof(on));
+    ok(!ret, "failed to set IP_RECVTOS, error %u\n", WSAGetLastError());
+    value = 0;
+    len = sizeof(value);
+    ret = getsockopt(sock, IPPROTO_IP, IP_RECVTOS, (char *)&value, &len);
+    ok(!ret && value == 1, "IP_RECVTOS returned %d, value %lu, error %u\n", ret, value, WSAGetLastError());
+
+    ret = setsockopt(sock, IPPROTO_IP, IP_RECVECN, (const char *)&on, sizeof(on));
+    ok(!ret, "failed to set IP_RECVECN, error %u\n", WSAGetLastError());
+    value = 0;
+    len = sizeof(value);
+    ret = getsockopt(sock, IPPROTO_IP, IP_RECVECN, (char *)&value, &len);
+    ok(!ret && value == 1, "IP_RECVECN returned %d, value %lu, error %u\n", ret, value, WSAGetLastError());
+    value = 1;
+    len = sizeof(value);
+    ret = getsockopt(sock, IPPROTO_IPV6, IPV6_RECVECN, (char *)&value, &len);
+    ok(!ret && !value, "IPV6_RECVECN returned %d, value %lu, error %u\n", ret, value, WSAGetLastError());
+
+    ret = setsockopt(sock, IPPROTO_IPV6, IPV6_RECVECN, (const char *)&on, sizeof(on));
+    ok(!ret, "failed to set IPV6_RECVECN, error %u\n", WSAGetLastError());
+    ret = setsockopt(sock, IPPROTO_IP, IP_RECVECN, (const char *)&off, sizeof(off));
+    ok(!ret, "failed to clear IP_RECVECN, error %u\n", WSAGetLastError());
+    value = 0;
+    len = sizeof(value);
+    ret = getsockopt(sock, IPPROTO_IPV6, IPV6_RECVECN, (char *)&value, &len);
+    ok(!ret && value == 1, "IPV6_RECVECN returned %d, value %lu, error %u\n", ret, value, WSAGetLastError());
+
+    closesocket(sock);
 }
 
 /************* Array containing the tests to run **********/
@@ -15276,6 +15338,7 @@ START_TEST( sock )
     test_ip_pktinfo();
     test_ipv4_cmsg();
     test_ipv6_cmsg();
+    test_dual_stack_recv_options();
     test_extendedSocketOptions();
     test_so_debug();
     test_sockopt_validity();

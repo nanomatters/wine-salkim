@@ -1857,7 +1857,8 @@ enum server_fd_type
 
 #define SERVER_SOCKET_RECV_TOS       0x00000001
 #define SERVER_SOCKET_RECV_TCLASS    0x00000002
-#define SERVER_SOCKET_RECV_ECN       0x00000004
+#define SERVER_SOCKET_RECV_IP_ECN    0x00000004
+#define SERVER_SOCKET_RECV_IPV6_ECN  0x00000008
 
 /* Perform a send on a socket */
 @REQ(send_socket)
