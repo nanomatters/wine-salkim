@@ -544,11 +544,11 @@ error:
     return 0;
 }
 
-static NTSTATUS convert_win_control_message( int sock_fd, struct msghdr *hdr, struct cmsghdr **cmsg, int win_level,
-                                             int win_type, ULONG *maxsize, void *data, int len )
+static NTSTATUS convert_win_control_message( int sock_fd, struct cmsghdr **cmsg, int win_level, int win_type,
+                                             size_t *maxsize, const void *data, size_t len )
 {
     struct cmsghdr *current = *cmsg;
-    ULONG msgsize;
+    size_t msgsize;
 
     TRACE( "message level %d, type %d.\n", win_level, win_type );
 
@@ -557,8 +557,9 @@ static NTSTATUS convert_win_control_message( int sock_fd, struct msghdr *hdr, st
     {
         DWORD seg_size;
 
-        if (len != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
-        if ((seg_size = *(DWORD *)data) >= 65536) return STATUS_INVALID_PARAMETER;
+        if (len != sizeof(seg_size)) return STATUS_INVALID_PARAMETER;
+        memcpy( &seg_size, data, sizeof(seg_size) );
+        if (seg_size >= 65536) return STATUS_INVALID_PARAMETER;
         msgsize = CMSG_SPACE(sizeof(uint16_t));
         if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
         current->cmsg_len = CMSG_LEN(sizeof(uint16_t));
@@ -571,17 +572,18 @@ static NTSTATUS convert_win_control_message( int sock_fd, struct msghdr *hdr, st
 #if defined(IP_TOS)
     if (win_level == WS_IPPROTO_IP && win_type == WS_IP_ECN)
     {
-        socklen_t len;
+        socklen_t opt_len = sizeof(int);
         int ecn, tos;
 
-        len = sizeof(tos);
-        if (getsockopt( sock_fd, IPPROTO_IP, IP_TOS, &tos, &len ))
+        if (len != sizeof(ecn)) return STATUS_INVALID_PARAMETER;
+        memcpy( &ecn, data, sizeof(ecn) );
+        if ((unsigned int)ecn >= 3) return STATUS_INVALID_PARAMETER;
+        if (getsockopt( sock_fd, IPPROTO_IP, IP_TOS, &tos, &opt_len ))
         {
             ERR( "getsockopt: %s\n", strerror( errno ) );
             tos = 0;
         }
-        if (len != sizeof(int)) return STATUS_INVALID_PARAMETER;
-        if ((ecn = *(int *)data) >= 3) return STATUS_INVALID_PARAMETER;
+        if (opt_len != sizeof(tos)) return STATUS_INVALID_PARAMETER;
         msgsize = CMSG_SPACE(sizeof(int));
         if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
         current->cmsg_len = CMSG_LEN(sizeof(int));
@@ -594,17 +596,18 @@ static NTSTATUS convert_win_control_message( int sock_fd, struct msghdr *hdr, st
 #if defined(IPV6_TCLASS)
     if (win_level == WS_IPPROTO_IPV6 && win_type == WS_IPV6_ECN)
     {
-        socklen_t len;
+        socklen_t opt_len = sizeof(int);
         int ecn, tclass;
 
-        len = sizeof(tclass);
-        if (getsockopt( sock_fd, IPPROTO_IPV6, IPV6_TCLASS, &tclass, &len ))
+        if (len != sizeof(ecn)) return STATUS_INVALID_PARAMETER;
+        memcpy( &ecn, data, sizeof(ecn) );
+        if ((unsigned int)ecn >= 3) return STATUS_INVALID_PARAMETER;
+        if (getsockopt( sock_fd, IPPROTO_IPV6, IPV6_TCLASS, &tclass, &opt_len ))
         {
             ERR( "getsockopt: %s\n", strerror( errno ) );
             tclass = 0;
         }
-        if (len != sizeof(int)) return STATUS_INVALID_PARAMETER;
-        if ((ecn = *(int *)data) >= 3) return STATUS_INVALID_PARAMETER;
+        if (opt_len != sizeof(tclass)) return STATUS_INVALID_PARAMETER;
         msgsize = CMSG_SPACE(sizeof(int));
         if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
         current->cmsg_len = CMSG_LEN(sizeof(int));
@@ -622,7 +625,7 @@ static NTSTATUS convert_win_control_message( int sock_fd, struct msghdr *hdr, st
     }
 
     *maxsize -= msgsize;
-    if (!(*cmsg = CMSG_NXTHDR(hdr, current))) return STATUS_ACCESS_VIOLATION;
+    *cmsg = (struct cmsghdr *)((char *)current + msgsize);
     return STATUS_SUCCESS;
 }
 
@@ -637,6 +640,59 @@ struct cmsghdr_32
 static size_t cmsg_align_32( size_t len )
 {
     return (len + sizeof(ULONG) - 1) & ~(sizeof(ULONG) - 1);
+}
+
+static NTSTATUS convert_win_control_headers( int fd, const struct iovec *control, struct msghdr *hdr )
+{
+    BOOL wow64 = in_wow64_call();
+    size_t header_size = wow64 ? sizeof(struct cmsghdr_32) : sizeof(WSACMSGHDR);
+    size_t alignment_mask = (wow64 ? sizeof(ULONG) : sizeof(SIZE_T)) - 1;
+    size_t remaining = control->iov_len, maxsize = hdr->msg_controllen;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(hdr);
+    const char *input = control->iov_base;
+    NTSTATUS status;
+
+    if (!input || remaining < header_size) return STATUS_ACCESS_VIOLATION;
+
+    while (remaining >= header_size)
+    {
+        int level, type;
+        size_t len;
+
+        if (wow64)
+        {
+            struct cmsghdr_32 header;
+
+            memcpy( &header, input, sizeof(header) );
+            len = header.cmsg_len;
+            level = header.cmsg_level;
+            type = header.cmsg_type;
+        }
+        else
+        {
+            WSACMSGHDR header;
+
+            memcpy( &header, input, sizeof(header) );
+            len = header.cmsg_len;
+            level = header.cmsg_level;
+            type = header.cmsg_type;
+        }
+
+        /* Bound the length before rounding it up so the alignment cannot overflow. */
+        if (len < header_size || len > (remaining & ~alignment_mask)) return STATUS_INVALID_PARAMETER;
+        if ((status = convert_win_control_message( fd, &cmsg, level, type, &maxsize,
+                                                   input + header_size, len - header_size )))
+            return status;
+
+        len = (len + alignment_mask) & ~alignment_mask;
+        input += len;
+        remaining -= len;
+    }
+
+    /* 64-bit callers can end the buffer with fewer bytes than a header. */
+    if (remaining && alignment_mask == sizeof(ULONG) - 1) return STATUS_INVALID_PARAMETER;
+    hdr->msg_controllen -= maxsize;
+    return STATUS_SUCCESS;
 }
 
 /* we assume that cmsg_data does not require translation, which is currently
@@ -1159,7 +1215,11 @@ NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
 static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
 {
     union unix_sockaddr unix_addr;
-    char control_buffer[512];
+    union
+    {
+        struct cmsghdr align;
+        char data[512];
+    } control_buffer;
     struct msghdr hdr;
     int attempt = 0;
     int sock_type;
@@ -1208,65 +1268,17 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
     hdr.msg_iov = async->iov + async->iov_cursor;
     hdr.msg_iovlen = async->count - async->iov_cursor;
 
-    if (async->control.iov_base)
+    if (async->control.iov_base || async->control.iov_len)
     {
-        SIZE_T input_len = async->control.iov_len;
-        ULONG maxsize = sizeof(control_buffer), msg_size;
-        struct cmsghdr *cmsg;
         NTSTATUS status;
 
-        hdr.msg_control = control_buffer;
-        hdr.msg_controllen = sizeof(control_buffer);
-
-        cmsg = CMSG_FIRSTHDR(&hdr);
-
-        if (in_wow64_call())
+        hdr.msg_control = control_buffer.data;
+        hdr.msg_controllen = sizeof(control_buffer.data);
+        if ((status = convert_win_control_headers( fd, &async->control, &hdr )))
         {
-            struct cmsghdr_32 *win_cmsg;
-
-            if (input_len < cmsg_align_32(sizeof(*win_cmsg))) return STATUS_ACCESS_VIOLATION;
-            win_cmsg = async->control.iov_base;
-            while (input_len)
-            {
-                if (input_len < cmsg_align_32(sizeof(*win_cmsg))) return STATUS_INVALID_PARAMETER;
-                msg_size = cmsg_align_32(win_cmsg->cmsg_len);
-                if (input_len < msg_size) return STATUS_INVALID_PARAMETER;
-                if ((status = convert_win_control_message( fd, &hdr, &cmsg, win_cmsg->cmsg_level, win_cmsg->cmsg_type, &maxsize,
-                                                           win_cmsg + 1, win_cmsg->cmsg_len - cmsg_align_32(sizeof(*win_cmsg)) )))
-                {
-                    WARN( "Failed to convert control message, status %#x.\n", status );
-                    return status;
-                }
-                win_cmsg = (struct cmsghdr_32 *)((char *)win_cmsg + msg_size);
-                input_len -= msg_size;
-            }
+            WARN( "Failed to convert control message, status %#x.\n", status );
+            return status;
         }
-        else
-        {
-            WSACMSGHDR *win_cmsg;
-
-            if (input_len < WSA_CMSG_ALIGN(sizeof(*win_cmsg))) return STATUS_ACCESS_VIOLATION;
-            win_cmsg = async->control.iov_base;
-            while (input_len)
-            {
-                if (input_len < WSA_CMSG_ALIGN(sizeof(*win_cmsg)))
-                {
-                    if (is_old_wow64()) return STATUS_INVALID_PARAMETER;
-                    break;
-                }
-                msg_size = WSA_CMSG_ALIGN(win_cmsg->cmsg_len);
-                if (input_len < msg_size) return STATUS_INVALID_PARAMETER;
-                if ((status = convert_win_control_message( fd, &hdr, &cmsg, win_cmsg->cmsg_level, win_cmsg->cmsg_type, &maxsize,
-                                                           win_cmsg + 1, win_cmsg->cmsg_len - WSA_CMSG_ALIGN(sizeof(*win_cmsg)) )))
-                {
-                    WARN( "Failed to convert control message, status %#x.\n", status );
-                    return status;
-                }
-                win_cmsg = (WSACMSGHDR *)((char *)win_cmsg + msg_size);
-                input_len -= msg_size;
-            }
-        }
-        hdr.msg_controllen = sizeof(control_buffer) - maxsize;
     }
 
     while ((ret = sendmsg( fd, &hdr, async->unix_flags )) == -1)

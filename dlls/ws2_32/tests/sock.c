@@ -8061,6 +8061,13 @@ static void test_WSASendMsg_control(void)
     ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
     ok( ret && WSAGetLastError() == WSAEINVAL, "got ret %d, error %u.\n", ret, WSAGetLastError() );
 
+    cmsg->cmsg_len = WSA_CMSG_LEN(0);
+    msg.Control.len = control_len - WSA_CMSG_ALIGN(sizeof(int));
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEINVAL, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
+    cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(int));
+    msg.Control.len = control_len;
     *(int *)WSA_CMSG_DATA(cmsg) = 2;
     ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
     ok( !ret, "got error %u.\n", WSAGetLastError() );
@@ -8116,6 +8123,11 @@ static void test_WSASendMsg_control(void)
 
     cmsg->cmsg_level = IPPROTO_IPV6;
     cmsg->cmsg_type = IPV6_ECN;
+    cmsg->cmsg_len = WSA_CMSG_LEN(0);
+    msg.Control.len = WSA_CMSG_ALIGN(cmsg->cmsg_len);
+    ret = pWSASendMsg( sock, &msg, 0, &sent, NULL, NULL );
+    ok( ret && WSAGetLastError() == WSAEINVAL, "got ret %d, error %u.\n", ret, WSAGetLastError() );
+
     cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(int));
     *(int *)WSA_CMSG_DATA(cmsg) = 2;
     control_len += WSA_CMSG_ALIGN(WSA_CMSG_LEN(sizeof(int)));
