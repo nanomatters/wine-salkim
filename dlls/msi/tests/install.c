@@ -890,6 +890,13 @@ static const char md2_component_dat[] =
     "maximus\t{8C21B274-9F91-4B48-B54D-C68D547B41BD}\tBINDIR\t0\t\tmaximus\n"
     "augustus\t{5D8C76A2-1E3B-4E59-9C2F-0A4B7D1E6F38}\tINSTALLDIR\t0\t\taugustus\n";
 
+static const char md_regkey_component_dat[] =
+    "Component\tComponentId\tDirectory_\tAttributes\tCondition\tKeyPath\n"
+    "s72\tS38\ts72\ti2\tS255\tS72\n"
+    "Component\tComponent\n"
+    "maximus\t{5164AB36-5B0E-4CEE-A8DD-C1BE4DCFFBE0}\tTARGETDIR\t4\t\ttargetdir\n"
+    "augustus\t{5D8C76A2-1E3B-4E59-9C2F-0A4B7D1E6F38}\tINSTALLDIR\t0\t\taugustus\n";
+
 static const char md_feature_dat[] =
     "Feature\tFeature_Parent\tTitle\tDescription\tDisplay\tLevel\tDirectory_\tAttributes\n"
     "s38\tS38\tL64\tL255\tI2\ti2\tS72\ti2\n"
@@ -910,6 +917,12 @@ static const char md_registry_dat[] =
     "Registry\tRegistry\n"
     "targetdir\t2\tSOFTWARE\\Wine\\msitest_md\tTARGETDIR\t[TARGETDIR]\tmaximus\n"
     "installdir\t2\tSOFTWARE\\Wine\\msitest_md\tINSTALLDIR\t[INSTALLDIR]\tmaximus";
+
+static const char md_regkey_registry_dat[] =
+    "Registry\tRoot\tKey\tName\tValue\tComponent_\n"
+    "s72\ti2\tl255\tL255\tL0\ts72\n"
+    "Registry\tRegistry\n"
+    "targetdir\t1\tSOFTWARE\\Wine\\msitest_regkey\tTARGETDIR\t[TARGETDIR]\tmaximus\n";
 
 static const char md_property_dat[] =
     "Property\tValue\n"
@@ -954,12 +967,26 @@ static const char md_custom_action_dat[] =
     "SetINSTALLDIR\t51\tINSTALLDIR\t[ProgramFilesFolder]msitest_md\n"
     "SetARPINSTALLLOCATION\t51\tARPINSTALLLOCATION\t[INSTALLDIR]\n";
 
+static const char md_regkey_custom_action_dat[] =
+    "Action\tType\tSource\tTarget\n"
+    "s72\ti2\tS64\tS0\n"
+    "CustomAction\tAction\n"
+    "SetINSTALLDIR\t51\tINSTALLDIR\t[ProgramFilesFolder]msitest_md\n"
+    "SetARPINSTALLLOCATION\t51\tARPINSTALLLOCATION\t[TARGETDIR]\n";
+
 static const char md_file_dat[] =
     "File\tComponent_\tFileName\tFileSize\tVersion\tLanguage\tAttributes\tSequence\n"
     "s72\ts72\tl255\ti4\tS72\tS20\tI2\ti2\n"
     "File\tFile\n"
     "maximus\tmaximus\tmaximus\t500\t\t\t8192\t1\n"
     "augustus\taugustus\taugustus\t500\t\t\t8192\t2";
+
+static const char md_regkey_file_dat[] =
+    "File\tComponent_\tFileName\tFileSize\tVersion\tLanguage\tAttributes\tSequence\n"
+    "s72\ts72\tl255\ti4\tS72\tS20\tI2\ti2\n"
+    "File\tFile\n"
+    "maximus\tmaximus\tmsiregkeytest.dat\t500\t\t\t8192\t1\n"
+    "augustus\taugustus\taugustus\t500\t\t\t8192\t2\n";
 
 static const char md_media_dat[] =
     "DiskId\tLastSequence\tDiskPrompt\tCabinet\tVolumeLabel\tSource\n"
@@ -2015,6 +2042,20 @@ static const msi_table md2_tables[] =
     ADD_TABLE(md_custom_action),
     ADD_TABLE(md_media),
     ADD_TABLE(md2_property)
+};
+
+static const msi_table md_regkey_tables[] =
+{
+    ADD_TABLE(md_regkey_component),
+    ADD_TABLE(md_directory),
+    ADD_TABLE(md_feature),
+    ADD_TABLE(md_feature_comp),
+    ADD_TABLE(md_regkey_file),
+    ADD_TABLE(md_regkey_registry),
+    ADD_TABLE(md_install_exec_seq),
+    ADD_TABLE(md_regkey_custom_action),
+    ADD_TABLE(md_media),
+    ADD_TABLE(md_property)
 };
 
 static const msi_table aup_tables[] =
@@ -5475,6 +5516,41 @@ error:
     RemoveDirectoryA("msitest");
 }
 
+static void test_maintenance_regkey_dir(void)
+{
+    static const char filename[] = "msiregkeytest.dat";
+    static const char target_path[] = "C:\\msitest_regkey\\msiregkeytest.dat";
+    static const char root_path[] = "C:\\msiregkeytest.dat";
+    UINT r;
+
+    create_file_data(filename, filename, 500);
+    create_database(msifile, md_regkey_tables, ARRAY_SIZE(md_regkey_tables));
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+
+    r = MsiInstallProductA(msifile, "TARGETDIR=C:\\msitest_regkey\\");
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    if (r != ERROR_SUCCESS) goto cleanup;
+
+    ok(file_exists(target_path), "File did not install in TARGETDIR\n");
+    ok(DeleteFileA(target_path), "Could not delete the installed file, error %lu\n", GetLastError());
+    r = MsiInstallProductA(msifile, "REINSTALL=ALL REINSTALLMODE=amus");
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    ok(file_exists(target_path), "Repair missed the installed location\n");
+    ok(!file_exists(root_path), "Repair installed the file in the drive root\n");
+
+    r = MsiInstallProductA(msifile, "REMOVE=ALL");
+    ok(r == ERROR_SUCCESS, "Expected ERROR_SUCCESS, got %u\n", r);
+    ok(!file_exists(target_path), "File not removed\n");
+
+cleanup:
+    DeleteFileA(root_path);
+    DeleteFileA(target_path);
+    RemoveDirectoryA("C:\\msitest_regkey");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "SOFTWARE\\Wine\\msitest_regkey");
+    DeleteFileA(msifile);
+    DeleteFileA(filename);
+}
+
 static void test_allusers_prop(void)
 {
     UINT r;
@@ -6833,6 +6909,7 @@ START_TEST(install)
     test_installed_prop();
     test_maintenance_dirs();
     test_maintenance_dirs_modify();
+    test_maintenance_regkey_dir();
     test_file_in_use();
     test_file_in_use_cab();
     test_allusers_prop();

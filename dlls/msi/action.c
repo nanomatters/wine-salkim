@@ -2223,7 +2223,11 @@ static ULONGLONG get_volume_space_required( MSIPACKAGE *package )
 /* Installed components stay where they are, regardless of what the directory table says */
 static void set_installed_component_dirs( MSIPACKAGE *package )
 {
+    BOOL use_install_location = FALSE;
     MSICOMPONENT *comp;
+    DWORD target_len = 0;
+    WCHAR *install_location;
+    HKEY hkey;
 
     LIST_FOR_EACH_ENTRY( comp, &package->components, MSICOMPONENT, entry )
     {
@@ -2233,7 +2237,10 @@ static void set_installed_component_dirs( MSIPACKAGE *package )
 
         if (comp->Installed != INSTALLSTATE_LOCAL || !comp->ComponentId || !comp->Directory) continue;
         if (comp->Attributes & (msidbComponentAttributesRegistryKeyPath | msidbComponentAttributesODBCDataSource))
+        {
+            if (!wcscmp( comp->Directory, L"TARGETDIR" )) use_install_location = TRUE;
             continue;
+        }
 
         state = MsiGetComponentPathExW( package->ProductCode, comp->ComponentId, NULL, package->Context, &dummy, &len );
         if (state != INSTALLSTATE_MOREDATA || len < 3) continue;
@@ -2241,14 +2248,29 @@ static void set_installed_component_dirs( MSIPACKAGE *package )
         if (!(path = malloc( len * sizeof(*path) ))) continue;
         state = MsiGetComponentPathExW( package->ProductCode, comp->ComponentId, NULL, package->Context, path, &len );
         if ((state == INSTALLSTATE_LOCAL || state == INSTALLSTATE_ABSENT) && len >= 3 &&
-            path[1] == ':' && path[2] == '\\' && (p = wcsrchr( path, '\\' )) != path + 2)
+            path[1] == ':' && path[2] == '\\')
         {
-            *p = 0;
+            if (comp->KeyPath)
+            {
+                p = wcsrchr( path, '\\' );
+                if (p == path + 2) ++p;
+                *p = 0;
+            }
             TRACE("setting %s to installed location %s\n", debugstr_w(comp->Directory), debugstr_w(path));
             msi_set_property( package->db, comp->Directory, path, -1 );
         }
         free( path );
     }
+
+    /* A registry or ODBC key path gives no directory. Keep the product's
+     * install location as a fallback for an installed component in TARGETDIR. */
+    if (!use_install_location || is_admin_install( package )) return;
+    msi_get_property( package->db, L"TARGETDIR", NULL, &target_len );
+    if (target_len || MSIREG_OpenInstallProps( package->ProductCode, package->Context, NULL, &hkey, FALSE )) return;
+    install_location = msi_reg_get_val_str( hkey, INSTALLPROPERTY_INSTALLLOCATIONW );
+    RegCloseKey( hkey );
+    if (install_location && *install_location) msi_set_property( package->db, L"TARGETDIR", install_location, -1 );
+    free( install_location );
 }
 
 static UINT ACTION_CostFinalize(MSIPACKAGE *package)
