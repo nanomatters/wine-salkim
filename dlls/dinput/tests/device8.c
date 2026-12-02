@@ -1641,6 +1641,26 @@ cleanup:
     localized = old_localized;
 }
 
+static void register_test_rawinput( HWND hwnd, USHORT usage )
+{
+    RAWINPUTDEVICE device = {HID_USAGE_PAGE_GENERIC, usage, hwnd ? RIDEV_INPUTSINK : RIDEV_REMOVE, hwnd};
+    BOOL ret;
+
+    ret = RegisterRawInputDevices( &device, 1, sizeof(device) );
+    ok( ret, "RegisterRawInputDevices failed, error %lu\n", GetLastError() );
+}
+
+static void check_rawinput_type( LPARAM lparam, DWORD type )
+{
+    RAWINPUTHEADER header;
+    UINT size = sizeof(header), ret;
+
+    ret = GetRawInputData( (HRAWINPUT)lparam, RID_HEADER, &header, &size, sizeof(header) );
+    ok( ret == sizeof(header), "GetRawInputData returned %u, error %lu\n", ret, GetLastError() );
+    if (ret == sizeof(header))
+        ok( header.dwType == type, "got Raw Input type %lu, expected %lu\n", header.dwType, type );
+}
+
 static UINT mouse_move_count;
 
 static LRESULT CALLBACK mouse_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
@@ -1652,6 +1672,7 @@ static LRESULT CALLBACK mouse_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARA
         ok( HIWORD(lparam) - 107 <= 2, "got HIWORD(lparam) %u\n", HIWORD(lparam) );
         mouse_move_count++;
     }
+    if (msg == WM_INPUT) check_rawinput_type( lparam, RIM_TYPEMOUSE );
     return DefWindowProcA( hwnd, msg, wparam, lparam );
 }
 
@@ -1751,6 +1772,7 @@ static void test_hid_mouse(void)
     SetCursorPos( 100, 100 );
     hwnd = create_foreground_window( TRUE );
     SetWindowLongPtrW( hwnd, GWLP_WNDPROC, (LONG_PTR)mouse_wndproc );
+    register_test_rawinput( hwnd, HID_USAGE_GENERIC_MOUSE );
 
     GetCursorPos( &pos );
     ok( pos.x == 100, "got x %lu\n", pos.x );
@@ -1773,6 +1795,7 @@ static void test_hid_mouse(void)
     todo_wine
     ok( (ULONG)pos.y - 107 <= 2, "got y %lu\n", pos.y );
 
+    register_test_rawinput( NULL, HID_USAGE_GENERIC_MOUSE );
     DestroyWindow( hwnd );
 
 
@@ -3514,6 +3537,7 @@ static LRESULT CALLBACK keyboard_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LP
         if (us_kbd) ok( wparam == 'A', "got wparam %#Ix\n", wparam );
         ok( lparam == 0xc01e0001, "got lparam %#Ix\n", lparam );
     }
+    if (msg == WM_INPUT) check_rawinput_type( lparam, RIM_TYPEKEYBOARD );
     return DefWindowProcA( hwnd, msg, wparam, lparam );
 }
 
@@ -3606,6 +3630,7 @@ static void test_hid_keyboard(void)
 
     hwnd = create_foreground_window( FALSE );
     SetWindowLongPtrW( hwnd, GWLP_WNDPROC, (LONG_PTR)keyboard_wndproc );
+    register_test_rawinput( hwnd, HID_USAGE_GENERIC_KEYBOARD );
 
     key_down_count = 0;
     key_up_count = 0;
@@ -3630,6 +3655,7 @@ static void test_hid_keyboard(void)
     todo_wine
     ok( key_up_count == 1, "got key_up_count %u\n", key_up_count );
 
+    register_test_rawinput( NULL, HID_USAGE_GENERIC_KEYBOARD );
     DestroyWindow( hwnd );
 
 

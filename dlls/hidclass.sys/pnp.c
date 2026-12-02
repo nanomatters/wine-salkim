@@ -69,11 +69,6 @@ static minidriver *find_minidriver(DRIVER_OBJECT *driver)
     return NULL;
 }
 
-/* user32 reserves 1 & 2 for winemouse and winekeyboard,
- * keep this in sync with user_private.h */
-#define WINE_MOUSE_HANDLE 1
-#define WINE_KEYBOARD_HANDLE 2
-
 static UINT32 alloc_rawinput_handle(void)
 {
     static LONG counter = WINE_KEYBOARD_HANDLE + 1;

@@ -232,7 +232,9 @@ static void hid_device_queue_input( struct phys_device *pdo, HID_XFER_PACKET *pa
     if (WaitForSingleObject(pdo->base.steam_overlay_event, 0) == WAIT_OBJECT_0) /* steam overlay is open */
         steam_overlay_open = TRUE;
 
-    if (IsEqualGUID( pdo->base.class_guid, &GUID_DEVINTERFACE_HID ) && !steam_overlay_open)
+    /* Mouse and keyboard handles are reserved for RIM_TYPEMOUSE and RIM_TYPEKEYBOARD. */
+    if (IsEqualGUID( pdo->base.class_guid, &GUID_DEVINTERFACE_HID ) && !steam_overlay_open &&
+        pdo->rawinput_handle != WINE_MOUSE_HANDLE && pdo->rawinput_handle != WINE_KEYBOARD_HANDLE)
     {
         struct hid_packet *hid;
 

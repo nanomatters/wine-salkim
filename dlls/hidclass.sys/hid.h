@@ -36,6 +36,10 @@
 #define DEFAULT_POLL_INTERVAL 200
 #define MAX_POLL_INTERVAL_MSEC 10000
 
+/* Keep these reserved Raw Input handles in sync with win32u and wineserver. */
+#define WINE_MOUSE_HANDLE 1
+#define WINE_KEYBOARD_HANDLE 2
+
 /* Ring buffer functions */
 struct ReportRingBuffer;
 
