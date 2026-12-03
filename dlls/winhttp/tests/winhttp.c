@@ -6491,6 +6491,19 @@ static void test_connection_cache(int port)
     WinHttpCloseHandle(ses);
 }
 
+static const WCHAR * get_raw_header(const WCHAR *headers, const WCHAR *name)
+{
+    const WCHAR *p = headers;
+
+    while (*p)
+    {
+        if (wcsstr(p, name)) return p;
+        p += wcslen(p) + 1;
+    }
+
+    return NULL;
+}
+
 static void test_decompression(void)
 {
     HINTERNET ses, req, con;
@@ -6546,7 +6559,7 @@ static void test_decompression(void)
     headers = malloc( size );
     ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS, NULL, headers, &size, 0 );
     ok( ret, "got %lu\n", GetLastError() );
-    ok( !wcsstr(headers, L"Content-Length"), "Unexpected header\n" );
+    ok( !get_raw_header(headers, L"Content-Length"), "Unexpected header\n" );
     free( headers );
 
     for (;;)
