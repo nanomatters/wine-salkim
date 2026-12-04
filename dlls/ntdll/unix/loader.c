@@ -36,6 +36,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <malloc.h>
@@ -93,6 +94,10 @@
 #include "unix_private.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* server_init_process() ignores SIGPIPE */
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(module);
 
@@ -522,22 +527,20 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
 }
 
 
-/***********************************************************************
- *           exec_wineloader
- *
- * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
- */
-NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info )
+/* The helper has the same Unix architecture as the parent. */
+struct spawn_info
 {
-    WORD machine = pe_info->machine;
-    ULONGLONG res_start = pe_info->base;
-    ULONGLONG res_end = pe_info->base + pe_info->map_size;
+    int socketfd, unixdir, stdin_fd, stdout_fd;
+    unsigned int env_count;
+    BOOL new_session;
+    WORD machine;
+    ULONGLONG res_start, res_end;
+};
+
+static NTSTATUS exec_wineloader( char **argv, const struct spawn_info *info )
+{
     const char *ld_preload = getenv( "LD_PRELOAD" );
     char preloader_reserve[64], socket_env[64];
-
-    if (pe_info->wine_fakedll) res_start = res_end = 0;
-    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady)
-        machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
 
     unsetenv( "WINE_LD_PRELOAD" );
 
@@ -577,14 +580,145 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
 
     signal( SIGPIPE, SIG_DFL );
 
-    snprintf( socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", socketfd );
+    snprintf( socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", info->socketfd );
     snprintf( preloader_reserve, sizeof(preloader_reserve), "WINEPRELOADRESERVE=%x%08x-%x%08x",
-             (UINT)(res_start >> 32), (UINT)res_start, (UINT)(res_end >> 32), (UINT)res_end );
+              (UINT)(info->res_start >> 32), (UINT)info->res_start,
+              (UINT)(info->res_end >> 32), (UINT)info->res_end );
 
     putenv( preloader_reserve );
     putenv( socket_env );
 
-    return loader_exec( argv, machine );
+    return loader_exec( argv, info->machine );
+}
+
+/* The helper starts with a clean environment so LD_PRELOAD constructors run only
+ * in the final process. Restore its environment before selecting the loader. */
+static void run_spawn_helper( char **argv )
+{
+    struct spawn_info info;
+    char *end, **env;
+    long fd = strtol( argv[2], &end, 10 );
+    unsigned int i;
+    FILE *file;
+    pid_t pid;
+
+    if (!*argv[2] || *end || fd < 0 || fd > INT_MAX || !(file = fdopen( fd, "r" ))) _exit(1);
+    if (fread( &info, sizeof(info), 1, file ) != 1) _exit(1);
+    if (info.env_count > INT_MAX || !(env = calloc( (size_t)info.env_count + 1, sizeof(*env) ))) _exit(1);
+    for (i = 0; i < info.env_count; i++)
+    {
+        size_t size = 0;
+        ssize_t len = getdelim( &env[i], &size, 0, file );
+        if (len <= 0 || env[i][len - 1]) _exit(1);
+    }
+    fclose( file );
+    environ = env;
+
+    /* Only the newly exec'd helper is forked. The game keeps its page tables. */
+    if ((pid = fork())) _exit( pid < 0 );
+    if (info.new_session) setsid();
+    if (info.unixdir != -1)
+    {
+        fchdir( info.unixdir );
+        close( info.unixdir );
+    }
+    set_stdio_fd( info.stdin_fd, info.stdout_fd );
+    if (info.stdin_fd > 1) close( info.stdin_fd );
+    if (info.stdout_fd > 1) close( info.stdout_fd );
+    init_paths();
+    exec_wineloader( argv + 1, &info );
+    _exit(1);
+}
+
+NTSTATUS spawn_wineloader( char **argv, int socketfd, int unixdir, int stdin_fd, int stdout_fd,
+                           BOOL new_session, char *winedebug, const struct pe_image_info *pe_info )
+{
+    struct spawn_info info = { .socketfd = socketfd, .unixdir = unixdir, .stdin_fd = stdin_fd,
+                               .stdout_fd = stdout_fd, .new_session = new_session, .machine = pe_info->machine };
+    int fds[] = { -1, socketfd, unixdir, stdin_fd, stdout_fd };
+    char *helper_env[4] = { NULL }, **e, *data = NULL;
+    posix_spawn_file_actions_t actions;
+    unsigned int i, paths = 0;
+    int channel[2], err, result;
+    size_t size = 0, sent = 0;
+    char fd_str[32];
+    pid_t pid, ret;
+    FILE *file;
+
+    if (!pe_info->wine_fakedll)
+    {
+        info.res_start = pe_info->base;
+        info.res_end = pe_info->base + pe_info->map_size;
+    }
+    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady)
+        info.machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+
+    if (!(file = open_memstream( &data, &size ))) return STATUS_NO_MEMORY;
+    fwrite( &info, sizeof(info), 1, file );
+    for (e = environ; *e; e++)
+    {
+        if (winedebug && !strncmp( *e, "WINEDEBUG=", 10 )) continue;
+        if (paths < ARRAY_SIZE(helper_env) - 1 &&
+            (!strncmp( *e, "LD_LIBRARY_PATH=", 16 ) || !strncmp( *e, "DYLD_LIBRARY_PATH=", 18 ) ||
+             !strncmp( *e, "DYLD_FALLBACK_LIBRARY_PATH=", 27 )))
+            helper_env[paths++] = *e;
+        fwrite( *e, strlen(*e) + 1, 1, file );
+        info.env_count++;
+    }
+    if (winedebug)
+    {
+        fwrite( winedebug, strlen(winedebug) + 1, 1, file );
+        info.env_count++;
+    }
+    err = ferror( file ) ? ENOMEM : 0;
+    if (fclose( file ) == EOF) err = errno;
+    if (err) goto done;
+    memcpy( data, &info, sizeof(info) );
+
+    if (create_process_socketpair( channel ) == -1)
+    {
+        err = errno;
+        goto done;
+    }
+    fds[0] = channel[0];
+    snprintf( fd_str, sizeof(fd_str), "%u", channel[0] );
+    /* argv[1] and argv[2] are reused for the final preloader and loader. */
+    argv[0] = (char *)wineloader;
+    argv[1] = (char *)"--wine-spawn";
+    argv[2] = fd_str;
+    if (!(err = posix_spawn_file_actions_init( &actions )))
+    {
+        for (i = 0; i < ARRAY_SIZE(fds) && !err; i++)
+            if (fds[i] >= 0) err = posix_spawn_file_actions_adddup2( &actions, fds[i], fds[i] );
+        if (!err) err = posix_spawn( &pid, wineloader, &actions, NULL, argv, helper_env );
+        posix_spawn_file_actions_destroy( &actions );
+    }
+    close( channel[0] );
+    if (err)
+    {
+        close( channel[1] );
+        goto done;
+    }
+    while (sent < size)
+    {
+        ssize_t len = send( channel[1], data + sent, size - sent, MSG_NOSIGNAL );
+        if (len < 0 && errno == EINTR) continue;
+        if (len <= 0)
+        {
+            err = len < 0 ? errno : EPIPE;
+            break;
+        }
+        sent += len;
+    }
+    close( channel[1] );
+    do ret = waitpid( pid, &result, 0 ); while (ret < 0 && errno == EINTR);
+    if (!err && ret < 0 && errno != ECHILD) err = errno;
+    if (!err && ret == pid && (!WIFEXITED(result) || WEXITSTATUS(result))) err = ENOMEM;
+
+done:
+    free( data );
+    if (err == EAGAIN || err == ENOMEM) return STATUS_NO_MEMORY;
+    return err ? errno_to_status( err ) : STATUS_SUCCESS;
 }
 
 
@@ -2778,6 +2912,8 @@ static void check_command_line( int argc, char *argv[] )
  */
 DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
 {
+    if (argc >= 4 && !strcmp( argv[1], "--wine-spawn" ) && !getenv( "WINELOADERNOEXEC" )) run_spawn_helper( argv );
+
     main_argc = argc;
     main_argv = argv;
 

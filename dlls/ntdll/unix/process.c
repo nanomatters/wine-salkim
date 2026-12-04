@@ -81,15 +81,19 @@ ULONG process_cookie = 0xdeadbeef;
 
 static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
 {
-    char **argv, *arg, *src, *dst;
+    char **argv, *arg, *src, *dst, *buffer;
     int argc, in_quotes = 0, bcount = 0, len = cmdline->Length / sizeof(WCHAR);
 
-    if (!(src = malloc( len * 3 + 1 ))) return NULL;
+    if (!(buffer = src = malloc( len * 3 + 1 ))) return NULL;
     len = ntdll_wcstoumbs( cmdline->Buffer, len, src, len * 3, FALSE );
     src[len++] = 0;
 
     argc = reserved + 2 + len / 2;
-    argv = malloc( argc * sizeof(*argv) + len );
+    if (!(argv = malloc( argc * sizeof(*argv) + len )))
+    {
+        free( buffer );
+        return NULL;
+    }
     arg = dst = (char *)(argv + argc);
     argc = reserved;
     while (*src)
@@ -142,6 +146,7 @@ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
     *dst = 0;
     argv[argc++] = arg;
     argv[argc] = NULL;
+    free( buffer );
     return argv;
 }
 
@@ -336,6 +341,47 @@ static ULONG get_env_size( const RTL_USER_PROCESS_PARAMETERS *params, char **win
 }
 
 
+/* Keep launch-specific descriptors private when other threads start children. */
+static int get_process_fd( HANDLE handle, unsigned int access )
+{
+    int fd, needs_close, ret;
+
+    if (server_get_unix_fd( handle, access, &fd, &needs_close, NULL, NULL )) return -1;
+    if (needs_close && fd > 2) return fd;
+    ret = fcntl( fd, F_DUPFD_CLOEXEC, 3 );
+    if (needs_close) close( fd );
+    return ret;
+}
+
+int create_process_socketpair( int fds[2] )
+{
+    int i, fd, err;
+
+#ifdef SOCK_CLOEXEC
+    if (socketpair( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds ) == -1) return -1;
+#else
+    if (socketpair( AF_UNIX, SOCK_STREAM, 0, fds ) == -1) return -1;
+    if (fcntl( fds[0], F_SETFD, FD_CLOEXEC ) == -1 || fcntl( fds[1], F_SETFD, FD_CLOEXEC ) == -1)
+        goto failed;
+#endif
+    for (i = 0; i < 2; i++)
+    {
+        if (fds[i] > 2) continue;
+        if ((fd = fcntl( fds[i], F_DUPFD_CLOEXEC, 3 )) == -1) goto failed;
+        close( fds[i] );
+        fds[i] = fd;
+    }
+    return 0;
+
+failed:
+    err = errno;
+    close( fds[0] );
+    close( fds[1] );
+    fds[0] = fds[1] = -1;
+    errno = err;
+    return -1;
+}
+
 /***********************************************************************
  *           get_unix_curdir
  */
@@ -358,7 +404,7 @@ static int get_unix_curdir( const RTL_USER_PROCESS_PARAMETERS *params )
                              FILE_SHARE_READ | FILE_SHARE_DELETE,
                              FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 );
     if (status) goto done;
-    wine_server_handle_to_fd( handle, FILE_TRAVERSE, &fd, NULL );
+    fd = get_process_fd( handle, FILE_TRAVERSE );
     NtClose( handle );
 
 done:
@@ -372,7 +418,7 @@ done:
 /***********************************************************************
  *           set_stdio_fd
  */
-static void set_stdio_fd( int stdin_fd, int stdout_fd )
+void set_stdio_fd( int stdin_fd, int stdout_fd )
 {
     int fd = -1;
 
@@ -385,7 +431,7 @@ static void set_stdio_fd( int stdin_fd, int stdout_fd )
 
     if (stdin_fd != 0) dup2( stdin_fd, 0 );
     if (stdout_fd != 1) dup2( stdout_fd, 1 );
-    if (fd != -1) close( fd );
+    if (fd > 1) close( fd );
 }
 
 
@@ -404,60 +450,26 @@ static BOOL is_unix_console_handle( HANDLE handle )
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
                                int unixdir, char *winedebug, const struct pe_image_info *pe_info )
 {
-    NTSTATUS status = STATUS_SUCCESS;
+    NTSTATUS status = STATUS_NO_MEMORY;
     int stdin_fd = -1, stdout_fd = -1;
-    pid_t pid;
+    BOOL new_session;
     char **argv;
 
-    if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
-        isatty(0) && is_unix_console_handle( params->hStdInput ))
-        stdin_fd = 0;
-
-    if (wine_server_handle_to_fd( params->hStdOutput, FILE_WRITE_DATA, &stdout_fd, NULL ) &&
-        isatty(1) && is_unix_console_handle( params->hStdOutput ))
-        stdout_fd = 1;
-
-    if (!(pid = fork()))  /* child */
+    new_session = (peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
+                  params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
+                  params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW || !params->ConsoleHandle;
+    if (!new_session)
     {
-        if (!(pid = fork()))  /* grandchild */
-        {
-            if ((peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
-                params->ConsoleHandle == NULL)
-            {
-                setsid();
-                set_stdio_fd( -1, -1 );  /* close stdin and stdout */
-            }
-            else set_stdio_fd( stdin_fd, stdout_fd );
-
-            if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
-            if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
-
-            if (winedebug) putenv( winedebug );
-            if (unixdir != -1)
-            {
-                fchdir( unixdir );
-                close( unixdir );
-            }
-            argv = build_argv( &params->CommandLine, 2 );
-
-            exec_wineloader( argv, socketfd, pe_info );
-            _exit(1);
-        }
-
-        _exit(pid == -1);
+        stdin_fd = get_process_fd( params->hStdInput, FILE_READ_DATA );
+        if (stdin_fd == -1 && isatty(0) && is_unix_console_handle( params->hStdInput )) stdin_fd = 0;
+        stdout_fd = get_process_fd( params->hStdOutput, FILE_WRITE_DATA );
+        if (stdout_fd == -1 && isatty(1) && is_unix_console_handle( params->hStdOutput )) stdout_fd = 1;
     }
-
-    if (pid != -1)
+    if ((argv = build_argv( &params->CommandLine, 3 )))
     {
-        /* reap child */
-        pid_t wret;
-        do {
-            wret = waitpid(pid, NULL, 0);
-        } while (wret < 0 && errno == EINTR);
+        status = spawn_wineloader( argv, socketfd, unixdir, stdin_fd, stdout_fd, new_session, winedebug, pe_info );
+        free( argv );
     }
-    else status = STATUS_NO_MEMORY;
 
     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
@@ -614,7 +626,8 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
                 fchdir( unixdir );
                 close( unixdir );
             }
-            execv( unix_name, argv );
+            if (argv) execv( unix_name, argv );
+            else errno = ENOMEM;
         }
 
         if (pid <= 0)  /* grandchild if exec failed or child if fork failed */
@@ -798,7 +811,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* create the socket for the new process */
 
-    if (socketpair( PF_UNIX, SOCK_STREAM, 0, socketfd ) == -1)
+    if (create_process_socketpair( socketfd ) == -1)
     {
         status = STATUS_TOO_MANY_OPENED_FILES;
         free( objattr );
