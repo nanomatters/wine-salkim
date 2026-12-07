@@ -1095,7 +1095,7 @@ BOOL wayland_process_init(void)
         TRACE("HWND dmabuf forwarding will wait for GPU completion\n");
 
     if (!process_wayland.zwlr_layer_shell_v1)
-        WARN("Wayland compositor doesn't support optional zwlr_layer_shell_v1 (some tray menus may be misplaced)\n");
+        WARN("Wayland compositor doesn't support optional zwlr_layer_shell_v1 (tray menus and notifications may be misplaced)\n");
 
     process_wayland.initialized = TRUE;
 

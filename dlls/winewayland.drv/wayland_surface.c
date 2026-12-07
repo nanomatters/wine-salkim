@@ -2250,9 +2250,22 @@ static void zwlr_layer_surface_v1_handle_closed(void *private,
                                                 struct zwlr_layer_surface_v1 *layer_surface)
 {
     HWND hwnd = private;
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    enum wayland_layer_kind kind = WAYLAND_LAYER_NONE;
 
     TRACE("hwnd=%p\n", hwnd);
-    wayland_cancel_layer_menu(hwnd);
+    if (!(data = wayland_win_data_get(hwnd))) return;
+    if ((surface = data->wayland_surface) && wayland_surface_is_layer(surface) &&
+        surface->zwlr_layer_surface_v1 == layer_surface)
+    {
+        kind = surface->layer_kind;
+        if (kind == WAYLAND_LAYER_NOTIFICATION) wayland_surface_clear_role(surface);
+    }
+    wayland_win_data_release(data);
+
+    if (kind == WAYLAND_LAYER_MENU) wayland_cancel_layer_menu(hwnd);
+    else if (kind == WAYLAND_LAYER_NOTIFICATION) NtUserPostMessage(hwnd, WM_CLOSE, 0, 0);
 }
 
 static const struct zwlr_layer_surface_v1_listener zwlr_layer_surface_v1_listener =
@@ -2909,28 +2922,12 @@ err:
     ERR("Failed to assign popup role to wayland surface\n");
 }
 
-static struct wl_output *layer_surface_get_output(const RECT *rect, RECT *output_rect,
-                                                  double *output_scale)
-{
-    struct wayland_output *output;
-    struct wl_output *wl_output = NULL;
-
-    if ((output = wayland_output_for_rect(rect, output_rect, output_scale)))
-    {
-        wl_output = output->wl_output;
-        wayland_output_release(output);
-    }
-
-    return wl_output;
-}
-
 static void wayland_surface_update_layer_config(struct wayland_surface *surface,
                                                 const RECT *rect,
                                                 const RECT *output_rect)
 {
     int x = rect->left, y = rect->top;
     int width = rect->right - rect->left, height = rect->bottom - rect->top;
-    uint32_t keyboard_interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
 
     if (surface->layer_output && !IsRectEmpty(output_rect))
     {
@@ -2945,15 +2942,7 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
     height = max(1, height);
 
     zwlr_layer_surface_v1_set_size(surface->zwlr_layer_surface_v1, width, height);
-    zwlr_layer_surface_v1_set_anchor(surface->zwlr_layer_surface_v1,
-                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
     zwlr_layer_surface_v1_set_margin(surface->zwlr_layer_surface_v1, y, 0, 0, x);
-    zwlr_layer_surface_v1_set_exclusive_zone(surface->zwlr_layer_surface_v1, -1);
-    /* The tray menu needs keyboard focus for Esc and key navigation. */
-    keyboard_interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
-    zwlr_layer_surface_v1_set_keyboard_interactivity(surface->zwlr_layer_surface_v1,
-                                                     keyboard_interactivity);
 }
 
 /**********************************************************************
@@ -2961,50 +2950,38 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
  *
  * Gives the layer-shell role to a plain wayland surface.
  */
-void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect)
+void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect,
+                                const struct wayland_layer_config *layer)
 {
-    struct wl_output *output;
-    double initial_scale;
-    RECT output_rect;
-
     TRACE("surface=%p rect=%s\n", surface, wine_dbgstr_rect(rect));
 
     assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_LAYER);
-    output = layer_surface_get_output(rect, &output_rect, &initial_scale);
-
-    if (surface->zwlr_layer_surface_v1 && surface->layer_output != output)
+    if (!surface->zwlr_layer_surface_v1)
     {
-        if (!wayland_surface_clear_role(surface)) return;
+        surface->role = WAYLAND_SURFACE_ROLE_LAYER;
+        surface->layer_kind = layer->kind;
+        surface->layer_initial_input_serial = wayland_activation_get_input_serial(surface->hwnd);
+        surface->layer_output = layer->output;
+        if (layer->output) wayland_output_add_ref(layer->output);
+        surface->zwlr_layer_surface_v1 = zwlr_layer_shell_v1_get_layer_surface(
+                process_wayland.zwlr_layer_shell_v1, surface->wl_surface,
+                layer->output ? layer->output->wl_output : NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+                layer->kind == WAYLAND_LAYER_MENU ? "wine-menu" : "wine-notification");
+        if (!surface->zwlr_layer_surface_v1) goto err;
+        zwlr_layer_surface_v1_add_listener(surface->zwlr_layer_surface_v1,
+                                           &zwlr_layer_surface_v1_listener, surface->hwnd);
+        zwlr_layer_surface_v1_set_anchor(surface->zwlr_layer_surface_v1,
+                ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_exclusive_zone(surface->zwlr_layer_surface_v1, -1);
+        /* Notifications leave keyboard focus with the foreground application. */
+        zwlr_layer_surface_v1_set_keyboard_interactivity(surface->zwlr_layer_surface_v1,
+                layer->kind == WAYLAND_LAYER_MENU ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+                                                  : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        wayland_surface_init_fractional_scale(surface, layer->scale);
+        wayland_surface_sync_alpha(surface);
     }
-
-    if (surface->zwlr_layer_surface_v1)
-    {
-        wayland_surface_update_layer_config(surface, rect, &output_rect);
-        wayland_set_layer_menu_hwnd(surface->hwnd);
-        wayland_surface_commit(surface);
-        wl_display_flush(process_wayland.wl_display);
-        return;
-    }
-
-    if (surface->role && !wayland_surface_clear_role(surface)) return;
-    surface->role = WAYLAND_SURFACE_ROLE_LAYER;
-    surface->layer_output = output;
-
-    surface->zwlr_layer_surface_v1 =
-        zwlr_layer_shell_v1_get_layer_surface(process_wayland.zwlr_layer_shell_v1,
-                                              surface->wl_surface, output,
-                                              ZWLR_LAYER_SHELL_V1_LAYER_TOP,
-                                              "wine-menu");
-    if (!surface->zwlr_layer_surface_v1) goto err;
-    zwlr_layer_surface_v1_add_listener(surface->zwlr_layer_surface_v1,
-                                       &zwlr_layer_surface_v1_listener,
-                                       surface->hwnd);
-
-    wayland_surface_init_fractional_scale(surface, initial_scale);
-    wayland_surface_update_layer_config(surface, rect, &output_rect);
-    wayland_set_layer_menu_hwnd(surface->hwnd);
-    wayland_surface_sync_alpha(surface);
-
+    wayland_surface_update_layer_config(surface, rect, &layer->output_rect);
+    if (layer->kind == WAYLAND_LAYER_MENU) wayland_set_layer_menu_hwnd(surface->hwnd);
     wayland_surface_commit(surface);
     wl_display_flush(process_wayland.wl_display);
 
@@ -3417,14 +3394,16 @@ BOOL wayland_surface_clear_role(struct wayland_surface *surface)
         break;
 
     case WAYLAND_SURFACE_ROLE_LAYER:
-        wayland_clear_layer_menu_hwnd(surface->hwnd);
+        if (surface->layer_kind == WAYLAND_LAYER_MENU) wayland_clear_layer_menu_hwnd(surface->hwnd);
         if (surface->zwlr_layer_surface_v1)
         {
             zwlr_layer_surface_v1_destroy(surface->zwlr_layer_surface_v1);
             surface->zwlr_layer_surface_v1 = NULL;
         }
 
+        if (surface->layer_output) wayland_output_release(surface->layer_output);
         surface->layer_output = NULL;
+        surface->layer_kind = WAYLAND_LAYER_NONE;
         break;
 
     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
@@ -8968,6 +8947,18 @@ void wayland_activation_clear_serial(enum wayland_activation_serial_kind kind, H
     entry = &process_wayland.activation_serials[kind];
     if (entry->hwnd == hwnd) memset(entry, 0, sizeof(*entry));
     pthread_mutex_unlock(&process_wayland.activation_mutex);
+}
+
+uint32_t wayland_activation_get_input_serial(HWND hwnd)
+{
+    const struct wayland_activation_serial *input =
+        &process_wayland.activation_serials[WAYLAND_ACTIVATION_SERIAL_INPUT];
+    uint32_t serial;
+
+    pthread_mutex_lock(&process_wayland.activation_mutex);
+    serial = input->hwnd == hwnd ? input->serial : 0;
+    pthread_mutex_unlock(&process_wayland.activation_mutex);
+    return serial;
 }
 
 uint32_t wayland_activation_get_serial(HWND hwnd)

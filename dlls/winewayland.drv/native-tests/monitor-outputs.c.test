@@ -18,6 +18,7 @@ typedef void *HWND;
 typedef struct { int left, top, right, bottom; } RECT;
 typedef struct { int x, y; } POINT;
 typedef struct { int cx, cy; } SIZE;
+typedef struct { DWORD cbSize; HWND hwndActive, hwndCapture; } GUITHREADINFO;
 struct window_rects { RECT window, client, visible; };
 #define TRUE 1
 #define FALSE 0
@@ -35,11 +36,16 @@ static const char *wine_dbgstr_longlong(uint64_t value) { (void)value; return "o
 #define WS_DISABLED 0x08000000u
 #define WS_CHILD 0x40000000u
 #define WS_EX_TOOLWINDOW 0x80u
+#define WS_EX_LAYERED 0x80000u
+#define WS_EX_TOPMOST 0x8u
+#define WS_EX_APPWINDOW 0x40000u
+#define WS_SYSMENU 0x80000u
 #define WS_MAXIMIZE 0x01000000u
 #define WS_CAPTION 0x00c00000u
 #define WS_THICKFRAME 0x00040000u
 #define WS_OVERLAPPEDWINDOW 0x00cf0000u
 #define WM_WAYLAND_OUTPUT_CHANGE 0x9010u
+#define WM_WINE_UPDATEWINDOWSTATE 0x9012u
 #define SWP_NOSIZE 0x1u
 #define SWP_NOZORDER 0x4u
 #define SWP_NOACTIVATE 0x10u
@@ -60,6 +66,9 @@ static const char *wine_dbgstr_longlong(uint64_t value) { (void)value; return "o
 #define WAYLAND_SURFACE_ROLE_TOPLEVEL 1
 #define WAYLAND_SURFACE_ROLE_SUBSURFACE 2
 #define WAYLAND_SURFACE_ROLE_POPUP 3
+#define WAYLAND_SURFACE_ROLE_LAYER 4
+enum wayland_layer_kind { WAYLAND_LAYER_NONE, WAYLAND_LAYER_MENU, WAYLAND_LAYER_NOTIFICATION };
+struct wayland_layer_config { enum wayland_layer_kind kind; };
 #define WAYLAND_SURFACE_WM_CAPS_MINIMIZE 0x10u
 #define VULKAN_SURFACE_FULLSCREEN_TARGET_FIXED 0
 #define VULKAN_SURFACE_FULLSCREEN_TARGET_WINDOW 1
@@ -114,6 +123,10 @@ struct wayland_surface
     struct wl_surface *wl_surface;
     struct wl_list output_list;
     struct wayland_output *presentation_output;
+    struct wayland_output *layer_output;
+    void *zwlr_layer_surface_v1;
+    enum wayland_layer_kind layer_kind;
+    uint32_t layer_initial_input_serial;
     BOOL output_update_queued;
     int role;
     const struct wl_output *requested_output;
@@ -155,6 +168,8 @@ struct wayland_win_data
     BOOL virtual_desktop, is_fullscreen, has_present_rect, visible;
     BOOL application_fullscreen, updating_output;
     BOOL explicitly_hidden;
+    BOOL shown_without_activation;
+    HWND capture_popup_owner;
     RECT application_fullscreen_rect;
     struct wayland_output *application_fullscreen_output;
     unsigned int configure_state_serial;
@@ -170,10 +185,15 @@ static struct wayland_surface surface, backdrop_surface;
 static struct wayland_win_data window, backdrop;
 static HWND preceding_sibling;
 static RECT protocol_geometry;
+static SIZE layer_size;
+static POINT layer_margin;
 static POINT protocol_backdrop_position;
 static struct wayland_client_surface client;
 static struct wayland_fullscreen_request request;
 static unsigned int posts, raw_positions, position_changes, size_changes, refreshes, exposes;
+static HWND active_hwnd, capture_hwnd;
+static uint32_t input_serial;
+static unsigned int capture_updates;
 static unsigned int fullscreen_sets, fullscreen_unsets, commits;
 static struct wl_output *last_fullscreen_output;
 static unsigned int shared_layout_syncs;
@@ -339,10 +359,34 @@ static BOOL wayland_surface_is_toplevel(struct wayland_surface *value)
 {
     return value->role == WAYLAND_SURFACE_ROLE_TOPLEVEL;
 }
+static DWORD NtUserGetWindowThread(HWND hwnd, DWORD *pid)
+{
+    assert(hwnd == window.hwnd && !pid);
+    return 17;
+}
+static BOOL NtUserGetGUIThreadInfo(DWORD tid, GUITHREADINFO *info)
+{
+    assert(tid == 17 && info->cbSize == sizeof(*info));
+    info->hwndActive = active_hwnd;
+    info->hwndCapture = capture_hwnd;
+    return TRUE;
+}
+static uint32_t wayland_activation_get_input_serial(HWND hwnd)
+{
+    assert(hwnd == window.hwnd);
+    return input_serial;
+}
 static BOOL NtUserPostMessage(HWND hwnd, UINT message, uintptr_t wparam, intptr_t lparam)
 {
-    assert(hwnd == surface.hwnd && message == WM_WAYLAND_OUTPUT_CHANGE);
+    assert(hwnd == surface.hwnd);
     assert(!wparam && !lparam);
+    if (message == WM_WINE_UPDATEWINDOWSTATE)
+    {
+        assert(!lock_depth);
+        ++capture_updates;
+        return TRUE;
+    }
+    assert(message == WM_WAYLAND_OUTPUT_CHANGE);
     ++posts;
     return !post_fail;
 }
@@ -485,6 +529,17 @@ static void NtUserSetRawWindowPos(HWND hwnd, RECT rect, UINT flags, BOOL interna
 void wayland_surface_reset_presentation_output(struct wayland_surface *value);
 struct wayland_win_data *wayland_win_data_get_mapped_backdrop(const struct wayland_win_data *host);
 
+static void zwlr_layer_surface_v1_set_size(void *layer, uint32_t width, uint32_t height)
+{
+    layer_size = (SIZE){width, height};
+}
+
+static void zwlr_layer_surface_v1_set_margin(void *layer, int top, int right, int bottom, int left)
+{
+    assert(!right && !bottom);
+    layer_margin = (POINT){left, top};
+}
+
 /* MONITOR_PRODUCTION_FUNCTIONS */
 
 /* Run the visibility decision extracted from create_wayland_surface. This
@@ -494,7 +549,8 @@ static BOOL root_toplevel_visible(void)
     struct wayland_win_data *data = &window;
     struct wayland_surface *surface = data->wayland_surface;
     struct wayland_surface *owner_surface = NULL, *toplevel_surface = NULL;
-    BOOL subsurface_window = FALSE, use_layer_shell = FALSE;
+    const struct wayland_layer_config no_layer = {WAYLAND_LAYER_NONE}, *layer = &no_layer;
+    BOOL subsurface_window = FALSE;
     BOOL keep_toplevel_mapped, fullscreen_target_active, first_show_minimized;
     DWORD style = data->style;
     BOOL visible = !data->explicitly_hidden && (style & WS_VISIBLE);
@@ -2194,8 +2250,76 @@ static void test_sync_before_window_creation(void)
     cleanup();
 }
 
+static void test_notification_placement(void)
+{
+    const DWORD exstyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED;
+    const RECT output = {-1920, -180, 0, 900};
+    const RECT toast = {-1860, -147, -1401, 33};
+    struct wayland_surface notification = {0};
+
+    assert(is_notification_popup(WS_POPUP, exstyle, NULL, TRUE));
+    assert(!is_notification_popup(WS_POPUP, exstyle, (HWND)1, TRUE));
+    assert(!is_notification_popup(WS_POPUP, exstyle, NULL, FALSE));
+    assert(!is_notification_popup(WS_POPUP | WS_CAPTION, exstyle, NULL, TRUE));
+    assert(!is_notification_popup(WS_POPUP | WS_THICKFRAME, exstyle, NULL, TRUE));
+    assert(!is_notification_popup(WS_CHILD, exstyle, NULL, TRUE));
+    assert(!is_notification_popup(WS_POPUP, exstyle | WS_EX_APPWINDOW, NULL, TRUE));
+    assert(!is_notification_popup(WS_POPUP, exstyle & ~WS_EX_TOPMOST, NULL, TRUE));
+    assert(!is_notification_popup(WS_POPUP, exstyle & ~WS_EX_TOOLWINDOW, NULL, TRUE));
+    assert(!is_notification_popup(WS_POPUP, exstyle & ~WS_EX_LAYERED, NULL, TRUE));
+
+    notification.layer_output = &outputs[0];
+    notification.window.scale = 1.5;
+    wayland_surface_update_layer_config(&notification, &toast, &output);
+    assert(layer_margin.x == 40 && layer_margin.y == 22);
+    assert(layer_size.cx == 306 && layer_size.cy == 120);
+}
+
+static void test_notification_capture(void)
+{
+    HWND host = (HWND)22;
+
+    init();
+    window.shown_without_activation = TRUE;
+    surface.role = WAYLAND_SURFACE_ROLE_LAYER;
+    surface.layer_kind = WAYLAND_LAYER_NOTIFICATION;
+    surface.zwlr_layer_surface_v1 = &surface;
+    surface.layer_initial_input_serial = 12;
+    active_hwnd = host;
+    capture_hwnd = window.hwnd;
+    capture_updates = 0;
+
+    /* A click delivered to this toast after it opened. */
+    input_serial = 13;
+    WAYLAND_SetCapture(window.hwnd, 0);
+    assert(!window.capture_popup_owner && !capture_updates);
+
+    /* Input from a previous showing of the same HWND is irrelevant. */
+    input_serial = 12;
+    active_hwnd = window.hwnd;
+    WAYLAND_SetCapture(window.hwnd, 0);
+    assert(!window.capture_popup_owner && !capture_updates);
+    active_hwnd = host;
+    WAYLAND_SetCapture(window.hwnd, 0);
+    assert(window.capture_popup_owner == host && capture_updates == 1);
+    capture_hwnd = NULL;
+    WAYLAND_SetCapture(NULL, 0);
+    assert(window.capture_popup_owner == host && capture_updates == 1);
+
+    window.capture_popup_owner = NULL;
+    input_serial = 0;
+    WAYLAND_SetCapture(window.hwnd, 0);
+    assert(!window.capture_popup_owner && capture_updates == 1);
+    capture_hwnd = window.hwnd;
+    WAYLAND_SetCapture(window.hwnd, 0);
+    assert(window.capture_popup_owner == host && capture_updates == 2);
+    cleanup();
+}
+
 int main(void)
 {
+    test_notification_capture();
+    test_notification_placement();
     test_backdrop_stacking();
     test_fullscreen_backdrop();
     test_settled_fullscreen_move(FALSE);

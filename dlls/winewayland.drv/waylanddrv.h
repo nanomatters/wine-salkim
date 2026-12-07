@@ -135,6 +135,21 @@ enum wayland_surface_role
     WAYLAND_SURFACE_ROLE_LAYER,
 };
 
+enum wayland_layer_kind
+{
+    WAYLAND_LAYER_NONE,
+    WAYLAND_LAYER_MENU,
+    WAYLAND_LAYER_NOTIFICATION,
+};
+
+struct wayland_layer_config
+{
+    enum wayland_layer_kind kind;
+    struct wayland_output *output;
+    RECT output_rect;
+    double scale;
+};
+
 enum wayland_surface_wm_caps
 {
     WAYLAND_SURFACE_WM_CAPS_CHANGED = (1 << 0),
@@ -704,7 +719,9 @@ struct wayland_surface
         struct
         {
             struct zwlr_layer_surface_v1 *zwlr_layer_surface_v1;
-            struct wl_output *layer_output;
+            struct wayland_output *layer_output; /* retained for the lifetime of the role */
+            enum wayland_layer_kind layer_kind;
+            uint32_t layer_initial_input_serial;
         };
     };
     struct wp_alpha_modifier_surface_v1 *wp_alpha_modifier_surface_v1;
@@ -819,7 +836,8 @@ BOOL wayland_surface_make_subsurface(struct wayland_surface *surface,
                                     struct wayland_surface *parent);
 void wayland_surface_make_popup(struct wayland_surface *surface,
                                 struct wayland_surface *owner);
-void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect);
+void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect,
+                                const struct wayland_layer_config *layer);
 BOOL wayland_surface_clear_role(struct wayland_surface *surface);
 BOOL wayland_surface_unmap(struct wayland_surface *surface);
 void wayland_surface_attach_shm(struct wayland_surface *surface,
@@ -927,6 +945,7 @@ void wayland_activation_set_serial(enum wayland_activation_serial_kind kind,
                                    HWND hwnd, uint32_t serial);
 void wayland_activation_clear_serial(enum wayland_activation_serial_kind kind, HWND hwnd);
 uint32_t wayland_activation_get_serial(HWND hwnd);
+uint32_t wayland_activation_get_input_serial(HWND hwnd);
 void wayland_request_activation(HWND target, struct wayland_surface *requester,
                                 BOOL foreground, uint32_t serial, BOOL set_app_id);
 void wayland_activation_apply_token(struct wayland_win_data *data, const char *token,
@@ -1000,6 +1019,8 @@ struct wayland_win_data
     WCHAR *window_text;
     BOOL visible;
     BOOL explicitly_hidden;
+    BOOL shown_without_activation; /* position-only updates do not change the original show intent */
+    HWND capture_popup_owner;
     DWORD style;
     DWORD exstyle;
     RECT client_rect_in_toplevel;
@@ -1159,6 +1180,7 @@ void WAYLAND_DestroyWindow(HWND hwnd);
 void WAYLAND_FlashWindowEx(FLASHWINFO *info);
 BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect);
 BOOL WAYLAND_SetIMEEnabled(HWND hwnd, BOOL enable);
+void WAYLAND_SetCapture(HWND hwnd, UINT flags);
 void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor);
 BOOL WAYLAND_SetCursorPos(INT x, INT y);
 void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);

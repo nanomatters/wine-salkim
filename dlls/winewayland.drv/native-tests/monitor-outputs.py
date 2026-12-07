@@ -33,7 +33,7 @@ def main():
     repo = here.parents[2]
     args.build_dir.mkdir(parents=True, exist_ok=True)
     names = (
-        ("waylanddrv.h", ("intersect_rect",)),
+        ("waylanddrv.h", ("intersect_rect", "wayland_surface_is_layer")),
         ("wayland_surface.c", (
             "wayland_surface_get_output", "wayland_surface_reset_presentation_output",
             "wayland_surface_clear_outputs", "wayland_surface_queue_output_update",
@@ -41,11 +41,13 @@ def main():
             "wayland_client_surface_get_fullscreen_rect",
             "wayland_client_surface_refresh_fullscreen_targets",
             "wayland_client_surface_update_fullscreen_target",
-            "map_point_to_surface", "set_subsurface_position", "wayland_surface_get_surface_size",
+            "map_point_to_surface", "wayland_surface_coords_from_window", "wayland_surface_update_layer_config",
+            "set_subsurface_position", "wayland_surface_get_surface_size",
             "wayland_surface_get_rect_in_monitor", "wayland_surface_reconfigure_geometry",
             "wayland_surface_config_is_compatible", "wayland_surface_reconfigure_xdg")),
         ("window.c", (
-            "WAYLAND_WindowPosChanging",
+            "WAYLAND_WindowPosChanging", "is_notification_popup",
+            "get_captured_popup_owner", "WAYLAND_SetCapture",
             "wayland_window_style_allows_fullscreen",
             "wayland_win_data_preserves_fullscreen",
             "wayland_win_data_get_requested_fullscreen_rect",

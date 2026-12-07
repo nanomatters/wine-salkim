@@ -91,6 +91,7 @@ static const struct user_driver_funcs waylanddrv_funcs =
     .pSetIMEEnabled = WAYLAND_SetIMEEnabled,
     .pKbdLayerDescriptor = WAYLAND_KbdLayerDescriptor,
     .pReleaseKbdTables = WAYLAND_ReleaseKbdTables,
+    .pSetCapture = WAYLAND_SetCapture,
     .pSetCursor = WAYLAND_SetCursor,
     .pSetCursorPos = WAYLAND_SetCursorPos,
     .pSetDesktopWindow = WAYLAND_SetDesktopWindow,

@@ -807,6 +807,15 @@ static BOOL is_menu_popup_candidate_style(DWORD style, DWORD exstyle)
     return TRUE;
 }
 
+static BOOL is_notification_popup(DWORD style, DWORD exstyle, HWND owner, BOOL shown_without_activation)
+{
+    const DWORD required = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+
+    return shown_without_activation && !owner && (style & WS_POPUP) &&
+           !(style & (WS_CHILD | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU)) &&
+           (exstyle & required) == required && !(exstyle & WS_EX_APPWINDOW);
+}
+
 static BOOL should_defer_unanchored_menu_popup(DWORD style, DWORD exstyle,
                                                BOOL fullscreen, BOOL has_owner)
 {
@@ -889,7 +898,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
 static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *data,
                                                     struct wayland_surface *toplevel_surface,
                                                     struct wayland_surface *owner_surface,
-                                                    BOOL use_layer_shell,
+                                                    const struct wayland_layer_config *layer,
                                                     struct window_surface *window_surface,
                                                     BOOL has_menu_popup_owner,
                                                     BOOL subsurface_window,
@@ -901,6 +910,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     enum wayland_surface_role role;
     BOOL visible, layer_set, keep_toplevel_mapped, fullscreen_target_active;
     BOOL first_show_minimized;
+    BOOL recreate_layer = FALSE;
     BOOL server_decor = FALSE;
     DWORD exstyle = data->exstyle;
     DWORD style = data->style;
@@ -935,7 +945,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     if (!surface || !surface->window.visible)
         visible = visible && layer_set;
 
-    keep_toplevel_mapped = !subsurface_window && !owner_surface && !use_layer_shell &&
+    keep_toplevel_mapped = !subsurface_window && !owner_surface && !layer->kind &&
                            !toplevel_surface && should_keep_toplevel_mapped(
                                    surface, style, data->explicitly_hidden);
     fullscreen_target_active = surface && surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
@@ -950,7 +960,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     /* Cloaking suppresses presentation, not Win32 visibility or painting. */
     if (NtUserIsWindowPresentationCloaked(data->hwnd)) visible = FALSE;
 
-    if (visible && !subsurface_window && !owner_surface && !use_layer_shell && !toplevel_surface &&
+    if (visible && !subsurface_window && !owner_surface && layer->kind != WAYLAND_LAYER_MENU && !toplevel_surface &&
         !wayland_output_layout_intersects_rect(&data->rects.window) &&
         !keep_toplevel_mapped && !fullscreen_target_active && !first_show_minimized)
         visible = FALSE;
@@ -958,7 +968,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     /* If the toplevel has no observable area, make it roleless. */
     if (!visible || (subsurface_window && !toplevel_surface)) role = WAYLAND_SURFACE_ROLE_NONE;
     else if (owner_surface) role = WAYLAND_SURFACE_ROLE_POPUP;
-    else if (use_layer_shell && !IsRectEmpty(&data->rects.window)) role = WAYLAND_SURFACE_ROLE_LAYER;
+    else if (layer->kind && !IsRectEmpty(&data->rects.window)) role = WAYLAND_SURFACE_ROLE_LAYER;
     else if (toplevel_surface) role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
     else if (!client && should_defer_unanchored_menu_popup(style, exstyle,
                                                            data->is_fullscreen,
@@ -967,10 +977,17 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     else if (!IsRectEmpty(&data->rects.window)) role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
     else role = WAYLAND_SURFACE_ROLE_NONE;
 
+    /* A layer's output and namespace are fixed when the role is created.
+     * The initial commit must also be on a surface with no previous buffer. */
+    if (role == WAYLAND_SURFACE_ROLE_LAYER && surface)
+        recreate_layer = surface->role == WAYLAND_SURFACE_ROLE_NONE ||
+                         (surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
+                          (!surface->zwlr_layer_surface_v1 || surface->layer_output != layer->output ||
+                           surface->layer_kind != layer->kind));
+
     /* Keep frame callbacks reachable until registered native presentation returns. */
     if (client && surface && surface->role != WAYLAND_SURFACE_ROLE_NONE &&
-        (surface->role != role ||
-         (role == WAYLAND_SURFACE_ROLE_LAYER && !surface->zwlr_layer_surface_v1)) &&
+        (surface->role != role || recreate_layer) &&
         client_surface_suspend_presentation(&client->client, TRUE))
     {
         TRACE("deferring role change for hwnd=%p while a present is active\n", data->hwnd);
@@ -983,9 +1000,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
         wayland_surface_has_external_commit_owner(parent_surface))
         invalidate_direct_toplevel(parent_surface);
 
-    if (surface && role == WAYLAND_SURFACE_ROLE_LAYER &&
-        (surface->role == WAYLAND_SURFACE_ROLE_NONE ||
-         (surface->role == WAYLAND_SURFACE_ROLE_LAYER && !surface->zwlr_layer_surface_v1)))
+    if (recreate_layer)
     {
         if (client) wayland_client_surface_attach(client, NULL);
         wayland_surface_destroy(data->wayland_surface);
@@ -1034,7 +1049,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
         wayland_surface_make_popup(surface, owner_surface);
         break;
     case WAYLAND_SURFACE_ROLE_LAYER:
-        wayland_surface_make_layer(surface, &data->rects.window);
+        wayland_surface_make_layer(surface, &data->rects.window, layer);
         break;
     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
         if (wayland_surface_make_subsurface(surface, toplevel_surface))
@@ -1541,6 +1556,38 @@ static HWND get_popup_owner(HWND hwnd, HWND owner_hint)
     return owner;
 }
 
+static HWND get_captured_popup_owner(HWND hwnd)
+{
+    GUITHREADINFO info = { .cbSize = sizeof(info) };
+    DWORD tid = NtUserGetWindowThread(hwnd, NULL);
+
+    if (!tid || !NtUserGetGUIThreadInfo(tid, &info) || info.hwndCapture != hwnd) return NULL;
+    return info.hwndActive != hwnd ? info.hwndActive : NULL;
+}
+
+void WAYLAND_SetCapture(HWND hwnd, UINT flags)
+{
+    struct wayland_win_data *data;
+    struct wayland_surface *surface;
+    HWND owner = NULL;
+
+    if (!hwnd || !(data = wayland_win_data_get(hwnd))) return;
+    /* Some controls show their list before taking capture. Keep its parent
+     * until it is hidden, including when capture is released to select an item. */
+    if (data->shown_without_activation && !data->capture_popup_owner &&
+        (surface = data->wayland_surface) && wayland_surface_is_layer(surface) &&
+        surface->layer_kind == WAYLAND_LAYER_NOTIFICATION)
+    {
+        uint32_t serial = wayland_activation_get_input_serial(hwnd);
+
+        /* Taking capture in response to a click on the toast itself leaves it in place. */
+        if (!serial || serial == surface->layer_initial_input_serial)
+            data->capture_popup_owner = owner = get_captured_popup_owner(hwnd);
+    }
+    wayland_win_data_release(data);
+    if (owner) NtUserPostMessage(hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
+}
+
 /* SetWindowPos can explicitly stack an unowned tool window under its host.
  * Retain that relationship across position-only updates while they are still
  * adjacent. An application may pass any hWndInsertAfter with SWP_NOZORDER. */
@@ -1789,13 +1836,13 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     struct wayland_client_surface *client;
     struct wayland_win_data *data, *toplevel_data, *owner_data;
     RECT client_rect_in_toplevel;
-    HWND window_owner = NtUserGetWindowRelative(hwnd, GW_OWNER);
+    HWND window_owner = NtUserGetWindowRelative(hwnd, GW_OWNER), capture_owner = NULL;
     DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
     DWORD exstyle = NtUserGetWindowLongW(hwnd, GWL_EXSTYLE);
     BOOL frameless = NtUserGetProp(hwnd, frameless_window_prop) != NULL;
     BOOL client_rect_in_toplevel_valid;
     BOOL managed = FALSE, visible = NtUserIsWindowVisible(hwnd), fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
-    BOOL tray_menu = swp_flags & WINE_SWP_TRAY_MENU;
+    BOOL tray_menu = swp_flags & WINE_SWP_TRAY_MENU, notification = FALSE;
     BOOL continue_configure = FALSE;
     BOOL update_owned;
     BOOL update_inferred;
@@ -1811,13 +1858,29 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     BOOL initial_state_committed = FALSE;
     BOOL application_fullscreen = FALSE;
     RECT application_fullscreen_rect = {0};
-    BOOL use_layer_shell = FALSE;
+    struct wayland_layer_config layer = {0};
     BOOL preserve_fullscreen = FALSE;
     BOOL updating_output = FALSE;
     BOOL update_fullscreen_target = FALSE;
 
     if ((data = wayland_win_data_get(hwnd)))
     {
+        if ((swp_flags & SWP_HIDEWINDOW) || !(swp_flags & SWP_NOACTIVATE))
+        {
+            data->shown_without_activation = FALSE;
+            data->capture_popup_owner = NULL;
+        }
+        else if (swp_flags & SWP_SHOWWINDOW)
+            data->shown_without_activation = TRUE;
+        notification = !data->virtual_desktop && !tray_menu && surface && process_wayland.zwlr_layer_shell_v1 &&
+                       is_notification_popup(style, exstyle, window_owner, data->shown_without_activation);
+        if (notification)
+        {
+            if (!data->capture_popup_owner && ((swp_flags & SWP_SHOWWINDOW) || !data->wayland_surface ||
+                !wayland_surface_is_layer(data->wayland_surface)))
+                data->capture_popup_owner = get_captured_popup_owner(hwnd);
+            capture_owner = data->capture_popup_owner;
+        }
         if (data->subsurface_below_parent && (owner_data = wayland_win_data_get_nolock(data->subsurface_parent)) &&
             owner_data->fullscreen_backdrop == hwnd)
             previous_backdrop_parent = data->subsurface_parent;
@@ -1868,7 +1931,13 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
             subsurface_parent = backdrop_parent;
             subsurface_below_parent = !!backdrop_parent;
         }
-        popup_owner = backdrop_parent ? NULL : get_popup_owner(hwnd, owner_hint);
+        /* A captured list belongs to the active window. A desktop notification
+         * can overlap a window without belonging to it. */
+        notification = notification && !fullscreen && !wayland_is_popup_menu_class(hwnd);
+        popup_owner = NULL;
+        if (!backdrop_parent && (!notification || capture_owner))
+            popup_owner = get_popup_owner(hwnd, notification ? capture_owner : owner_hint);
+        if (popup_owner) notification = FALSE;
 
         /* xdg_popups always stack above their parent. Preserve the actual
          * Win32 order for inferred background helpers with a subsurface.
@@ -1901,14 +1970,15 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         {
             managed = FALSE;
             toplevel = NULL;
-            use_layer_shell = TRUE;
+            layer.kind = WAYLAND_LAYER_MENU;
         }
         else if (!managed && surface)
         {
             toplevel = NULL;
             owner = popup_owner;
-            use_layer_shell = owner && process_wayland.zwlr_layer_shell_v1 &&
-                              is_layer_shell_menu_popup(hwnd);
+            if (notification) layer.kind = WAYLAND_LAYER_NOTIFICATION;
+            else if (owner && process_wayland.zwlr_layer_shell_v1 && is_layer_shell_menu_popup(hwnd))
+                layer.kind = WAYLAND_LAYER_MENU;
         }
     }
 
@@ -1937,7 +2007,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
             toplevel_surface = owner_surface;
         owner_surface = NULL;
     }
-    if (owner_surface) use_layer_shell = FALSE;
+    if (owner_surface) layer.kind = WAYLAND_LAYER_NONE;
     /* Cycles can occur during some transition states.
      * They can be corrected the next time their position updates (after the toplevel gets its role)
      * otherwise these windows will remain as toplevels. */
@@ -2067,12 +2137,15 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
             data->wayland_surface = NULL;
         }
     }
-    else if (wayland_win_data_create_wayland_surface(data, toplevel_surface, owner_surface,
-                                                     use_layer_shell, surface,
-                                                     menu_popup_owner != NULL, subsurface_parent != NULL,
-                                                     foreground, &initial_state_committed))
+    else
     {
-        if (!initial_state_committed) wayland_win_data_update_wayland_state(data);
+        if (layer.kind)
+            layer.output = wayland_output_for_rect(&new_rects->window, &layer.output_rect, &layer.scale);
+        if (wayland_win_data_create_wayland_surface(data, toplevel_surface, owner_surface, &layer, surface,
+                                                    menu_popup_owner != NULL, subsurface_parent != NULL,
+                                                    foreground, &initial_state_committed) && !initial_state_committed)
+            wayland_win_data_update_wayland_state(data);
+        if (layer.output) wayland_output_release(layer.output);
     }
 
     if (previous_backdrop_parent && previous_backdrop_parent != backdrop_parent &&
@@ -2748,16 +2821,14 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
     if (offset == GWL_STYLE)
     {
         data->style = style->styleNew;
-        refresh_overlay = changed & (WS_POPUP | WS_CAPTION | WS_SYSMENU);
+        refresh_overlay = changed & (WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CHILD | WS_THICKFRAME);
         if (data->fullscreen_backdrop || data->subsurface_below_parent)
-            refresh_overlay |= changed & (WS_DISABLED | WS_CHILD | WS_THICKFRAME);
+            refresh_overlay |= changed & WS_DISABLED;
     }
     else if (offset == GWL_EXSTYLE)
     {
         data->exstyle = style->styleNew;
-        refresh_overlay = changed & (WS_EX_LAYERED | WS_EX_APPWINDOW);
-        if (data->fullscreen_backdrop || data->subsurface_below_parent)
-            refresh_overlay |= changed & WS_EX_TOOLWINDOW;
+        refresh_overlay = changed & (WS_EX_LAYERED | WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
     }
 
     /* Changing WS_EX_LAYERED resets attributes */
@@ -2970,6 +3041,14 @@ void WAYLAND_ActivateWindow(HWND hwnd, HWND previous)
 
     if ((data = wayland_win_data_get(hwnd)))
     {
+        if (foreground && data->shown_without_activation)
+        {
+            data->shown_without_activation = FALSE;
+            data->capture_popup_owner = NULL;
+            if (data->wayland_surface && wayland_surface_is_layer(data->wayland_surface) &&
+                data->wayland_surface->layer_kind == WAYLAND_LAYER_NOTIFICATION)
+                NtUserPostMessage(hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
+        }
         if (data->wayland_surface && wayland_surface_is_toplevel(data->wayland_surface) &&
             foreground)
             token = wayland_take_process_activation_token();
