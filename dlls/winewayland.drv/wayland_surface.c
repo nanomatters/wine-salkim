@@ -6424,16 +6424,17 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
         }
     }
 
-    if (update_mode == WAYLAND_DMABUF_UPDATE_ALL &&
-        data && !data->window_contents && wayland_surface_has_hwnd_dmabuf_content(surface))
-        wayland_surface_attach_transparent_carrier(surface);
-
+    /* Changing the carrier commits the parent, so stage the final stacking order first. */
     if (any_new && data && data->client_surface && data->client_surface->wl_subsurface &&
         data->client_surface->toplevel == surface->hwnd)
     {
         wayland_client_surface_stack(surface, data->client_surface,
                                      data->client_surface->stack_above_parent);
     }
+
+    if (update_mode == WAYLAND_DMABUF_UPDATE_ALL &&
+        data && !data->window_contents && wayland_surface_has_hwnd_dmabuf_content(surface))
+        wayland_surface_attach_transparent_carrier(surface);
 
     /* Reconfiguration may have staged parent geometry even without a frame. */
     wayland_surface_commit_pending_state(surface);
