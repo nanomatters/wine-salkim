@@ -112,6 +112,14 @@ change.
 
 ## Monitor placement and fullscreen targets
 
+`make output-hdr-check WINE_OBJDIR=/path/to/configured/wine WINE_SRCDIR=/path/to/wine`
+tests monitor publication against simulated connector properties, including dimmed SDR,
+HDR with and without headroom, unavailable connector state and explicit overrides.
+It also delivers Wayland colour changes before simulated KMS commits and checks
+that a delayed connector read corrects the published state in both directions.
+It requires a configured Linux build with libdrm HDR metadata support and generated
+Wayland protocol headers.
+
 `make monitor-check BUILD_DIR=/path/to/build` runs seven suites that compile
 the production C functions with injected platform calls:
 

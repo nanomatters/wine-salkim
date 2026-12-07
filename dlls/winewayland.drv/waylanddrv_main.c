@@ -243,7 +243,7 @@ static int dispatch_events(void)
         fds[0].events |= POLLOUT;
     }
 
-    ret = poll(fds, ARRAY_SIZE(fds), wayland_clipboard_dispatch_timeout());
+    ret = poll(fds, ARRAY_SIZE(fds), wayland_output_dispatch_timeout(wayland_clipboard_dispatch_timeout()));
     if (ret < 0 || !(fds[0].revents & (POLLIN | POLLERR | POLLHUP)))
         wl_display_cancel_read(display);
     else if (wl_display_read_events(display) < 0)
@@ -254,6 +254,7 @@ static int dispatch_events(void)
      * driver locks or issue Wayland requests, including frame imports. */
     wayland_clipboard_cleanup_thread();
     if (wl_display_dispatch_queue_pending(display, queue) < 0) return -1;
+    wayland_output_recheck_hdr();
     if (!(fds[1].revents & POLLIN)) return 0;
 
     count = epoll_wait(dmabuf_epoll_fd, events, ARRAY_SIZE(events), 0);
@@ -281,6 +282,7 @@ static void wayland_read_events_thread(void *arg)
     NtUserGetThreadInfo()->top_window = HandleToULong(reader_desktop);
     pthread_mutex_unlock(&reader_mutex);
 
+    wayland_output_init_hdr_recheck();
     while (dispatch_events() != -1) continue;
     /* This function only returns on a fatal error, e.g., if our connection
      * to the Wayland server is lost. */

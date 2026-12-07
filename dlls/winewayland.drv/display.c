@@ -317,7 +317,7 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
                                        void *param, struct output_info *output_info,
                                        struct output_info *primary)
 {
-    const struct wayland_output_state *output = output_info->output;
+    struct wayland_output_state *output = output_info->output;
     BOOL desktop_hdr_enabled, panel_hdr_supported;
     const char *env;
     struct gdi_monitor monitor = {0};
@@ -329,11 +329,7 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
             output_info->y + output_info->output->current_mode->height);
     OffsetRect(&monitor.rc_monitor, -primary->x, -primary->y);
 
-    monitor.edid_len = wayland_generic_output_get_edid_override(output_info->output->name,
-                                                                &monitor.edid);
-    if (!monitor.edid_len)
-        monitor.edid_len = wayland_generic_output_get_edid_sysfs(output_info->output->name,
-                                                                 &monitor.edid);
+    monitor.edid_len = wayland_output_get_edid_and_hdr_state(output, &monitor.edid, &output->published_drm_hdr);
 
     if (monitor.edid_len)
         panel_hdr_supported = wayland_output_get_edid_hdr_info(monitor.edid, monitor.edid_len,
@@ -345,16 +341,21 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
 
     monitor.hdr_supported = panel_hdr_supported && wayland_color_manager_can_present_bt2100();
     desktop_hdr_enabled = output->supports_hdr;
-    /* With no headroom, a BT.2020 container targeting the EDID's HDR peak is
-     * additional evidence of HDR mode. This is a heuristic: wide-gamut SDR
-     * can also use BT.2020. Require the real EDID peak and allow one nit for
-     * rounding, without treating compositor capability alone as active HDR. */
-    if (!desktop_hdr_enabled && monitor.hdr_supported && edid_max_luminance &&
-        output->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 &&
-        output->ref_lum >= output->max_target_lum &&
-        output->max_target_lum >= edid_max_luminance - 1 &&
-        output->max_target_lum <= edid_max_luminance + 1)
+    /* Dimming SDR white can create luminance headroom on an SDR link. */
+    if (output->published_drm_hdr != WAYLAND_HDR_UNKNOWN)
     {
+        desktop_hdr_enabled = output->published_drm_hdr == WAYLAND_HDR_ENABLED;
+        TRACE("Output %s has DRM HDR enabled=%u (target=%u reference=%u)\n",
+              output->name, desktop_hdr_enabled, output->max_target_lum, output->ref_lum);
+    }
+    else if (!desktop_hdr_enabled && monitor.hdr_supported && edid_max_luminance &&
+             output->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 &&
+             output->ref_lum >= output->max_target_lum &&
+             output->max_target_lum >= edid_max_luminance - 1 &&
+             output->max_target_lum <= edid_max_luminance + 1)
+    {
+        /* With no headroom, a BT.2020 container targeting the EDID's HDR peak is
+         * additional evidence of HDR mode. Wide-gamut SDR can also use BT.2020. */
         TRACE("Inferring HDR for %s from BT.2020 and EDID peak %u (target=%u reference=%u)\n",
               output->name, edid_max_luminance, output->max_target_lum, output->ref_lum);
         desktop_hdr_enabled = TRUE;

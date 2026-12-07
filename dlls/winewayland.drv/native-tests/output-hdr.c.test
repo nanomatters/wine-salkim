@@ -1,0 +1,364 @@
+/* Exercise monitor publication with a virtual DRM sysfs directory and KMS properties. */
+#include "../display.c"
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+static int sysfs_fd, card_fd;
+static unsigned int kms_queries, updates, edid_reads;
+static UINT64 now;
+static DWORD desktop_pid;
+static BOOL can_open = TRUE, is_master;
+struct wayland process_wayland = {
+    .output_mutex = PTHREAD_MUTEX_INITIALIZER,
+    .wp_color_manager_v1 = (struct wp_color_manager_v1 *)1,
+    .supports_windows_bt2100 = TRUE,
+};
+void describe_output(struct wayland_output *output, uint32_t tf);
+static uint32_t property_id = 42;
+static uint64_t blob_id;
+static struct hdr_output_metadata metadata;
+static drmModePropertyBlobRes blob = {.length = sizeof(metadata), .data = &metadata};
+static drmModePropertyRes property = {.flags = DRM_MODE_PROP_BLOB, .name = "HDR_OUTPUT_METADATA"};
+static drmModeConnector connector = {
+    .connection = DRM_MODE_CONNECTED, .encoder_id = 1,
+    .count_props = 1, .props = &property_id, .prop_values = &blob_id,
+};
+/* EDID with a CTA HDR static metadata block advertising PQ and a 400-nit peak. */
+static unsigned char edid[256] = {
+    0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0,
+    [126] = 1, [128] = 2, 3, 9, 0, 0xe4, 6, 4, 1, 96,
+};
+
+DIR *__wrap_opendir(const char *path)
+{
+    assert(!strcmp(path, "/sys/class/drm"));
+    return fdopendir(openat(sysfs_fd, ".", O_DIRECTORY | O_RDONLY));
+}
+
+#if _FILE_OFFSET_BITS == 64
+#define wrap_fopen __wrap_fopen64
+#define wrap_open __wrap_open64
+#else
+#define wrap_fopen __wrap_fopen
+#define wrap_open __wrap_open
+#endif
+
+FILE *wrap_fopen(const char *path, const char *mode)
+{
+    static char id[] = "77\n";
+
+    if (!strcmp(path, "/sys/class/drm/card7-HDMI-A-1/connector_id"))
+        return fmemopen(id, strlen(id), mode);
+    assert(!strcmp(path, "/sys/class/drm/card7-HDMI-A-1/edid") || !strcmp(path, "/override"));
+    ++edid_reads;
+    return fmemopen(edid, sizeof(edid), mode);
+}
+
+int wrap_open(const char *path, int flags, ...)
+{
+    assert(!strcmp(path, "/dev/dri/card7"));
+    assert((flags & O_ACCMODE) == O_RDONLY);
+    return card_fd = can_open ? openat(AT_FDCWD, "/dev/null", flags) : -1;
+}
+
+int drmIsMaster(int fd) { assert(fd == card_fd); return is_master; }
+
+drmModeConnectorPtr drmModeGetConnectorCurrent(int fd, uint32_t id)
+{
+    assert(fd >= 0 && id == 77);
+    ++kms_queries;
+    return &connector;
+}
+
+drmModePropertyPtr drmModeGetProperty(int fd, uint32_t id)
+{
+    assert(fd >= 0 && id == property_id);
+    return &property;
+}
+
+drmModePropertyBlobPtr drmModeGetPropertyBlob(int fd, uint32_t id)
+{
+    assert(fd >= 0 && id == blob_id && id);
+    return id == 1 ? &blob : NULL;
+}
+
+void drmModeFreeConnector(drmModeConnectorPtr ptr) { assert(ptr == &connector); }
+void drmModeFreeProperty(drmModePropertyPtr ptr) { assert(ptr == &property); }
+void drmModeFreePropertyBlob(drmModePropertyBlobPtr ptr) { assert(ptr == &blob); }
+int __wine_dbg_header(enum __wine_debug_class cls, struct __wine_debug_channel *channel,
+                      const char *function) { return 0; }
+int __wine_dbg_output(const char *str) { return fputs(str, stderr); }
+const char *__wine_dbg_strdup(const char *str) { return "<debug>"; }
+unsigned long long wayland_time_ms(void) { return now; }
+void wayland_window_update_outputs(void) {}
+HANDLE WINAPI PsGetCurrentProcessId(void) { return ULongToHandle(1); }
+
+ULONG_PTR WINAPI NtUserCallNoParam(DWORD code)
+{
+    assert(process_wayland.initialized && code == NtUserCallNoParam_GetDesktopWindow);
+    return 42;
+}
+
+ULONG_PTR WINAPI NtUserCallHwndParam(HWND hwnd, DWORD_PTR param, DWORD code)
+{
+    assert(hwnd == ULongToHandle(42) && code == NtUserCallHwndParam_GetWindowThread);
+    *(DWORD *)param = desktop_pid;
+    return 17;
+}
+
+BOOL WINAPI NtUserPostMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    assert(hwnd == ULongToHandle(42) && msg == WM_WAYLAND_INIT_DISPLAY_DEVICES && !wp && !lp);
+    ++updates;
+    return TRUE;
+}
+
+static void check_monitor(const struct gdi_monitor *monitor, void *param)
+{
+    BOOL expected = *(const BOOL *)param;
+    assert(monitor->hdr_supported == process_wayland.supports_windows_bt2100);
+    assert(monitor->hdr_enabled == expected);
+}
+
+static void publish(struct wayland_output_state *output, BOOL expected)
+{
+    static const struct gdi_device_manager manager = {.add_monitor = check_monitor};
+    struct output_info info = {.output = output};
+    wayland_add_device_monitor(&manager, &expected, &info, &info);
+}
+
+static void test_late_commit(struct wayland_output_state *state)
+{
+    struct wayland_output output = {.current = *state};
+    const uint32_t gamma = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22;
+    unsigned int messages, queries, reads;
+    int delay;
+
+    wl_list_init(&process_wayland.output_list);
+    wl_list_insert(&process_wayland.output_list, &output.link);
+    /* Initial Wayland events can precede desktop creation. */
+    describe_output(&output, gamma);
+    assert(!updates && wayland_output_dispatch_timeout(-1) == -1);
+    process_wayland.initialized = TRUE;
+    /* A game process must not poll KMS or publish desktop updates. */
+    desktop_pid = 2;
+    wayland_output_init_hdr_recheck();
+    describe_output(&output, gamma);
+    assert(!updates && wayland_output_dispatch_timeout(-1) == -1);
+
+    /* At startup the connector may be present before it is routed. */
+    desktop_pid = 1;
+    wayland_output_init_hdr_recheck();
+    delay = wayland_output_dispatch_timeout(-1);
+    assert(delay > 1 && delay <= 1000 && wayland_output_dispatch_timeout(1) == 1);
+    connector.encoder_id = 0;
+    blob_id = 0;
+    publish(&output.current, TRUE);
+    connector.encoder_id = 1;
+    queries = kms_queries;
+    reads = edid_reads;
+    now += delay - 1;
+    wayland_output_recheck_hdr();
+    assert(!updates && kms_queries == queries && wayland_output_dispatch_timeout(-1) == 1);
+    ++now;
+    wayland_output_recheck_hdr();
+    assert(updates == 1 && kms_queries == queries + 1 && edid_reads == reads);
+    publish(&output.current, FALSE);
+
+    /* Wayland changes first. KMS commits later without another output event. */
+    metadata.hdmi_metadata_type1.eotf = 2;
+    for (unsigned int pass = 0; pass < 2; ++pass)
+    {
+        describe_output(&output, gamma);
+        publish(&output.current, pass != 0);
+        messages = updates;
+        queries = kms_queries;
+        blob_id = !pass;
+        now += delay;
+        wayland_output_recheck_hdr();
+        assert(updates == messages + 1 && kms_queries == queries + 1);
+        publish(&output.current, !pass);
+        now += delay;
+        wayland_output_recheck_hdr();
+        assert(updates == messages + 1 && kms_queries == queries + 2);
+        assert(wayland_output_dispatch_timeout(-1) == -1);
+    }
+
+    /* A burst of descriptions gets one recheck after the last event. */
+    describe_output(&output, gamma);
+    now += delay - 1;
+    describe_output(&output, gamma);
+    queries = kms_queries;
+    messages = updates;
+    ++now;
+    wayland_output_recheck_hdr();
+    assert(kms_queries == queries && wayland_output_dispatch_timeout(-1) == delay - 1);
+    now += delay - 1;
+    wayland_output_recheck_hdr();
+    assert(kms_queries == queries + 1 && updates == messages);
+
+    /* A failed second read cannot invalidate the SDR state already published. */
+    describe_output(&output, gamma);
+    publish(&output.current, FALSE);
+    messages = updates;
+    can_open = FALSE;
+    now += delay;
+    wayland_output_recheck_hdr();
+    assert(updates == messages);
+    can_open = TRUE;
+
+    /* Superseded descriptions and removed outputs must not be queried. */
+    describe_output(&output, gamma);
+    describe_output(&output, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
+    messages = updates;
+    queries = kms_queries;
+    now += delay;
+    wayland_output_recheck_hdr();
+    assert(updates == messages && kms_queries == queries);
+    describe_output(&output, gamma);
+    wl_list_remove(&output.link);
+    messages = updates;
+    now += delay;
+    wayland_output_recheck_hdr();
+    assert(updates == messages && kms_queries == queries && wayland_output_dispatch_timeout(-1) == -1);
+    wl_array_release(&process_wayland.output_info_array);
+}
+
+int main(void)
+{
+    struct wayland_output_mode mode = {.width = 1920, .height = 1080};
+    struct wayland_output_state output = {
+        .name = "HDMI-1", .current_mode = &mode, .tf_named = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
+        .max_target_lum = 200, .ref_lum = 24, .supports_hdr = TRUE,
+    };
+    char tmp[] = "/tmp/wine-output-hdr-XXXXXX";
+    unsigned int i, queries;
+
+    assert(mkdtemp(tmp));
+    sysfs_fd = openat(AT_FDCWD, tmp, O_RDONLY | O_DIRECTORY);
+    assert(sysfs_fd >= 0);
+    assert(!mkdirat(sysfs_fd, "card7-HDMI-A-1", 0700));
+    for (i = 0; i < 127; ++i)
+    {
+        edid[127] -= edid[i];
+        edid[255] -= edid[128 + i];
+    }
+    unsetenv("WINE_WAYLAND_EDID");
+    unsetenv("DXVK_HDR");
+    unsetenv("DXVK_NO_HDR");
+
+    /* A null blob is an observed SDR state, including both dimmed monitors in #147. */
+    publish(&output, FALSE);
+    output.ref_lum = 5;
+    publish(&output, FALSE);
+    output.ref_lum = output.max_target_lum;
+    output.supports_hdr = FALSE;
+    publish(&output, FALSE);
+    blob_id = 1;
+    for (i = 1; i <= 3; ++i)
+    {
+        metadata.hdmi_metadata_type1.eotf = i;
+        publish(&output, TRUE); /* An HDR link without Wayland luminance headroom. */
+    }
+    output.ref_lum = 24;
+    output.supports_hdr = TRUE;
+    publish(&output, TRUE);
+    metadata.hdmi_metadata_type1.eotf = 0;
+    publish(&output, FALSE); /* A nonzero blob can explicitly describe SDR. */
+
+    queries = kms_queries;
+    output.tf_named = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
+    publish(&output, TRUE);
+    output.tf_named = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG;
+    publish(&output, TRUE);
+    assert(kms_queries == queries);
+
+    /* Errors and unfamiliar metadata keep the Wayland result. */
+    output.tf_named = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR;
+    blob_id = 2; /* The blob disappeared after the connector query. */
+    publish(&output, TRUE);
+    blob_id = 1;
+    --blob.length;
+    publish(&output, TRUE);
+    ++blob.length;
+    metadata.metadata_type = 1;
+    publish(&output, TRUE);
+    metadata.metadata_type = 0;
+    metadata.hdmi_metadata_type1.metadata_type = 1;
+    publish(&output, TRUE);
+    metadata.hdmi_metadata_type1.metadata_type = 0;
+    metadata.hdmi_metadata_type1.eotf = 4;
+    publish(&output, TRUE);
+    blob_id = 0;
+    connector.count_props = 0;
+    publish(&output, TRUE);
+    connector.count_props = 1;
+    connector.encoder_id = 0;
+    publish(&output, TRUE);
+    connector.encoder_id = 1;
+    connector.connection = DRM_MODE_DISCONNECTED;
+    publish(&output, TRUE);
+    connector.connection = DRM_MODE_CONNECTED;
+    can_open = FALSE;
+    publish(&output, TRUE);
+    can_open = TRUE;
+    queries = kms_queries;
+    is_master = TRUE;
+    publish(&output, TRUE);
+    assert(kms_queries == queries && card_fd >= 0);
+    assert(fcntl(card_fd, F_GETFD) == -1 && errno == EBADF);
+    is_master = FALSE;
+
+    /* With unknown DRM state, retain the no-headroom BT.2020/EDID fallback too. */
+    output.primaries_named = WP_COLOR_MANAGER_V1_PRIMARIES_BT2020;
+    output.ref_lum = output.max_target_lum = 400;
+    output.supports_hdr = FALSE;
+    connector.count_props = 0;
+    publish(&output, TRUE);
+    connector.count_props = 1;
+    publish(&output, FALSE);
+    output.primaries_named = 0;
+    output.ref_lum = 24;
+    output.max_target_lum = 200;
+    output.supports_hdr = TRUE;
+
+    /* Keep an EDID override independent of the current connector state. */
+    assert(!setenv("WINE_WAYLAND_EDID", "HDMI-1:/override", 1));
+    publish(&output, FALSE);
+    assert(!setenv("DXVK_HDR", "1", 1));
+    publish(&output, TRUE);
+    unsetenv("DXVK_HDR");
+    blob_id = 1;
+    metadata.hdmi_metadata_type1.eotf = 2;
+    assert(!setenv("DXVK_NO_HDR", "1", 1));
+    publish(&output, FALSE);
+    unsetenv("DXVK_NO_HDR");
+    process_wayland.supports_windows_bt2100 = FALSE;
+    publish(&output, FALSE);
+    process_wayland.supports_windows_bt2100 = TRUE;
+
+    /* No physical match, or two matches, must leave luminance headroom alone. */
+    blob_id = 0;
+    queries = kms_queries;
+    assert(!mkdirat(sysfs_fd, "card8-HDMI-A-1", 0700));
+    publish(&output, TRUE);
+    output.name = "gamescope";
+    publish(&output, TRUE);
+    assert(kms_queries == queries);
+
+    assert(!unlinkat(sysfs_fd, "card8-HDMI-A-1", AT_REMOVEDIR));
+    output.name = "HDMI-1";
+    test_late_commit(&output);
+    assert(!unlinkat(sysfs_fd, "card7-HDMI-A-1", AT_REMOVEDIR));
+    close(sysfs_fd);
+    assert(!rmdir(tmp));
+    puts("HDR monitor publication passed");
+    return 0;
+}

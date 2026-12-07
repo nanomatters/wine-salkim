@@ -5,7 +5,7 @@ CPPFLAGS += -D_GNU_SOURCE -D__WINESRC__ -I../../../include
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -UNDEBUG
 
-.PHONY: all check reader-check monitor-check keyboard-check presentation-check timing-check dmabuf-import-check managed-shm-check
+.PHONY: all check reader-check monitor-check keyboard-check presentation-check timing-check dmabuf-import-check managed-shm-check output-hdr-check
 all: $(BUILD_DIR)/dmabuf
 
 $(BUILD_DIR)/dmabuf: dmabuf.c.test ../dmabuf.h ../../../include/wine/hwnd_dmabuf.h ../../../include/wine/server_protocol.h
@@ -21,6 +21,18 @@ dmabuf-import-check:
 # Generated Vulkan and shader headers can live in the configured source or build tree.
 WINE_OBJDIR ?= ../../..
 WINE_SRCDIR ?= ../../..
+output-hdr-check:
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -DWINE_UNIX_LIB -DWINE_NO_DEBUG_MSGS \
+	    -DWINE_NO_TRACE_MSGS -Wno-unused-but-set-variable -Wno-unused-const-variable \
+	    -ffunction-sections -fdata-sections \
+	    -I$(WINE_OBJDIR)/include -I$(WINE_SRCDIR)/include -I$(WINE_OBJDIR)/dlls/winewayland.drv \
+	    $(shell pkg-config --cflags libdrm wayland-client) -x c output-hdr.c.test output-hdr-events.c.test \
+	    ../generic_output_device.c -x none \
+	    $(LDFLAGS) -Wl,--gc-sections,--wrap=opendir,--wrap=fopen,--wrap=fopen64,--wrap=open,--wrap=open64 \
+	    -Wl,--wrap=wl_proxy_destroy -lwayland-client -lm -o $(BUILD_DIR)/output-hdr
+	$(BUILD_DIR)/output-hdr
+
 managed-shm-check:
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -UNDEBUG -DWINE_UNIX_LIB -D_WIN32U_ \

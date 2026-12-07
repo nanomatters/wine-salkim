@@ -459,6 +459,13 @@ struct wayland_primaries
     int32_t w_y;
 };
 
+enum wayland_hdr_state
+{
+    WAYLAND_HDR_UNKNOWN,
+    WAYLAND_HDR_DISABLED,
+    WAYLAND_HDR_ENABLED,
+};
+
 struct wayland_output_state
 {
     int modes_count;
@@ -479,6 +486,7 @@ struct wayland_output_state
     uint32_t primaries_named;
     uint32_t tf_named;
     BOOL supports_hdr;
+    enum wayland_hdr_state published_drm_hdr;
 };
 
 struct wayland_output
@@ -491,6 +499,7 @@ struct wayland_output
     struct wp_color_management_output_v1 *wp_color_management_output_v1;
     uint32_t global_id;
     unsigned int pending_flags;
+    BOOL recheck_hdr;
     LONG ref;
     struct wayland_output_state pending, current;
 };
@@ -802,12 +811,16 @@ BOOL wayland_output_get_layout_rect(const struct wl_output *wl_output, RECT *rec
 BOOL wayland_output_get_primary_rect(RECT *rect);
 BOOL wayland_output_layout_intersects_rect(const RECT *rect);
 void output_info_array_update(void);
+void wayland_output_init_hdr_recheck(void);
+int wayland_output_dispatch_timeout(int timeout);
+void wayland_output_recheck_hdr(void);
 BOOL output_info_array_sync_shared_layout(void);
 BOOL wayland_output_edid_is_valid(const unsigned char *edid, UINT edid_len);
 BOOL wayland_output_get_edid_hdr_info(const unsigned char *edid, UINT edid_len,
                                       UINT *max_luminance);
-UINT wayland_generic_output_get_edid_override(const char *output_name, unsigned char **edid);
-UINT wayland_generic_output_get_edid_sysfs(const char *output_name, unsigned char **edid);
+BOOL wayland_output_uses_drm_hdr(const struct wayland_output_state *output);
+UINT wayland_output_get_edid_and_hdr_state(const struct wayland_output_state *output,
+                                          unsigned char **edid, enum wayland_hdr_state *drm_hdr);
 UINT wayland_generic_output_get_edid(const struct wayland_output_state *output,
                                      BOOL hdr_supported, unsigned char **edid);
 void wayland_color_manager_init(void);

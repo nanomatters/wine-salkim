@@ -1,0 +1,13 @@
+/* Deliver a complete colour description through the driver's output event path. */
+#include "../wayland_output.c"
+#include <assert.h>
+
+void __wrap_wl_proxy_destroy(struct wl_proxy *proxy) { assert(proxy); }
+
+void describe_output(struct wayland_output *output, uint32_t tf)
+{
+    wayland_image_description_info_v1_tfnamed(output, NULL, tf);
+    wayland_image_description_info_v1_luminance(output, NULL, 0, 200, 24);
+    wayland_image_description_info_v1_target_luminance(output, NULL, 0, 200);
+    wayland_image_description_info_v1_done(output, (struct wp_image_description_info_v1 *)output);
+}

@@ -31,12 +31,18 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#ifdef HAVE_STRUCT_HDR_OUTPUT_METADATA
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
@@ -192,7 +198,7 @@ static UINT read_edid_file(const char *output_name, const char *path, const char
     return (UINT)len;
 }
 
-UINT wayland_generic_output_get_edid_override(const char *output_name, unsigned char **edid)
+static UINT get_edid_override(const char *output_name, unsigned char **edid)
 {
     const char *env = getenv("WINE_WAYLAND_EDID");
     size_t output_name_len;
@@ -311,50 +317,139 @@ static BOOL drm_sysfs_entry_matches_output(const char *entry, const char *output
            !strcmp(p + 7, output_name + 5);
 }
 
-UINT wayland_generic_output_get_edid_sysfs(const char *output_name, unsigned char **edid)
+#ifdef HAVE_STRUCT_HDR_OUTPUT_METADATA
+static enum wayland_hdr_state read_hdr_metadata(int fd, uint32_t blob_id)
 {
-    char path[PATH_MAX], matched_path[PATH_MAX] = {0};
-    unsigned int matches = 0;
+    enum wayland_hdr_state state = WAYLAND_HDR_UNKNOWN;
+    const struct hdr_output_metadata *metadata;
+    drmModePropertyBlobPtr blob;
+
+    if (!blob_id) return WAYLAND_HDR_DISABLED;
+    if (!(blob = drmModeGetPropertyBlob(fd, blob_id))) return WAYLAND_HDR_UNKNOWN;
+
+    metadata = blob->data;
+    if (metadata && blob->length >= sizeof(*metadata) && !metadata->metadata_type &&
+        !metadata->hdmi_metadata_type1.metadata_type)
+    {
+        switch (metadata->hdmi_metadata_type1.eotf)
+        {
+        case 0: /* CTA-861 traditional gamma SDR */
+            state = WAYLAND_HDR_DISABLED;
+            break;
+        case 1: /* traditional gamma HDR */
+        case 2: /* SMPTE ST 2084 */
+        case 3: /* HLG */
+            state = WAYLAND_HDR_ENABLED;
+            break;
+        }
+    }
+    drmModeFreePropertyBlob(blob);
+    return state;
+}
+
+static enum wayland_hdr_state get_connector_hdr_state(int fd, const drmModeConnector *connector)
+{
+    drmModePropertyPtr prop;
+    BOOL is_hdr;
+    int i;
+
+    if (connector->connection != DRM_MODE_CONNECTED || !connector->encoder_id) return WAYLAND_HDR_UNKNOWN;
+
+    for (i = 0; i < connector->count_props; ++i)
+    {
+        if (!(prop = drmModeGetProperty(fd, connector->props[i]))) continue;
+        is_hdr = (prop->flags & DRM_MODE_PROP_BLOB) && !strcmp(prop->name, "HDR_OUTPUT_METADATA");
+        drmModeFreeProperty(prop);
+        if (is_hdr) return read_hdr_metadata(fd, connector->prop_values[i]);
+    }
+    return WAYLAND_HDR_UNKNOWN;
+}
+
+static enum wayland_hdr_state get_drm_hdr_state(const char *name)
+{
+    enum wayland_hdr_state state = WAYLAND_HDR_UNKNOWN;
+    drmModeConnectorPtr connector;
+    unsigned int id = 0;
+    char path[PATH_MAX];
+    FILE *file;
+    int fd;
+
+    snprintf(path, sizeof(path), "/sys/class/drm/%s/connector_id", name);
+    if (!(file = fopen(path, "r"))) return state;
+    if (fscanf(file, "%u", &id) != 1) id = 0;
+    fclose(file);
+    if (!id) return state;
+
+    snprintf(path, sizeof(path), "/dev/dri/%.*s", (int)(strchr(name, '-') - name), name);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) == -1) return state;
+    /* Opening an unowned primary node can make us DRM master. Leave it
+     * available to the compositor instead of holding it during the query. */
+    if (!drmIsMaster(fd) && (connector = drmModeGetConnectorCurrent(fd, id)))
+    {
+        state = get_connector_hdr_state(fd, connector);
+        drmModeFreeConnector(connector);
+    }
+    close(fd);
+    return state;
+}
+#endif
+
+BOOL wayland_output_uses_drm_hdr(const struct wayland_output_state *output)
+{
+#ifdef HAVE_STRUCT_HDR_OUTPUT_METADATA
+    return (output->tf_named || output->ref_lum) &&
+           output->tf_named != WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ &&
+           output->tf_named != WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG &&
+           output_name_is_drm_connector(output->name);
+#else
+    return FALSE;
+#endif
+}
+
+UINT wayland_output_get_edid_and_hdr_state(const struct wayland_output_state *output,
+                                          unsigned char **edid, enum wayland_hdr_state *drm_hdr)
+{
+    const char *output_name = output->name;
+    char path[PATH_MAX], name[NAME_MAX + 1] = {0};
+    BOOL query_hdr = wayland_output_uses_drm_hdr(output);
+    UINT len = edid ? get_edid_override(output_name, edid) : 0;
     struct dirent *entry;
     DIR *dir;
 
-    *edid = NULL;
-    if (!output_name_is_drm_connector(output_name)) return 0;
+    *drm_hdr = WAYLAND_HDR_UNKNOWN;
+    if (!query_hdr && (!edid || len || !output_name_is_drm_connector(output_name))) return len;
 
     if (!(dir = opendir("/sys/class/drm")))
     {
         TRACE("Failed to open DRM sysfs directory: %s.\n", strerror(errno));
-        return 0;
+        return len;
     }
 
+    errno = 0;
     while ((entry = readdir(dir)))
     {
-        int ret;
-
         if (!drm_sysfs_entry_matches_output(entry->d_name, output_name)) continue;
-
-        matches++;
-        if (matches > 1) break;
-
-        ret = snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", entry->d_name);
-        if (ret < 0 || (size_t)ret >= sizeof(path))
+        if (name[0])
         {
-            matches = 0;
+            TRACE("Ignoring ambiguous DRM connector for output %s.\n", debugstr_a(output_name));
+            name[0] = 0;
             break;
         }
-        strcpy(matched_path, path);
+        strcpy(name, entry->d_name);
     }
-
+    if (errno) name[0] = 0;
     closedir(dir);
+    if (!name[0]) return len;
 
-    if (!matches) return 0;
-    if (matches > 1)
+#ifdef HAVE_STRUCT_HDR_OUTPUT_METADATA
+    if (query_hdr) *drm_hdr = get_drm_hdr_state(name);
+#endif
+    if (edid && !len)
     {
-        TRACE("Ignoring ambiguous DRM sysfs EDID match for output %s.\n", debugstr_a(output_name));
-        return 0;
+        snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", name);
+        len = read_edid_file(output_name, path, "DRM sysfs", FALSE, edid);
     }
-
-    return read_edid_file(output_name, matched_path, "DRM sysfs", FALSE, edid);
+    return len;
 }
 
 UINT wayland_generic_output_get_edid(const struct wayland_output_state *output,

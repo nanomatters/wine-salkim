@@ -121,6 +121,10 @@ static int test_close(int fd)
     return 0;
 }
 #define close test_close
+static void wayland_output_init_hdr_recheck(void)
+{
+    assert(published && thread_info.top_window == 0x100);
+}
 static int dispatch_events(void)
 {
     /* An output event may be the first callback. Desktop lookup must already

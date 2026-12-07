@@ -36,6 +36,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 
 static const int32_t default_refresh = 60000;
 static uint32_t next_output_id = 0;
+/* Owned by the desktop process's Wayland event reader. */
+static UINT64 hdr_recheck_deadline;
 
 #define WAYLAND_OUTPUT_CHANGED_MODES        0x01
 #define WAYLAND_OUTPUT_CHANGED_NAME         0x02
@@ -119,24 +121,77 @@ static void wayland_output_state_add_mode(struct wayland_output_state *state,
     if (current) state->current_mode = mode;
 }
 
-static void maybe_init_display_devices(void)
+static HWND get_display_devices_window(void)
 {
     DWORD desktop_pid = 0;
-    HWND desktop_hwnd;
+    HWND hwnd;
 
-    /* Right after process init we initialize all the display devices, so there
-     * is no need to react to each individual event at that time. This check
-     * also helps us avoid calling NtUserGetDesktopWindow() (see below) at
-     * process init time, since it may not be safe. */
-    if (!process_wayland.initialized) return;
+    /* Initial registry round trips precede desktop creation. */
+    if (!process_wayland.initialized) return NULL;
+    hwnd = NtUserGetDesktopWindow();
+    NtUserGetWindowThread(hwnd, &desktop_pid);
+    return GetCurrentProcessId() == desktop_pid ? hwnd : NULL;
+}
 
-    desktop_hwnd = NtUserGetDesktopWindow();
-    NtUserGetWindowThread(desktop_hwnd, &desktop_pid);
+static void schedule_hdr_recheck(struct wayland_output *output)
+{
+    output->recheck_hdr = output->current.current_mode && wayland_output_uses_drm_hdr(&output->current);
+    /* A compositor can publish the description before committing the new KMS
+     * metadata. Recheck once after the last output change settles. */
+    if (output->recheck_hdr) hdr_recheck_deadline = wayland_time_ms() + 500;
+}
 
-    /* We only update the display devices from the desktop process. */
-    if (GetCurrentProcessId() != desktop_pid) return;
+void wayland_output_init_hdr_recheck(void)
+{
+    struct wayland_output *output;
 
-    NtUserPostMessage(desktop_hwnd, WM_WAYLAND_INIT_DISPLAY_DEVICES, 0, 0);
+    if (!get_display_devices_window()) return;
+
+    /* Initial descriptions arrived before the reader knew its desktop. */
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+        schedule_hdr_recheck(output);
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+}
+
+static void maybe_init_display_devices(struct wayland_output *changed)
+{
+    HWND hwnd = get_display_devices_window();
+    if (!hwnd) return;
+    if (changed) schedule_hdr_recheck(changed);
+    NtUserPostMessage(hwnd, WM_WAYLAND_INIT_DISPLAY_DEVICES, 0, 0);
+}
+
+int wayland_output_dispatch_timeout(int timeout)
+{
+    UINT64 now;
+    int remaining;
+
+    if (!hdr_recheck_deadline) return timeout;
+    now = wayland_time_ms();
+    remaining = now < hdr_recheck_deadline ? hdr_recheck_deadline - now : 0;
+    return timeout < 0 || remaining < timeout ? remaining : timeout;
+}
+
+void wayland_output_recheck_hdr(void)
+{
+    struct wayland_output *output;
+    enum wayland_hdr_state hdr;
+    BOOL changed = FALSE;
+
+    if (!hdr_recheck_deadline || wayland_time_ms() < hdr_recheck_deadline) return;
+    hdr_recheck_deadline = 0;
+
+    pthread_mutex_lock(&process_wayland.output_mutex);
+    wl_list_for_each(output, &process_wayland.output_list, link)
+    {
+        if (!output->recheck_hdr) continue;
+        output->recheck_hdr = FALSE;
+        wayland_output_get_edid_and_hdr_state(&output->current, NULL, &hdr);
+        if (hdr != WAYLAND_HDR_UNKNOWN && hdr != output->current.published_drm_hdr) changed = TRUE;
+    }
+    pthread_mutex_unlock(&process_wayland.output_mutex);
+    if (changed) maybe_init_display_devices(NULL);
 }
 
 static void wayland_output_mode_free_rb(struct rb_entry *entry, void *ctx)
@@ -148,6 +203,8 @@ static void wayland_output_done(struct wayland_output *output)
 {
     static BOOL warned_no_bt2100;
     struct wayland_output_mode *mode;
+    BOOL recheck = output->pending_flags & (WAYLAND_OUTPUT_CHANGED_COLOR | WAYLAND_OUTPUT_CHANGED_NAME |
+                                            WAYLAND_OUTPUT_CHANGED_MODES | WAYLAND_OUTPUT_CHANGED_GEOMETRY);
 
     /* Update current state from pending state. */
     pthread_mutex_lock(&process_wayland.output_mutex);
@@ -265,7 +322,7 @@ static void wayland_output_done(struct wayland_output *output)
               output->current.current_mode == mode ? "*" : "");
     }
 
-    maybe_init_display_devices();
+    maybe_init_display_devices(recheck ? output : NULL);
     wayland_window_update_outputs();
 }
 
@@ -742,7 +799,7 @@ void wayland_output_remove(struct wayland_output *output)
     wayland_window_remove_output(output->wl_output);
     wayland_output_release(output);
 
-    maybe_init_display_devices();
+    maybe_init_display_devices(NULL);
 }
 
 void wayland_output_add_ref(struct wayland_output *output)
