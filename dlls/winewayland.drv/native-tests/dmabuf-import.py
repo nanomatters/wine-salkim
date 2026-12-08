@@ -19,6 +19,11 @@ def main():
     function = source.index("static struct wl_buffer *wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(", start)
     end = source.index("\n}\n", function) + 3
     (out / "import.inc").write_text(source[start:end])
+    functions = []
+    for name in ("wayland_surface_attach_client_carrier", "wayland_surface_commit_dmabuf_children"):
+        start = source.index("static void " + name + "(")
+        functions.append(source[start:source.index("\n}\n", start) + 3])
+    (out / "carrier.inc").write_text("\n".join(functions))
     protocol = here.parent / "linux-dmabuf-unstable-v1.xml"
     for mode, filename in [("client-header", "client.h"), ("server-header", "server.h"),
                            ("private-code", "protocol.c")]:
@@ -28,7 +33,8 @@ def main():
     subprocess.run(shlex.split(args.cc) + shlex.split(args.cflags) + [
         "-D_GNU_SOURCE", "-D__WINESRC__", "-UNDEBUG", "-Wno-unused-parameter",
         "-I" + str(here.parents[2] / "include"), "-I" + str(out),
-        "-x", "c", str(here / "dmabuf-import.c.test"), str(out / "protocol.c"),
+        "-x", "c", str(here / "dmabuf-import.c.test"), str(here / "dmabuf-carrier.c.test"),
+        str(out / "protocol.c"),
         "-o", str(out / "test")] + shlex.split(flags), check=True)
     subprocess.run([out / "test"], check=True, timeout=10)
 

@@ -1,0 +1,105 @@
+/* Exercise game presents interleaved with imported browser frames. */
+#include <assert.h>
+#include <stdio.h>
+#include "../dmabuf.h"
+
+enum carrier { CARRIER_NONE, CARRIER_TRANSPARENT, CARRIER_BLACK_PIXEL, CARRIER_BLACK_FULL };
+
+struct wayland_surface
+{
+    HWND hwnd;
+    struct wl_surface *wl_surface, *dmabuf_bottom;
+    BOOL has_content, client_covers;
+    enum carrier carrier;
+    unsigned int attachments, restacks, commits;
+};
+
+struct wayland_client_surface
+{
+    HWND toplevel;
+    struct wl_surface *toplevel_wl_surface;
+    struct wl_subsurface *wl_subsurface;
+    BOOL stack_above_parent;
+};
+
+struct wayland_win_data
+{
+    struct wayland_client_surface *client_surface;
+    void *window_contents;
+};
+
+static BOOL wayland_surface_client_covers_presentation(struct wayland_surface *surface)
+{
+    return surface->client_covers;
+}
+
+static BOOL wayland_surface_has_hwnd_dmabuf_content(struct wayland_surface *surface)
+{
+    return surface->has_content;
+}
+
+static void wayland_surface_attach_carrier(struct wayland_surface *surface, BOOL opaque, BOOL single_pixel)
+{
+    enum carrier requested = CARRIER_TRANSPARENT;
+
+    if (opaque) requested = single_pixel ? CARRIER_BLACK_PIXEL : CARRIER_BLACK_FULL;
+    if (surface->carrier != requested) surface->attachments++;
+    surface->carrier = requested;
+}
+
+static void wayland_client_surface_stack(struct wayland_surface *surface,
+                                         struct wayland_client_surface *client, BOOL above)
+{
+    assert(client->stack_above_parent == above);
+    surface->restacks++;
+}
+
+static void wayland_surface_commit_pending_state(struct wayland_surface *surface)
+{
+    surface->commits++;
+}
+
+#include "carrier.inc"
+
+void test_dmabuf_carriers(void)
+{
+    struct wayland_surface surface = {.hwnd = (HWND)1, .wl_surface = (struct wl_surface *)1,
+        .has_content = TRUE, .client_covers = TRUE};
+    struct wayland_client_surface client = {.toplevel = surface.hwnd, .toplevel_wl_surface = surface.wl_surface,
+        .wl_subsurface = (struct wl_subsurface *)1, .stack_above_parent = TRUE};
+    struct wayland_win_data data = {.client_surface = &client};
+    unsigned int i, restacks;
+
+    /* A hosted overlay stays above the game on both new and reused frames. */
+    for (i = 0; i < 4; i++)
+    {
+        wayland_surface_attach_client_carrier(&surface, TRUE);
+        wayland_surface_commit_dmabuf_children(&surface, &data, WAYLAND_DMABUF_UPDATE_ALL, !(i % 2));
+    }
+    assert(surface.carrier == CARRIER_BLACK_PIXEL && surface.attachments == 1);
+    assert(surface.restacks == 2 && surface.commits == 4);
+
+    surface.client_covers = FALSE;
+    wayland_surface_attach_client_carrier(&surface, TRUE);
+    wayland_surface_commit_dmabuf_children(&surface, &data, WAYLAND_DMABUF_UPDATE_ALL, TRUE);
+    assert(surface.carrier == CARRIER_BLACK_FULL && surface.attachments == 2);
+
+    /* A newly placed lower child must be visible even before the next game update. */
+    surface.dmabuf_bottom = (struct wl_surface *)2;
+    wayland_surface_commit_dmabuf_children(&surface, &data, WAYLAND_DMABUF_UPDATE_CHILDREN, TRUE);
+    assert(surface.carrier == CARRIER_BLACK_FULL);
+    wayland_surface_commit_dmabuf_children(&surface, &data, WAYLAND_DMABUF_UPDATE_ALL, TRUE);
+    assert(surface.carrier == CARRIER_TRANSPARENT);
+
+    surface.dmabuf_bottom = NULL;
+    wayland_surface_attach_client_carrier(&surface, TRUE);
+    data.window_contents = &surface;
+    wayland_surface_commit_dmabuf_children(&surface, &data, WAYLAND_DMABUF_UPDATE_ALL, TRUE);
+    assert(surface.carrier == CARRIER_BLACK_FULL);
+    data.window_contents = NULL;
+    client.toplevel_wl_surface = (struct wl_surface *)2;
+    restacks = surface.restacks;
+    wayland_surface_commit_dmabuf_children(&surface, &data, WAYLAND_DMABUF_UPDATE_ALL, TRUE);
+    assert(surface.carrier == CARRIER_TRANSPARENT && surface.restacks == restacks);
+    puts("Hosted overlays reuse the game carrier and lower children remain visible");
+}

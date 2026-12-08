@@ -158,8 +158,11 @@ static void test_import(void)
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+extern void test_dmabuf_carriers(void);
+
 int main(void)
 {
+    test_dmabuf_carriers();
     for (version = 5; version <= 6; version++) test_import();
     puts("DMA-BUF v5/v6 import, rejection, retry and sampling device passed");
     return 0;

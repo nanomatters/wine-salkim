@@ -5769,9 +5769,10 @@ BOOL wayland_surface_attach_transparent_carrier(struct wayland_surface *surface)
     return wayland_surface_attach_carrier(surface, FALSE, FALSE);
 }
 
-static BOOL wayland_surface_attach_opaque_carrier(struct wayland_surface *surface, BOOL single_pixel)
+static void wayland_surface_attach_client_carrier(struct wayland_surface *surface, BOOL opaque)
 {
-    return wayland_surface_attach_carrier(surface, TRUE, single_pixel);
+    wayland_surface_attach_carrier(surface, opaque,
+                                   opaque && wayland_surface_client_covers_presentation(surface));
 }
 
 static BOOL wayland_surface_replace_direct_dmabuf_with_transparent_shm(struct wayland_surface *surface)
@@ -6104,6 +6105,34 @@ static void wayland_surface_activate_hwnd_dmabuf_consumers(struct wayland_surfac
             HWND_DMABUF_RELEASE_CONSUMER_ACTIVE);
 }
 
+static void wayland_surface_commit_dmabuf_children(struct wayland_surface *surface,
+                                                  struct wayland_win_data *data,
+                                                  enum wayland_dmabuf_update_mode update_mode,
+                                                  BOOL children_changed)
+{
+    struct wayland_client_surface *client = data ? data->client_surface : NULL;
+    BOOL client_above = FALSE;
+
+    /* Changing the carrier commits the parent, so stage the final stacking order first. */
+    if (client && client->wl_subsurface && client->toplevel == surface->hwnd &&
+        client->toplevel_wl_surface == surface->wl_surface)
+    {
+        client_above = client->stack_above_parent;
+        if (children_changed) wayland_client_surface_stack(surface, client, client_above);
+    }
+
+    if (update_mode == WAYLAND_DMABUF_UPDATE_ALL && data && !data->window_contents &&
+        wayland_surface_has_hwnd_dmabuf_content(surface))
+    {
+        /* Hosted overlays sit above the parent. Only children underneath it
+         * need the parent to be transparent. */
+        wayland_surface_attach_client_carrier(surface, client_above && !surface->dmabuf_bottom);
+    }
+
+    /* Reconfiguration may have staged parent geometry even without a frame. */
+    wayland_surface_commit_pending_state(surface);
+}
+
 void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
 {
     hwnd_dmabuf_frame_info_t stack_frames[16], *frames = stack_frames;
@@ -6425,20 +6454,7 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
         }
     }
 
-    /* Changing the carrier commits the parent, so stage the final stacking order first. */
-    if (any_new && data && data->client_surface && data->client_surface->wl_subsurface &&
-        data->client_surface->toplevel == surface->hwnd)
-    {
-        wayland_client_surface_stack(surface, data->client_surface,
-                                     data->client_surface->stack_above_parent);
-    }
-
-    if (update_mode == WAYLAND_DMABUF_UPDATE_ALL &&
-        data && !data->window_contents && wayland_surface_has_hwnd_dmabuf_content(surface))
-        wayland_surface_attach_transparent_carrier(surface);
-
-    /* Reconfiguration may have staged parent geometry even without a frame. */
-    wayland_surface_commit_pending_state(surface);
+    wayland_surface_commit_dmabuf_children(surface, data, update_mode, any_new);
     if (frames != stack_frames) free(frames);
 }
 
@@ -8631,19 +8647,13 @@ static void wayland_client_surface_attach_internal(struct wayland_client_surface
     wayland_surface_commit_pending_state(surface);
 
     if (presentation_scaled)
-        wayland_surface_attach_opaque_carrier(surface, FALSE);
+        wayland_surface_attach_client_carrier(surface, TRUE);
     else if (toplevel_data->window_contents &&
              surface->carrier_attached && surface->carrier_opaque)
         wayland_surface_restore_gdi_shm_contents(surface,
                                                 toplevel_data->window_contents);
     else if (!toplevel_data->window_contents)
-    {
-        if (stack_above_parent)
-            wayland_surface_attach_opaque_carrier(surface,
-                                                  wayland_surface_client_covers_presentation(surface));
-        else
-            wayland_surface_attach_transparent_carrier(surface);
-    }
+        wayland_surface_attach_client_carrier(surface, stack_above_parent);
 
 done:
     wayland_win_data_release(toplevel_data);
