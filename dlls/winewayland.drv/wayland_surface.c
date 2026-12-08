@@ -2607,9 +2607,8 @@ void wayland_surface_sync_alpha(struct wayland_surface *surface)
 BOOL wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_decor,
                                    HWND owner, LPCWSTR title)
 {
-    static char steam_proton[] = "steam_proton";
     const char *app_id = getenv("SteamAppId");
-    char proton_app_class[128];
+
     TRACE("surface=%p\n", surface);
 
     assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL);
@@ -2646,16 +2645,18 @@ BOOL wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_
     if (!surface->xdg_toplevel) goto err;
     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
 
-    if(!app_id || !*app_id) {
+    if (!app_id || !*app_id || !strcmp(app_id, "0"))
         app_id = getenv("WINE_WMCLASS");
-    }
 
-    if (app_id && *app_id) {
+    if (app_id && *app_id)
+    {
+        char proton_app_class[128];
+
         snprintf(proton_app_class, sizeof(proton_app_class), "steam_app_%s", app_id);
         xdg_toplevel_set_app_id(surface->xdg_toplevel, proton_app_class);
-    } else {
-        xdg_toplevel_set_app_id(surface->xdg_toplevel, steam_proton);
     }
+    else if (process_name)
+        xdg_toplevel_set_app_id(surface->xdg_toplevel, process_name);
 
     if (process_wayland.xdg_toplevel_tag_manager_v1)
     {
