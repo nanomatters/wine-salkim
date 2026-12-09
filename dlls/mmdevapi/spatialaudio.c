@@ -232,18 +232,47 @@ static HRESULT WINAPI SAO_GetBuffer(ISpatialAudioObject *iface,
     return S_OK;
 }
 
+static void mix_static_object(SpatialAudioStreamImpl *stream, SpatialAudioObjectImpl *object, UINT32 frames)
+{
+    float *in = object->buf, *out;
+    UINT32 i;
+    if(object->static_idx == ~0 ||
+            stream->static_object_map[object->static_idx] == ~0){
+        WARN("Got unmapped static object?! Not mixing. Type: 0x%x\n", object->type);
+        return;
+    }
+    out = stream->buf + stream->static_object_map[object->static_idx];
+    for(i = 0; i < frames; ++i){
+        *out += *in;
+        ++in;
+        out += stream->stream_fmtex.Format.nChannels;
+    }
+}
+
 static HRESULT WINAPI SAO_SetEndOfStream(ISpatialAudioObject *iface, UINT32 frames)
 {
     SpatialAudioObjectImpl *This = impl_from_ISpatialAudioObject(iface);
 
     TRACE("(%p)->(%u)\n", This, frames);
 
-    if (frames) FIXME("frames %d.\n", frames);
     EnterCriticalSection(&This->sa_stream->lock);
     if(This->sa_stream->update_frames == ~0){
         LeaveCriticalSection(&This->sa_stream->lock);
         return SPTLAUDCLNT_E_OUT_OF_ORDER;
     }
+    if (!This->is_active)
+    {
+        LeaveCriticalSection(&This->sa_stream->lock);
+        return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
+    }
+    if (frames > This->sa_stream->update_frames)
+    {
+        LeaveCriticalSection(&This->sa_stream->lock);
+        return E_INVALIDARG;
+    }
+    /* The object may be released before EndUpdatingAudioObjects. */
+    if (frames && This->updated && This->type != AudioObjectType_Dynamic)
+        mix_static_object(This->sa_stream, This, frames);
     This->is_active = FALSE;
     LeaveCriticalSection(&This->sa_stream->lock);
     return S_OK;
@@ -254,6 +283,8 @@ static HRESULT WINAPI SAO_IsActive(ISpatialAudioObject *iface, BOOL *active)
     SpatialAudioObjectImpl *This = impl_from_ISpatialAudioObject(iface);
 
     TRACE("(%p)->(%p)\n", This, active);
+
+    if (!active) return E_POINTER;
 
     EnterCriticalSection(&This->sa_stream->lock);
     *active = This->is_active;
@@ -449,6 +480,7 @@ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderS
             return hr;
         }
 
+        memset(This->buf, 0, This->update_frames * This->stream_fmtex.Format.nBlockAlign);
         LIST_FOR_EACH_ENTRY(object, &This->objects, SpatialAudioObjectImpl, entry){
             memset(object->buf, 0, This->update_frames * This->sa_client->object_fmtex.Format.nBlockAlign);
             object->updated = FALSE;
@@ -466,22 +498,6 @@ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderS
     return S_OK;
 }
 
-static void mix_static_object(SpatialAudioStreamImpl *stream, SpatialAudioObjectImpl *object)
-{
-    float *in = object->buf, *out;
-    UINT32 i;
-    if(object->static_idx == ~0 ||
-            stream->static_object_map[object->static_idx] == ~0){
-        WARN("Got unmapped static object?! Not mixing. Type: 0x%x\n", object->type);
-        return;
-    }
-    out = stream->buf + stream->static_object_map[object->static_idx];
-    for(i = 0; i < stream->update_frames; ++i){
-        *out += *in;
-        ++in;
-        out += stream->stream_fmtex.Format.nChannels;
-    }
-}
 
 static HRESULT WINAPI SAORS_EndUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface)
 {
@@ -511,7 +527,7 @@ static HRESULT WINAPI SAORS_EndUpdatingAudioObjects(ISpatialAudioObjectRenderStr
             }
             else if (object->type != AudioObjectType_Dynamic)
             {
-                mix_static_object(This, object);
+                mix_static_object(This, object, This->update_frames);
             }
             else
             {

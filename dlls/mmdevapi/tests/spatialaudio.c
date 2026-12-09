@@ -591,7 +591,7 @@ static void test_audio_object_buffers(void)
         hr = ISpatialAudioObject_GetBuffer(sao[i], &buffer, &buffer_length);
         ok(hr == S_OK, "Expected to be able to get buffers for audio object: 0x%08lx\n", hr);
 
-        hr = ISpatialAudioObject_SetEndOfStream(sao[i], 0);
+        hr = ISpatialAudioObject_SetEndOfStream(sao[i], i ? 0 : frame_count / 2);
         ok(hr == S_OK, "Failed to end the stream: 0x%08lx\n", hr);
 
         hr = ISpatialAudioObject_IsActive(sao[i], &is_active);
@@ -616,6 +616,9 @@ static void test_audio_object_buffers(void)
 
     hr = ISpatialAudioObjectRenderStream_BeginUpdatingAudioObjects(sas, &dyn_object_count, &frame_count);
     ok(hr == S_OK, "got %#lx.\n", hr);
+
+    hr = ISpatialAudioObject_SetEndOfStream(sao[0], 0);
+    ok(hr == SPTLAUDCLNT_E_RESOURCES_INVALIDATED, "got %#lx.\n", hr);
 
     hr = ISpatialAudioObjectRenderStream_Reset(sas);
     todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
