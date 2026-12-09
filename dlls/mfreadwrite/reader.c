@@ -63,7 +63,6 @@ enum media_stream_state
     STREAM_STATE_FLUSHING,
     STREAM_STATE_SEEKING,
     STREAM_STATE_STOPPED,
-    STREAM_STATE_DRAINING,
     STREAM_STATE_EOS,
 };
 
@@ -1034,6 +1033,9 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
     DWORD status;
     HRESULT hr;
 
+    if (entry->state == MFT_STATE_DRAINED)
+        return MF_E_TRANSFORM_NEED_MORE_INPUT;
+
     if ((ptr = list_prev(&stream->transforms, &entry->entry)))
         upstream_state = LIST_ENTRY(ptr, struct transform_entry, entry)->state;
     if ((ptr = list_next(&stream->transforms, &entry->entry)))
@@ -1165,6 +1167,8 @@ static HRESULT source_reader_notify_transform(struct source_reader *reader, stru
 
     if (FAILED(hr = IMFTransform_ProcessMessage(entry->transform, message, 0)))
         WARN("Failed to notify transform %p message %#x, hr %#lx\n", entry->transform, message, hr);
+    if (message == MFT_MESSAGE_NOTIFY_START_OF_STREAM)
+        entry->state = MFT_STATE_READY;
 
     return next ? source_reader_notify_transform(reader, stream, next, message) : S_OK;
 }
@@ -1686,6 +1690,19 @@ static BOOL source_reader_get_read_result(struct source_reader *reader, struct m
     return !request_sample;
 }
 
+static BOOL stream_is_drained(struct media_stream *stream)
+{
+    struct transform_entry *entry;
+    struct list *tail;
+
+    if (stream->state != STREAM_STATE_EOS || stream->responses)
+        return FALSE;
+    if (!(tail = list_tail(&stream->transforms)))
+        return TRUE;
+    entry = LIST_ENTRY(tail, struct transform_entry, entry);
+    return entry->state == MFT_STATE_DRAINED;
+}
+
 static HRESULT source_reader_get_next_selected_stream(struct source_reader *reader, DWORD *stream_index)
 {
     unsigned int i, first_selected = ~0u, ready_index = ~0u;
@@ -1694,7 +1711,7 @@ static HRESULT source_reader_get_next_selected_stream(struct source_reader *read
 
     for (i = 0; i < reader->stream_count; ++i)
     {
-        stream_drained = reader->streams[i].state == STREAM_STATE_EOS && !reader->streams[i].responses;
+        stream_drained = stream_is_drained(&reader->streams[i]);
         selected = SUCCEEDED(source_reader_get_stream_selection(reader, i, &selected)) && selected;
 
         if (selected)
