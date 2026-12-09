@@ -264,6 +264,7 @@ struct test_media_stream
     IMFMediaEventQueue *event_queue;
     DWORD stream_index;
     BOOL is_new;
+    BOOL end_of_stream;
     unsigned int samples_per_request;
     LONG request_count;
     HANDLE request_event;
@@ -437,6 +438,9 @@ static HRESULT WINAPI test_media_stream_RequestSample(IMFMediaStream *iface, IUn
 
     InterlockedIncrement(&stream->request_count);
     SetEvent(stream->request_event);
+
+    if (stream->end_of_stream)
+        return IMFMediaEventQueue_QueueEventParamVar(stream->event_queue, MEEndOfStream, &GUID_NULL, S_OK, NULL);
 
     if (fail_request_sample)
         return E_NOTIMPL;
@@ -3541,6 +3545,8 @@ struct test_decoder
 
     MFVIDEOFORMAT output_format;
     HRESULT next_output;
+    unsigned int drain_samples, drain_count;
+    BOOL drain_test, draining;
 };
 
 static struct test_decoder *test_decoder_from_IMFTransform(IMFTransform *iface)
@@ -3785,8 +3791,16 @@ static HRESULT WINAPI test_decoder_ProcessEvent(IMFTransform *iface, DWORD id, I
 
 static HRESULT WINAPI test_decoder_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
 {
+    struct test_decoder *decoder = test_decoder_from_IMFTransform(iface);
+
     switch (message)
     {
+    case MFT_MESSAGE_COMMAND_DRAIN:
+        ok(decoder->drain_test, "Unexpected drain.\n");
+        decoder->drain_count++;
+        decoder->draining = TRUE;
+        return S_OK;
+
     case MFT_MESSAGE_COMMAND_FLUSH:
     case MFT_MESSAGE_NOTIFY_BEGIN_STREAMING:
     case MFT_MESSAGE_NOTIFY_END_STREAMING:
@@ -3874,6 +3888,15 @@ static HRESULT WINAPI test_decoder_ProcessOutput(IMFTransform *iface, DWORD flag
         hr = MFGetService((IUnknown *)buffer, &MR_BUFFER_SERVICE, &IID_IDirect3DSurface9, (void **)&unknown);
         ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
         IMFMediaBuffer_Release(buffer);
+    }
+
+    if (decoder->draining)
+    {
+        if (!decoder->drain_samples) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        --decoder->drain_samples;
+        hr = IMFSample_SetSampleTime(data->pSample, 0);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        return S_OK;
     }
 
     if (decoder->next_output == MF_E_TRANSFORM_STREAM_CHANGE)
@@ -4046,6 +4069,9 @@ static void test_source_reader_transform_stream_change(void)
     IMFMediaType *media_type;
     IMFSourceReader *reader;
     IMFMediaSource *source;
+    struct test_source *test_source;
+    struct test_decoder *decoder;
+    unsigned int i;
     LONGLONG timestamp;
     DWORD index, flags;
     IMFSample *sample;
@@ -4068,6 +4094,7 @@ static void test_source_reader_transform_stream_change(void)
 
     source = create_test_source(&video_stream, 1);
     ok(!!source, "Failed to create test source.\n");
+    test_source = impl_from_IMFMediaSource(source);
     IMFStreamDescriptor_Release(video_stream);
 
     hr = MFCreateSourceReaderFromMediaSource(source, NULL, &reader);
@@ -4143,6 +4170,31 @@ static void test_source_reader_transform_stream_change(void)
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     check_media_type(media_type, yuy2_expect_new_desc, -1);
     IMFMediaType_Release(media_type);
+
+    /* The final samples must be delivered before the end-of-stream response. */
+    decoder = test_decoder_from_IMFTransform(test_decoder);
+    decoder->drain_test = TRUE;
+    decoder->drain_samples = 2;
+    test_source->streams[0]->end_of_stream = TRUE;
+    for (i = 0; i < 3; ++i)
+    {
+        sample = NULL;
+        hr = IMFSourceReader_ReadSample(reader, MF_SOURCE_READER_ANY_STREAM, 0,
+                &index, &flags, &timestamp, &sample);
+        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+        if (i < 2)
+        {
+            ok(!!sample, "Missing drained sample %u.\n", i);
+            ok(!(flags & MF_SOURCE_READERF_ENDOFSTREAM), "Unexpected flags %#lx.\n", flags);
+        }
+        else
+        {
+            ok(!sample, "Unexpected sample.\n");
+            ok(flags & MF_SOURCE_READERF_ENDOFSTREAM, "Unexpected flags %#lx.\n", flags);
+        }
+        if (sample) IMFSample_Release(sample);
+    }
+    ok(decoder->drain_count == 1, "Unexpected drain count %u.\n", decoder->drain_count);
 
     fail_request_sample = TRUE;
 
