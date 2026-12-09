@@ -25,6 +25,7 @@
 #include "config.h"
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -133,6 +134,7 @@ struct async_send_ioctl
 {
     struct async_fileio io;
     struct iovec control;
+    BOOL control_wow64;
     const struct WS_sockaddr *addr;
     int addr_len;
     int unix_flags;
@@ -642,9 +644,8 @@ static size_t cmsg_align_32( size_t len )
     return (len + sizeof(ULONG) - 1) & ~(sizeof(ULONG) - 1);
 }
 
-static NTSTATUS convert_win_control_headers( int fd, const struct iovec *control, struct msghdr *hdr )
+static NTSTATUS convert_win_control_headers( int fd, const struct iovec *control, BOOL wow64, struct msghdr *hdr )
 {
-    BOOL wow64 = in_wow64_call();
     size_t header_size = wow64 ? sizeof(struct cmsghdr_32) : sizeof(WSACMSGHDR);
     size_t alignment_mask = (wow64 ? sizeof(ULONG) : sizeof(SIZE_T)) - 1;
     size_t remaining = control->iov_len, maxsize = hdr->msg_controllen;
@@ -1274,7 +1275,7 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
 
         hdr.msg_control = control_buffer.data;
         hdr.msg_controllen = sizeof(control_buffer.data);
-        if ((status = convert_win_control_headers( fd, &async->control, &hdr )))
+        if ((status = convert_win_control_headers( fd, &async->control, async->control_wow64, &hdr )))
         {
             WARN( "Failed to convert control message, status %#x.\n", status );
             return status;
@@ -1437,13 +1438,23 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
             TRACE( "Short write, queueing remaining data.\n" );
             data_size = 0;
             iov_count = async->count - async->iov_cursor;
-            for (i = 0; i < iov_count; ++i)
-                data_size += iov[i].iov_len;
-
             addr_size = max( 0, async->addr_len );
-            async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
-                         + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
-            if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
+            async_size = offsetof( struct async_send_ioctl, iov[1] ) + sizeof(IO_STATUS_BLOCK)
+                         + sizeof(IO_STATUS_BLOCK32);
+            rem_async = NULL;
+            if (addr_size <= UINT_MAX - async_size && async->control.iov_len <= UINT_MAX - async_size - addr_size)
+            {
+                async_size += addr_size + async->control.iov_len;
+                for (i = 0; i < iov_count; ++i)
+                {
+                    if (iov[i].iov_len > UINT_MAX - async_size - data_size) break;
+                    data_size += iov[i].iov_len;
+                }
+                if (i == iov_count)
+                    rem_async = (struct async_send_ioctl *)alloc_fileio( async_size + data_size, async_send_proc,
+                                                                       handle );
+            }
+            if (!rem_async)
             {
                 status = STATUS_NO_MEMORY;
             }
@@ -1461,9 +1472,8 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
                     p += iov[i].iov_len;
                 }
                 rem_async->unix_flags = async->unix_flags;
-                memcpy( p, async->addr, addr_size );
-                rem_async->addr = (const struct WS_sockaddr *)p;
-                rem_async->control = async->control;
+                if (addr_size) memcpy( p, async->addr, addr_size );
+                rem_async->addr = addr_size ? (const struct WS_sockaddr *)p : NULL;
                 p += addr_size;
                 rem_async->addr_len = async->addr_len;
                 rem_async->iov_cursor = 0;
@@ -1472,6 +1482,10 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
                 p += sizeof(IO_STATUS_BLOCK);
                 rem_io->Pointer = p;
                 p += sizeof(IO_STATUS_BLOCK32);
+                rem_async->control.iov_len = async->control.iov_len;
+                rem_async->control.iov_base = async->control.iov_len ? p : NULL;
+                rem_async->control_wow64 = async->control_wow64;
+                if (async->control.iov_len) memcpy( p, async->control.iov_base, async->control.iov_len );
                 status = sock_send( handle, NULL, NULL, NULL, rem_io, fd, rem_async,
                                     SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM );
                 if (status == STATUS_PENDING) status = STATUS_SUCCESS;
@@ -1502,18 +1516,43 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
                                  unsigned int count, const struct WS_sockaddr *addr, unsigned int addr_len,
                                  int unix_flags, int force_async )
 {
+    struct iovec control = {0};
+    BOOL wow64 = in_wow64_call();
     struct async_send_ioctl *async;
     DWORD async_size;
     unsigned int i;
 
+    if (control_ptr)
+    {
+        if (wow64)
+        {
+            const struct afd_wsabuf_32 *wsabuf = control_ptr;
+            control.iov_base = ULongToPtr( wsabuf->buf );
+            control.iov_len = wsabuf->len;
+        }
+        else
+        {
+            const WSABUF *wsabuf = control_ptr;
+            control.iov_base = wsabuf->buf;
+            control.iov_len = wsabuf->len;
+        }
+    }
+    if (!control.iov_base != !control.iov_len) return STATUS_ACCESS_VIOLATION;
+    if (count > (UINT_MAX - offsetof( struct async_send_ioctl, iov )) / sizeof(struct iovec))
+        return STATUS_NO_MEMORY;
     async_size = offsetof( struct async_send_ioctl, iov[count] );
+    if (control.iov_len > UINT_MAX - async_size) return STATUS_NO_MEMORY;
 
-    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
+    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size + control.iov_len, async_send_proc, handle )))
         return STATUS_NO_MEMORY;
 
     async->count = count;
-    memset( &async->control, 0, sizeof(async->control) );
-    if (in_wow64_call())
+    async->control.iov_len = control.iov_len;
+    async->control.iov_base = control.iov_len ? (char *)async + async_size : NULL;
+    async->control_wow64 = wow64;
+    if (control.iov_len) memcpy( async->control.iov_base, control.iov_base, control.iov_len );
+
+    if (wow64)
     {
         const struct afd_wsabuf_32 *wsabuf32 = buffers_ptr;
 
@@ -1521,11 +1560,6 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         {
             async->iov[i].iov_base = ULongToPtr( wsabuf32[i].buf );
             async->iov[i].iov_len = wsabuf32[i].len;
-        }
-        if ((wsabuf32 = control_ptr))
-        {
-            async->control.iov_base = ULongToPtr( wsabuf32->buf );
-            async->control.iov_len = wsabuf32->len;
         }
     }
     else
@@ -1536,11 +1570,6 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         {
             async->iov[i].iov_base = wsabuf[i].buf;
             async->iov[i].iov_len = wsabuf[i].len;
-        }
-        if ((wsabuf = control_ptr))
-        {
-            async->control.iov_base = wsabuf->buf;
-            async->control.iov_len = wsabuf->len;
         }
     }
     async->fd = -1;
@@ -1573,6 +1602,7 @@ NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
     async->iov_cursor = 0;
     async->sent_len = 0;
     memset( &async->control, 0, sizeof(async->control) );
+    async->control_wow64 = in_wow64_call();
 
     return sock_send( handle, event, apc, apc_user, io, fd, async, SERVER_SOCKET_IO_FORCE_ASYNC );
 }
