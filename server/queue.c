@@ -755,6 +755,7 @@ static void set_cursor_pos_queue_message( void *private )
 {
     static const struct hw_msg_source source = { IMDT_UNAVAILABLE, IMO_SYSTEM };
     struct desktop *desktop = private;
+    desktop_shm_t *desktop_shm = desktop->shared;
     struct message *msg;
 
     desktop->update_cursor_pos_timeout = NULL;
@@ -762,8 +763,8 @@ static void set_cursor_pos_queue_message( void *private )
     if (!(msg = alloc_hardware_message( 0, source, get_tick_count(), 0 ))) return;
 
     msg->msg = WM_MOUSEMOVE;
-    msg->x   = desktop->update_cursor_pos_x;
-    msg->y   = desktop->update_cursor_pos_y;
+    msg->x   = desktop_shm->cursor.x;
+    msg->y   = desktop_shm->cursor.y;
     queue_hardware_message( desktop, msg, 1, 1 );
 }
 
@@ -775,11 +776,13 @@ static void set_cursor_pos( struct desktop *desktop, int x, int y )
 
     update_desktop_cursor_pos( desktop, 0, x, y );
     if ((device = current->process->rawinput_mouse) && (device->flags & RIDEV_NOLEGACY))
+    {
+        if (desktop->update_cursor_pos_timeout) remove_timeout_user( desktop->update_cursor_pos_timeout );
+        desktop->update_cursor_pos_timeout = NULL;
         return;
+    }
 
     prepend_cursor_history( x, y, get_tick_count(), 0xff515700 );
-    desktop->update_cursor_pos_x = x;
-    desktop->update_cursor_pos_y = y;
     if (!desktop->update_cursor_pos_timeout)
         desktop->update_cursor_pos_timeout = add_timeout_user( (current_time / interval + 1) * interval,
                                                                set_cursor_pos_queue_message, desktop );
