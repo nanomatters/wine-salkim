@@ -3164,7 +3164,8 @@ static HRESULT session_add_media_stream(struct media_session *session, IMFMediaS
         {
             if (node->object.source_stream)
             {
-                WARN("Node already has stream set.\n");
+                if (node->object.source_stream != stream)
+                    WARN("Node already has a different stream set.\n");
                 return S_FALSE;
             }
 
@@ -3176,11 +3177,11 @@ static HRESULT session_add_media_stream(struct media_session *session, IMFMediaS
                     WARN("Sample request failed, hr %#lx.\n", hr);
                 node->u.source.requests--;
             }
-            break;
+            return S_OK;
         }
     }
 
-    return S_OK;
+    return S_FALSE;
 }
 
 static BOOL session_is_source_nodes_state(struct media_session *session, enum object_state state)
@@ -4612,6 +4613,18 @@ static HRESULT WINAPI session_events_callback_Invoke(IMFAsyncCallback *iface, IM
         case MEStreamStopped:
 
             EnterCriticalSection(&session->cs);
+            /* A reused stream can report its new state before MEUpdatedStream arrives. */
+            if ((event_type == MEStreamStarted || event_type == MEStreamSeeked)
+                    && session->command_state == COMMAND_STATE_STARTING_SOURCES
+                    && !session_get_node_object(session, (IUnknown *)event_source, MF_TOPOLOGY_SOURCESTREAM_NODE))
+            {
+                stream = (IMFMediaStream *)event_source;
+                if (SUCCEEDED(IMFMediaStream_GetMediaSource(stream, &source)))
+                {
+                    session_add_media_stream(session, source, stream);
+                    IMFMediaSource_Release(source);
+                }
+            }
             session_set_source_object_state(session, (IUnknown *)event_source, event_type);
             LeaveCriticalSection(&session->cs);
 
@@ -4658,6 +4671,7 @@ static HRESULT WINAPI session_events_callback_Invoke(IMFAsyncCallback *iface, IM
             break;
 
         case MENewStream:
+        case MEUpdatedStream:
             stream = (IMFMediaStream *)value.punkVal;
 
             if (value.vt != VT_UNKNOWN || !stream)
@@ -4670,7 +4684,7 @@ static HRESULT WINAPI session_events_callback_Invoke(IMFAsyncCallback *iface, IM
                 break;
 
             EnterCriticalSection(&session->cs);
-            if (SUCCEEDED(hr = session_add_media_stream(session, source, stream)))
+            if ((hr = session_add_media_stream(session, source, stream)) == S_OK)
                 hr = IMFMediaStream_BeginGetEvent(stream, &session->events_callback, (IUnknown *)stream);
             LeaveCriticalSection(&session->cs);
 
