@@ -106,7 +106,7 @@ C_ASSERT( offsetof(struct module_exception_dir_table, entries) == 0x10 );
 void register_module_exception_directory( void *module )
 {
     SIZE_T size = sizeof(exception_dir_table);
-    struct module_exception_dir_entry e;
+    struct module_exception_dir_entry e = {0};
     void *addr = &exception_dir_table;
     IMAGE_NT_HEADERS *nt;
     ULONG old_prot;
@@ -348,7 +348,7 @@ static BOOL search_exception_dir_table( ULONG_PTR pc, ULONG_PTR *dllbase, PRUNTI
     int l, r, p;
 
     RtlEnterCriticalSection( &dynamic_unwind_section );
-    if (exception_dir_table.count == MAX_MODULE_EXCEPTION_DIR_ENTRIES || !exception_dir_table.count)
+    if (!exception_dir_table.count)
     {
         RtlLeaveCriticalSection( &dynamic_unwind_section );
         return FALSE;
@@ -385,7 +385,7 @@ static BOOL search_exception_dir_table( ULONG_PTR pc, ULONG_PTR *dllbase, PRUNTI
     }
 done:
     RtlLeaveCriticalSection( &dynamic_unwind_section );
-    return TRUE;
+    return *dllbase != 0;
 }
 
 
@@ -396,10 +396,9 @@ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionTable( ULONG_PTR pc, ULONG_PTR *base, 
 {
     ULONG_PTR dllbase = 0;
     PRUNTIME_FUNCTION func = NULL;
-    BOOL exception_table_valid;
+    BOOL cached;
 
-    if ((exception_table_valid = search_exception_dir_table( pc, &dllbase, &func, len )) && !dllbase) return NULL;
-    if (!exception_table_valid)
+    if (!(cached = search_exception_dir_table( pc, &dllbase, &func, len )))
     {
         LDR_DATA_TABLE_ENTRY *module;
 
@@ -417,7 +416,7 @@ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionTable( ULONG_PTR pc, ULONG_PTR *base, 
         return (RUNTIME_FUNCTION *)(*base + metadata->ExtraRFETable);
     }
 #endif
-    if (exception_table_valid) return func;
+    if (cached) return func;
     return RtlImageDirectoryEntryToData( (void *)dllbase, TRUE, IMAGE_DIRECTORY_ENTRY_EXCEPTION, len );
 }
 

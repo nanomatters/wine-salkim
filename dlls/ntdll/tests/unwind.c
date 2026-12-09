@@ -4067,8 +4067,8 @@ static void test_exception_directory(void)
     base = 0xdeadbeef;
     len = 0xdeadbeef;
     func = pRtlLookupFunctionTable( (ULONG_PTR)test_exception_directory, &base, &len );
-    todo_wine ok( func == exc_dir, "got %p, expected %p.\n", func, exc_dir );
-    todo_wine ok( len == exc_dir_size, "got %lu, expected %lu.\n", len, exc_dir_size );
+    ok( func == exc_dir, "got %p, expected %p.\n", func, exc_dir );
+    ok( len == exc_dir_size, "got %lu, expected %lu.\n", len, exc_dir_size );
     ok( base == (ULONG_PTR)mod, "got %#Ix, expected %p.\n", base, mod );
     ret = VirtualProtect( &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress,
                           sizeof(DWORD) * 2, PAGE_READWRITE, &old);
