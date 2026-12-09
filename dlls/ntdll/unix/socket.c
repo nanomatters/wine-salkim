@@ -1346,7 +1346,7 @@ static BOOL async_send_proc( void *user, ULONG_PTR *info, unsigned int *status )
     {
         needs_close = FALSE;
         if ((fd = async->fd) == -1 && (*status = server_get_unix_fd( async->io.handle, 0, &fd, &needs_close, NULL, NULL )))
-            return TRUE;
+            goto done;
 
         *status = try_send( fd, async );
         TRACE( "got status %#x\n", *status );
@@ -1357,6 +1357,7 @@ static BOOL async_send_proc( void *user, ULONG_PTR *info, unsigned int *status )
         if (*status == STATUS_DEVICE_NOT_READY)
             return FALSE;
     }
+done:
     *info = async->sent_len;
     if (async->fd != -1) close( async->fd );
     release_fileio( &async->io );
