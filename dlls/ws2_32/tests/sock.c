@@ -5976,10 +5976,15 @@ static void multicast_roundtrip(struct in_addr interface)
     struct sockaddr_in addr;
     struct ip_mreq mreq;
     char buffer[256];
+    DWORD timeout = 2000;
     int ret, len;
 
     receiver = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     ok(receiver != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+    if (receiver == INVALID_SOCKET) return;
+    ret = setsockopt(receiver, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    if (ret) goto done;
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -6015,11 +6020,12 @@ static void multicast_roundtrip(struct in_addr interface)
     addr.sin_addr.s_addr = inet_addr(multicast_group);
     ret = sendto(sender, "multicast", 10, 0, (struct sockaddr *)&addr, sizeof(addr));
     ok(ret == 10, "got error %u.\n", WSAGetLastError());
+    if (ret != 10) goto done;
 
     memset(buffer, 0, sizeof(buffer));
     ret = recv(receiver, buffer, sizeof(buffer), 0);
     ok(ret == 10, "got %d, error %u\n", ret, WSAGetLastError());
-    ok(!strcmp(buffer, "multicast"), "got %s\n", debugstr_an(buffer, ret));
+    if (ret >= 0) ok(!strcmp(buffer, "multicast"), "got %s\n", debugstr_an(buffer, ret));
 
     ret = setsockopt(receiver, IPPROTO_IP, IP_DROP_MEMBERSHIP, (const char *)&mreq, sizeof(mreq) + 8);
     ok(!ret, "got %d, error %u\n", ret, WSAGetLastError());
