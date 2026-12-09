@@ -2787,19 +2787,22 @@ static DWORD handle_authorization( struct request *request, DWORD status )
 
 static void remove_raw_header( struct request *request, const WCHAR *header )
 {
-    WCHAR *p, *q;
-    int len = wcslen( request->raw_headers ) + 1;
+    size_t len = wcslen( header );
+    WCHAR *p, *q, *out;
 
-    while ((p = wcsstr( request->raw_headers, header )))
+    if (!request->raw_headers || !(p = wcsstr( request->raw_headers, L"\r\n" ))) return;
+    p += 2; /* Skip the status line. */
+    out = p;
+    while ((q = wcsstr( p, L"\r\n" )))
     {
-        if ((q = wcsstr( p, L"\r\n" )))
+        if (q - p <= len || p[len] != ':' || wcsnicmp( p, header, len ))
         {
-            q += 2;
-            memmove( p, q, (len - (q - request->raw_headers)) * sizeof(WCHAR) );
-            len -= q - p;
+            memmove( out, p, (q + 2 - p) * sizeof(WCHAR) );
+            out += q + 2 - p;
         }
-        else p += wcslen( header );
+        p = q + 2;
     }
+    memmove( out, p, (wcslen( p ) + 1) * sizeof(WCHAR) );
 }
 
 static DWORD init_gzip_stream( struct request *request, BOOL is_gzip )

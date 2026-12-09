@@ -2539,6 +2539,24 @@ static DWORD CALLBACK server_thread(LPVOID param)
             }
             free(reply);
         }
+        if (strstr(buffer, "GET /compressed"))
+        {
+            static const char headers[] = "HTTP/1.1 200 OK\r\n"
+                "Content-Encoding: gzip\r\n"
+                "X-Content-Length: 11\r\n"
+                "content-length: 31\r\n"
+                "Connection: close\r\n\r\n";
+            static const unsigned char body[] =
+            {
+                0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0xff, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x57,
+                0x08, 0xcf, 0x2f, 0xca, 0x49, 0x01, 0x00, 0x56,
+                0xb1, 0x17, 0x4a, 0x0b, 0x00, 0x00, 0x00,
+            };
+
+            send(c, headers, sizeof(headers) - 1, 0);
+            send(c, (const char *)body, sizeof(body), 0);
+        }
         if (strstr(buffer, "GET /basic"))
         {
             send(c, okmsg, sizeof okmsg - 1, 0);
@@ -6577,6 +6595,65 @@ static void test_decompression(void)
     WinHttpCloseHandle( ses );
 }
 
+static void test_local_decompression(int port)
+{
+    HINTERNET ses, con, req;
+    WCHAR headers[512], *p;
+    char buffer[32];
+    DWORD flags = WINHTTP_DECOMPRESSION_FLAG_ALL, size, total;
+    BOOL ret, found;
+
+    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    ok(ses != NULL, "got %lu\n", GetLastError());
+    ret = WinHttpSetOption(ses, WINHTTP_OPTION_DECOMPRESSION, &flags, sizeof(flags));
+    ok(ret, "got %lu\n", GetLastError());
+    con = WinHttpConnect(ses, L"localhost", port, 0);
+    req = WinHttpOpenRequest(con, NULL, L"/compressed", NULL, NULL, NULL, 0);
+    ret = WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0);
+    ok(ret, "got %lu\n", GetLastError());
+    ret = WinHttpReceiveResponse(req, NULL);
+    ok(ret, "got %lu\n", GetLastError());
+
+    size = sizeof(headers);
+    ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, headers, &size, NULL);
+    ok(ret, "got %lu\n", GetLastError());
+    if (ret)
+    {
+        ok(!wcsstr(headers, L"\r\ncontent-length:"), "Unexpected content length.\n");
+        ok(!wcsstr(headers, L"\r\nContent-Length:"), "Unexpected content length.\n");
+        ok(!!wcsstr(headers, L"\r\nX-Content-Length: 11\r\n"), "Missing custom header.\n");
+    }
+
+    size = sizeof(headers);
+    memset(headers, 0, sizeof(headers));
+    ret = WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS, NULL, headers, &size, NULL);
+    ok(ret, "got %lu\n", GetLastError());
+    if (ret)
+    {
+        found = FALSE;
+        for (p = headers; *p; p += wcslen(p) + 1)
+        {
+            ok(wcsnicmp(p, L"Content-Length:", 15), "Unexpected content length.\n");
+            if (!wcsicmp(p, L"X-Content-Length: 11")) found = TRUE;
+        }
+        ok(found, "Missing custom header.\n");
+    }
+
+    total = 0;
+    do
+    {
+        ret = WinHttpReadData(req, buffer + total, sizeof(buffer) - total, &size);
+        ok(ret, "got %lu\n", GetLastError());
+        if (!ret) break;
+        total += size;
+    } while (size && total < sizeof(buffer));
+    ok(total == 11 && !memcmp(buffer, "Hello World", 11), "Unexpected response (%lu bytes).\n", total);
+
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+}
+
 START_TEST (winhttp)
 {
     struct server_info si;
@@ -6626,6 +6703,7 @@ START_TEST (winhttp)
         return;
     }
 
+    test_local_decompression(si.port);
     test_IWinHttpRequest(si.port);
     test_connection_info(si.port);
     test_long_reply_headers(si.port);
