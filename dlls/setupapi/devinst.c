@@ -6395,10 +6395,16 @@ static DWORD driver_package_install_to_store(const struct driver_package *packag
     struct driver_store_queue_context ctx = {0};
     WCHAR *store_inf;
 
+    if (queue == INVALID_HANDLE_VALUE) return ERROR_OUTOFMEMORY;
+    if (!(ctx.default_context = SetupInitDefaultQueueCallback(NULL)))
+    {
+        SetupCloseFileQueue(queue);
+        return ERROR_OUTOFMEMORY;
+    }
+
     for (size_t i = 0; i < package->file_count; ++i)
         queue_copy_file(package, queue, &package->files[i]);
 
-    ctx.default_context = SetupInitDefaultQueueCallback(NULL);
     if (!SetupCommitFileQueueW(NULL, queue, driver_store_queue_callback, &ctx))
     {
         ret = ctx.error ? ctx.error : GetLastError();
