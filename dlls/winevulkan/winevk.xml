@@ -45,7 +45,46 @@
             <member><type>UINT64</type> <name>context</name></member>
         </type>
     </types>
+    <commands>
+        <!-- Private device commands implemented by the optional DXVK-NVAPI Reflex layer. -->
+        <command>
+            <proto><type>VkResult</type> <name>vkGetReflexSupportDXVK</name></proto>
+            <param><type>VkDevice</type> <name>device</name></param>
+        </command>
+        <command>
+            <proto><type>VkResult</type> <name>vkSetLatencySleepModeDXVK</name></proto>
+            <param><type>VkDevice</type> <name>device</name></param>
+            <param>const <type>VkLatencySleepModeInfoNV</type>* <name>pSleepModeInfo</name></param>
+        </command>
+        <command>
+            <proto><type>VkResult</type> <name>vkLatencySleepDXVK</name></proto>
+            <param><type>VkDevice</type> <name>device</name></param>
+            <param><type>VkSemaphore</type> <name>signalSemaphore</name></param>
+            <param><type>uint64_t</type> <name>value</name></param>
+        </command>
+        <command>
+            <proto><type>void</type> <name>vkSetLatencyMarkerDXVK</name></proto>
+            <param><type>VkDevice</type> <name>device</name></param>
+            <param>const <type>VkSetLatencyMarkerInfoNV</type>* <name>pLatencyMarkerInfo</name></param>
+        </command>
+        <command>
+            <proto><type>void</type> <name>vkGetLatencyTimingsDXVK</name></proto>
+            <param><type>VkDevice</type> <name>device</name></param>
+            <param><type>VkGetLatencyMarkerInfoNV</type>* <name>pLatencyMarkerInfo</name></param>
+        </command>
+    </commands>
     <extensions>
+        <extension name="VK_DXVK_nvapi_low_latency" number="-4" author="DXVK" type="device" supported="vulkan">
+            <require>
+                <enum value="1" name="VK_DXVK_NVAPI_LOW_LATENCY_SPEC_VERSION"/>
+                <enum value="&quot;VK_DXVK_nvapi_low_latency&quot;" name="VK_DXVK_NVAPI_LOW_LATENCY_EXTENSION_NAME"/>
+                <command name="vkGetReflexSupportDXVK"/>
+                <command name="vkSetLatencySleepModeDXVK"/>
+                <command name="vkLatencySleepDXVK"/>
+                <command name="vkSetLatencyMarkerDXVK"/>
+                <command name="vkGetLatencyTimingsDXVK"/>
+            </require>
+        </extension>
         <extension name="VK_WINE_openvr_device_extensions" number="-1" author="WINE" depends="VK_VERSION_1_1" type="device" supported="vulkan">
             <require>
                 <enum value="1"                                                 name="VK_WINE_OPENVR_DEVICE_EXTENSIONS_SPEC_VERSION"/>
