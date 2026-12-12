@@ -619,6 +619,9 @@ static unsigned int get_edid( RROutput output, unsigned char **prop,
             | ((((mode->hSyncEnd - mode->hSyncStart) >> 8) & 3) << 4)
             | ((((mode->vSyncStart - mode->height) >> 4) & 3) << 2)
             | (((mode->vSyncEnd - mode->vSyncStart) >> 4) & 3);
+    /* Convert the base block's centimetres to millimetres for the detailed timing descriptor. */
+    mwidth *= 10;
+    mheight *= 10;
     p[12] = mwidth;
     p[13] = mheight;
     p[14] = (((mwidth >> 8) & 0xf) << 4) | ((mheight >> 8) & 0xf);
