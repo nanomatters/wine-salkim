@@ -8793,6 +8793,51 @@ static void test_admin_elevation(void)
     CloseHandle(htok);
 }
 
+static void test_shell_elevation(void)
+{
+    HANDLE process, token, primary;
+    TOKEN_ELEVATION_TYPE type;
+    TOKEN_ELEVATION elevation;
+    DWORD pid, size;
+    HWND shell;
+    BOOL ret;
+
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenElevationType, &type, sizeof(type), &size)
+            || type != TokenElevationTypeLimited)
+    {
+        skip("Not running with a limited token.\n");
+        return;
+    }
+
+    if (!(shell = GetShellWindow()))
+    {
+        skip("No shell window.\n");
+        return;
+    }
+
+    if (!GetWindowThreadProcessId(shell, &pid)
+            || !(process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)))
+    {
+        skip("Could not open shell process, error %lu.\n", GetLastError());
+        return;
+    }
+
+    /* Installers duplicate the shell token to launch an unelevated application. */
+    ret = OpenProcessToken(process, TOKEN_DUPLICATE, &token);
+    ok(ret, "got error %lu\n", GetLastError());
+    CloseHandle(process);
+    if (!ret) return;
+    ret = DuplicateTokenEx(token, TOKEN_QUERY, NULL, SecurityImpersonation, TokenPrimary, &primary);
+    ok(ret, "got error %lu\n", GetLastError());
+    CloseHandle(token);
+    if (!ret) return;
+
+    ret = GetTokenInformation(primary, TokenElevation, &elevation, sizeof(elevation), &size);
+    ok(ret, "got error %lu\n", GetLastError());
+    if (ret) ok(!elevation.TokenIsElevated, "expected unelevated shell token\n");
+    CloseHandle(primary);
+}
+
 static void test_group_as_file_owner(void)
 {
     char sd_buffer[200], sid_buffer[100];
@@ -8980,6 +9025,7 @@ START_TEST(security)
     test_GetKernelObjectSecurity();
     test_elevation();
     test_admin_elevation();
+    test_shell_elevation();
     test_group_as_file_owner();
     test_IsValidSecurityDescriptor();
     test_window_security();

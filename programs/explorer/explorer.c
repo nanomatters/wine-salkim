@@ -923,6 +923,7 @@ int WINAPI wWinMain(HINSTANCE hinstance,
 
     memset(&parameters,0,sizeof(parameters));
     explorer_hInstance = hinstance;
+    if (!wcscmp(cmdline, L"/shellwindow")) return manage_shell_window();
     parse_command_line(cmdline,&parameters);
     hres = OleInitialize(NULL);
     if(FAILED(hres))

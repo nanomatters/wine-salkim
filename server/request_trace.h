@@ -3131,6 +3131,7 @@ static void dump_make_process_system_reply( const struct make_process_system_rep
 static void dump_grant_process_admin_token_request( const struct grant_process_admin_token_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
+    fprintf( stderr, ", elevation=%d", req->elevation );
 }
 
 static void dump_get_token_info_request( const struct get_token_info_request *req )

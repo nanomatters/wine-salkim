@@ -4036,9 +4036,10 @@ struct handle_info
 @END
 
 
-/* Grant the given process an admin token with Default elevation */
+/* Grant the given process an admin token */
 @REQ(grant_process_admin_token)
     obj_handle_t handle;          /* handle to the process */
+    int          elevation;       /* TOKEN_ELEVATION_TYPE */
 @END
 
 

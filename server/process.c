@@ -1865,17 +1865,22 @@ DECL_HANDLER(make_process_system)
     release_object( process );
 }
 
-/* grant a process a primary admin token with Default elevation */
+/* grant a process a primary admin token */
 DECL_HANDLER(grant_process_admin_token)
 {
     struct process *process;
     struct token *token;
 
+    if (req->elevation != TokenElevationTypeDefault && req->elevation != TokenElevationTypeLimited)
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return;
+    }
+
     if (!(process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
         return;
 
-    if ((token = token_create_admin( TRUE, SecurityIdentification,
-                                     TokenElevationTypeDefault, default_session_id )))
+    if ((token = token_create_admin( TRUE, SecurityIdentification, req->elevation, default_session_id )))
     {
         release_object( process->token );
         process->token = token;

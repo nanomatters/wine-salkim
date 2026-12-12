@@ -5665,6 +5665,8 @@ struct grant_process_admin_token_request
 {
     struct request_header __header;
     obj_handle_t handle;
+    int          elevation;
+    char __pad_20[4];
 };
 struct grant_process_admin_token_reply
 {
@@ -7586,6 +7588,6 @@ union generic_reply
     struct set_process_layout_reply set_process_layout_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 957
+#define SERVER_PROTOCOL_VERSION 958
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

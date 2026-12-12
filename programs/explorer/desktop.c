@@ -1169,31 +1169,113 @@ static inline BOOL is_whitespace(WCHAR c)
     return c == ' ' || c == '\t';
 }
 
-/* Set the shell window if appropriate for the current desktop. We should set
-   the shell window on the "Default" desktop on a visible window station, but
-   not for other desktops. */
-static void set_shell_window( HWND hwnd )
+/* Only the Default desktop on a visible window station has a shell. */
+static BOOL is_shell_desktop(void)
 {
     HWINSTA winsta;
     USEROBJECTFLAGS flags;
     HDESK desk;
     WCHAR desk_name[MAX_PATH];
 
-    if (!(winsta = GetProcessWindowStation()) ||
-        !GetUserObjectInformationW( winsta, UOI_FLAGS, &flags, sizeof(flags), NULL ) ||
-        !(flags.dwFlags & WSF_VISIBLE))
+    return (winsta = GetProcessWindowStation()) &&
+           GetUserObjectInformationW( winsta, UOI_FLAGS, &flags, sizeof(flags), NULL ) &&
+           (flags.dwFlags & WSF_VISIBLE) &&
+           (desk = GetThreadDesktop( GetCurrentThreadId() )) &&
+           GetUserObjectInformationW( desk, UOI_NAME, desk_name, sizeof(desk_name), NULL ) &&
+           !wcscmp( desk_name, L"Default" );
+}
+
+static const WCHAR shell_ready_fmt[] = L"__wine_shell_ready_%08lx";
+
+/* Applications use the shell process token to start unelevated children.
+ * The desktop window itself must belong to an elevated process. */
+int manage_shell_window(void)
+{
+    TOKEN_ELEVATION_TYPE elevation = TokenElevationTypeLimited;
+    WNDCLASSW cls = {0};
+    HANDLE desktop = NULL, shutdown, ready;
+    WCHAR name[64];
+    DWORD pid;
+    HWND hwnd = NULL;
+    int ret = 1;
+    MSG msg;
+
+    if (!is_shell_desktop() || GetShellWindow()) return 1;
+    if (!GetWindowThreadProcessId( GetDesktopWindow(), &pid )) return 1;
+    swprintf( name, ARRAY_SIZE(name), shell_ready_fmt, pid );
+    if (!(ready = OpenEventW( EVENT_MODIFY_STATE, FALSE, name ))) return 1;
+    if (!(desktop = OpenProcess( SYNCHRONIZE, FALSE, pid ))) goto done;
+    if (NtSetInformationProcess( GetCurrentProcess(), ProcessWineGrantAdminToken,
+                                 &elevation, sizeof(elevation) )) goto done;
+
+    /* Don't count the shell as a desktop user. Exit when the desktop goes away. */
+    if (NtSetInformationProcess( GetCurrentProcess(), ProcessWineMakeProcessSystem,
+                                 &shutdown, sizeof(shutdown) )) goto done;
+    CloseHandle( shutdown );
+
+    cls.lpfnWndProc = DefWindowProcW;
+    cls.hInstance = GetModuleHandleW( NULL );
+    cls.lpszClassName = L"Progman";
+    if (!RegisterClassW( &cls )) goto done;
+    hwnd = CreateWindowExW( WS_EX_TOOLWINDOW, cls.lpszClassName, L"Program Manager",
+                            WS_POPUP, 0, 0, 0, 0, NULL, NULL, cls.hInstance, NULL );
+    if (!hwnd || !SetShellWindow( hwnd ) || !SetEvent( ready )) goto done;
+    CloseHandle( ready );
+    ready = NULL;
+    ret = 0;
+
+    while (IsWindow( hwnd ) &&
+           MsgWaitForMultipleObjects( 1, &desktop, FALSE, INFINITE, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
     {
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
+        {
+            if (msg.message == WM_QUIT) goto done;
+            DispatchMessageW( &msg );
+        }
+    }
+done:
+    if (hwnd) DestroyWindow( hwnd );
+    if (desktop) CloseHandle( desktop );
+    if (ready) CloseHandle( ready );
+    return ret;
+}
+
+static void start_shell_window(void)
+{
+    WCHAR cmdline[] = L"explorer.exe /shellwindow";
+    WCHAR name[64];
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    HANDLE handles[2];
+    DWORD start, elapsed = 0, ret;
+    MSG msg;
+
+    if (!is_shell_desktop() || GetShellWindow()) return;
+    swprintf( name, ARRAY_SIZE(name), shell_ready_fmt, GetCurrentProcessId() );
+    if (!(handles[0] = CreateEventW( NULL, TRUE, FALSE, name ))) return;
+    if (!CreateProcessW( L"C:\\windows\\system32\\explorer.exe", cmdline, NULL, NULL, FALSE,
+                         DETACHED_PROCESS, NULL, NULL, &si, &pi ))
+    {
+        WARN( "Failed to start the shell window process, error %lu\n", GetLastError() );
+        CloseHandle( handles[0] );
         return;
     }
-
-    if (!(desk = GetThreadDesktop( GetCurrentThreadId() )) ||
-        !GetUserObjectInformationW( desk, UOI_NAME, desk_name, ARRAY_SIZE( desk_name ), NULL ) ||
-        wcscmp( desk_name, L"Default" ))
+    CloseHandle( pi.hThread );
+    handles[1] = pi.hProcess;
+    /* The shell sends WM_NULL to load the display driver. Service sent messages
+     * without signalling our own input idle event before the shell is ready. */
+    start = GetTickCount();
+    do
     {
-        return;
-    }
-
-    SetShellWindow( hwnd );
+        ret = MsgWaitForMultipleObjectsEx( 2, handles, 5000 - elapsed, QS_SENDMESSAGE | QS_SMRESULT,
+                                           MWMO_INPUTAVAILABLE );
+        if (ret != WAIT_OBJECT_0 + 2) break;
+        PeekMessageW( &msg, NULL, 0, 0, PM_NOYIELD | PM_QS_SENDMESSAGE );
+        elapsed = GetTickCount() - start;
+    } while (elapsed < 5000);
+    if (ret != WAIT_OBJECT_0) WARN( "Failed to initialize the shell window.\n" );
+    CloseHandle( handles[0] );
+    CloseHandle( pi.hProcess );
 }
 
 static HANDLE start_tabtip_process(void)
@@ -1380,6 +1462,7 @@ void manage_desktop( WCHAR *arg )
         SetWindowPos( hwnd, 0, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
                       GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
                       SWP_SHOWWINDOW );
+        start_shell_window();
         thread = CreateThread( NULL, 0, clipboard_thread, NULL, 0, &id );
         if (thread) CloseHandle( thread );
         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
@@ -1415,10 +1498,6 @@ void manage_desktop( WCHAR *arg )
 
     desktopshellbrowserwindow_init();
     shellwindows_init();
-
-    /* Ideally we would set the window of an IShellView here, but we never
-       actually create one, so the desktop window itself will have to do. */
-    set_shell_window( hwnd );
 
     /* run the desktop message loop */
     if (hwnd)

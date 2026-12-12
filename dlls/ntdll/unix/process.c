@@ -1976,9 +1976,12 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, 
         return ret;
 
     case ProcessWineGrantAdminToken:
+        if (size && size != sizeof(TOKEN_ELEVATION_TYPE)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (size && !info) return STATUS_ACCESS_VIOLATION;
         SERVER_START_REQ( grant_process_admin_token )
         {
             req->handle = wine_server_obj_handle( handle );
+            req->elevation = size ? *(const TOKEN_ELEVATION_TYPE *)info : TokenElevationTypeDefault;
             ret = wine_server_call( req );
         }
         SERVER_END_REQ;
