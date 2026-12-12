@@ -1,0 +1,84 @@
+/* Run with WAYLAND_DEBUG=client to check role changes and popup dismissals. */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void check(BOOL success, const char *what)
+{
+    if (success) return;
+    fprintf(stderr, "%s failed (error %lu)\n", what, GetLastError());
+    exit(1);
+}
+
+static void pump(void)
+{
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    while (GetTickCount() - start < 300)
+    {
+        if (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        else MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT);
+    }
+}
+
+static void place(HWND hwnd, int x, int y)
+{
+    check(SetWindowPos(hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE),
+          "SetWindowPos");
+    pump();
+}
+
+int main(void)
+{
+    WNDCLASSA wc = { .lpszClassName = "PopupPlacement", .lpfnWndProc = DefWindowProcA,
+                     .hbrBackground = (HBRUSH)(COLOR_WINDOW + 1) };
+    HWND owner, popup, nested;
+    RECT rect, actual;
+
+    wc.hInstance = GetModuleHandleA(NULL);
+    check(!!RegisterClassA(&wc), "RegisterClass");
+    owner = CreateWindowA(wc.lpszClassName, "Owner", WS_POPUP | WS_VISIBLE,
+                          200, 150, 400, 300, NULL, NULL, wc.hInstance, NULL);
+    check(!!owner, "CreateWindow(owner)");
+    pump();
+    check(GetWindowRect(owner, &rect), "GetWindowRect");
+    SetFocus(owner);
+
+    /* A shared edge permits xdg_popup. Move just the owner to open a
+     * one-pixel gap, widen it, then return to the original position. */
+    popup = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, NULL,
+                            WS_POPUP, rect.right, rect.top + 60, 1, 1, owner, NULL, wc.hInstance, NULL);
+    check(!!popup, "CreateWindow(popup)");
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+    pump();
+    /* A nested popup must survive replacement of its parent's surface. */
+    nested = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, NULL,
+                             WS_POPUP, rect.right, rect.top + 60, 1, 1, popup, NULL, wc.hInstance, NULL);
+    check(!!nested, "CreateWindow(nested)");
+    ShowWindow(nested, SW_SHOWNOACTIVATE);
+    pump();
+    place(owner, rect.left - 1, rect.top);
+    place(owner, rect.left - 100, rect.top);
+    check(GetWindowRect(popup, &actual) && actual.left == rect.right && actual.top == rect.top + 60,
+          "stationary popup");
+    check(GetFocus() == owner && GetActiveWindow() == owner, "detached popup focus");
+    place(owner, rect.left, rect.top);
+    check(IsWindowVisible(nested) && GetWindow(nested, GW_OWNER) == popup, "nested ownership");
+    DestroyWindow(nested);
+
+    /* A corner alone isn't a shared edge. Also check a negative offset
+     * and a return to the interior without hiding the popup. */
+    place(popup, rect.right, rect.bottom);
+    place(popup, rect.left - 2, rect.top + 60);
+    place(popup, rect.left + 20, rect.top + 60);
+    check(IsWindowVisible(popup) && GetWindow(popup, GW_OWNER) == owner, "popup ownership");
+    check(GetFocus() == owner && GetActiveWindow() == owner, "owner focus");
+    DestroyWindow(popup);
+    DestroyWindow(owner);
+    return 0;
+}

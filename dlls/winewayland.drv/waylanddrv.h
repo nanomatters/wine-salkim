@@ -846,7 +846,7 @@ void wayland_surface_queue_output_update(struct wayland_surface *surface);
 void wayland_surface_reset_presentation_output(struct wayland_surface *surface);
 BOOL wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_decor,
                                    HWND owner, LPCWSTR title);
-BOOL wayland_surface_make_subsurface(struct wayland_surface *surface,
+void wayland_surface_make_subsurface(struct wayland_surface *surface,
                                     struct wayland_surface *parent);
 void wayland_surface_make_popup(struct wayland_surface *surface,
                                 struct wayland_surface *owner);
@@ -1026,6 +1026,7 @@ struct wayland_win_data
     /* Win32 state cached before taking win_data_mutex. */
     HWND toplevel;
     HWND owner;
+    HWND popup_anchor; /* Owner whose bounds determine this helper's surface role. */
     /* Presentation parent, independent of Win32 ownership. */
     HWND subsurface_parent;
     BOOL subsurface_below_parent;

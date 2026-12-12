@@ -2692,22 +2692,21 @@ err:
 /**********************************************************************
  *          wayland_surface_make_subsurface
  *
- * Gives the subsurface role to a plain Wayland surface. Returns TRUE when a
- * new role was created and retained content needs to be attached again.
+ * Gives the subsurface role to a plain Wayland surface.
  */
-BOOL wayland_surface_make_subsurface(struct wayland_surface *surface,
+void wayland_surface_make_subsurface(struct wayland_surface *surface,
                                     struct wayland_surface *parent)
 {
     assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE);
     if (surface->wl_subsurface && surface->toplevel_hwnd == parent->hwnd)
     {
-        if (surface->parent_serial == parent->serial) return FALSE;
+        if (surface->parent_serial == parent->serial) return;
 
         TRACE("hwnd=%p parent_hwnd=%p serial changed %u -> %u; recreating subsurface\n",
               surface->hwnd, parent->hwnd, surface->parent_serial, parent->serial);
     }
 
-    if (!wayland_surface_clear_role(surface)) return FALSE;
+    if (!wayland_surface_clear_role(surface)) return;
     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
 
     TRACE("surface=%p parent=%p\n", surface, parent);
@@ -2726,12 +2725,15 @@ BOOL wayland_surface_make_subsurface(struct wayland_surface *surface,
     /* Present contents independently of the parent surface. */
     wl_subsurface_set_desync(surface->wl_subsurface);
     wl_display_flush(process_wayland.wl_display);
-    return TRUE;
+
+    /* Restore retained GDI content on the window thread, including when
+     * only the parent changed roles and the application won't repaint. */
+    NtUserPostMessage(surface->hwnd, WM_WAYLAND_EXPOSE, 0, 0);
+    return;
 
 err:
     wayland_surface_clear_role(surface);
     ERR("Failed to assign subsurface role to Wayland surface\n");
-    return FALSE;
 }
 
 static struct xdg_positioner *create_xdg_positioner(RECT rect)

@@ -844,8 +844,31 @@ static HWND get_owned_overlay_owner(HWND hwnd, HWND owner, DWORD style, DWORD ex
     return host;
 }
 
+static BOOL popup_needs_subsurface(const struct wayland_win_data *owner, BOOL helper, const RECT *rect)
+{
+    struct wayland_surface *parent = owner->wayland_surface;
+    const RECT *bounds = &parent->window.rect;
+    int left, right, top, bottom;
+
+    /* A helper can switch roles when its owner moves. An xdg_popup child
+     * would prevent replacing the parent's role while the child is mapped. */
+    if (owner->popup_anchor && (wayland_surface_is_popup(parent) ||
+                                 parent->role == WAYLAND_SURFACE_ROLE_SUBSURFACE))
+        return TRUE;
+
+    if (!helper || !parent->xdg_surface) return FALSE;
+
+    /* xdg_positioner requires an overlap or a shared edge. A single corner
+     * isn't enough. Compare the visible surfaces, excluding frame margins. */
+    left = max(rect->left, bounds->left);
+    right = min(rect->right, bounds->right);
+    top = max(rect->top, bounds->top);
+    bottom = min(rect->bottom, bounds->bottom);
+    return left > right || top > bottom || (left == right && top == bottom);
+}
+
 /* Caller holds win_data_mutex. */
-static void refresh_subsurface_windows(HWND owner, BOOL wake_unbound)
+static void refresh_subsurface_windows(HWND owner, BOOL wake_unbound, BOOL moved)
 {
     struct wayland_win_data *data;
 
@@ -853,6 +876,13 @@ static void refresh_subsurface_windows(HWND owner, BOOL wake_unbound)
     {
         struct wayland_surface *surface;
 
+        /* An owned popup can stay at the same screen position while its
+         * owner moves. Re-evaluate the attachment on the popup thread. */
+        if (moved && data->popup_anchor == owner && data->visible)
+        {
+            NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
+            continue;
+        }
         if (data->subsurface_parent != owner) continue;
         /* An inferred host may move, hide or change its own presentation
          * parent without a position notification for this window. */
@@ -872,7 +902,7 @@ static void refresh_subsurface_windows(HWND owner, BOOL wake_unbound)
             if (data->virtual_desktop)
             {
                 wayland_surface_commit_pending_state(surface);
-                refresh_subsurface_windows(data->hwnd, FALSE);
+                refresh_subsurface_windows(data->hwnd, FALSE, FALSE);
             }
         }
         else if (wake_unbound)
@@ -1052,10 +1082,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
         wayland_surface_make_layer(surface, &data->rects.window, layer);
         break;
     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
-        if (wayland_surface_make_subsurface(surface, toplevel_surface))
-            /* A new role has no attached buffer. Restore retained GDI content
-             * on the window thread without asking the application to repaint. */
-            NtUserPostMessage(data->hwnd, WM_WAYLAND_EXPOSE, 0, 0);
+        wayland_surface_make_subsurface(surface, toplevel_surface);
         break;
     case WAYLAND_SURFACE_ROLE_TOPLEVEL:
         if (wayland_surface_make_toplevel(surface, server_decor, data->owner,
@@ -1244,7 +1271,7 @@ void wayland_win_data_refresh_fullscreen(struct wayland_win_data *data)
     wayland_win_data_update_wayland_state(data);
     if (data->virtual_desktop)
     {
-        refresh_subsurface_windows(data->hwnd, FALSE);
+        refresh_subsurface_windows(data->hwnd, FALSE, FALSE);
         wl_display_flush(process_wayland.wl_display);
     }
 }
@@ -1862,10 +1889,12 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     BOOL continue_configure = FALSE;
     BOOL update_owned;
     BOOL update_inferred;
+    BOOL owner_moved;
     BOOL foreground = NtUserGetForegroundWindow() == hwnd;
     HWND previous_host = NULL;
     HWND external_host = NULL;
     HWND subsurface_parent = NULL;
+    HWND popup_anchor = NULL;
     HWND backdrop_parent = NULL, previous_backdrop_parent = NULL;
     BOOL subsurface_below_parent = FALSE;
     BOOL externally_hosted = wayland_window_is_externally_hosted(hwnd, &external_host);
@@ -1992,6 +2021,10 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         {
             toplevel = NULL;
             owner = popup_owner;
+            /* Subsurfaces cannot take keyboard focus or a popup grab. */
+            if (window_owner && menu_popup_owner && (exstyle & WS_EX_NOACTIVATE) &&
+                !wayland_is_popup_menu_class(hwnd))
+                popup_anchor = owner;
             if (notification) layer.kind = WAYLAND_LAYER_NOTIFICATION;
             else if (owner && process_wayland.zwlr_layer_shell_v1 && is_layer_shell_menu_popup(hwnd))
                 layer.kind = WAYLAND_LAYER_MENU;
@@ -2013,6 +2046,13 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     toplevel_surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
     owner_data = owner && owner != hwnd ? wayland_win_data_get_nolock(owner) : NULL;
     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
+    if (owner_surface && popup_needs_subsurface(owner_data, !!popup_anchor, &new_rects->visible))
+    {
+        toplevel = subsurface_parent = owner;
+        toplevel_surface = owner_surface;
+        owner_surface = NULL;
+        layer.kind = WAYLAND_LAYER_NONE;
+    }
     /* for it to be a popup, we need a valid xdg surface.
      * Demote to subsurface instead if this condition is not met. */
     if (owner_surface && !owner_surface->xdg_surface)
@@ -2056,6 +2096,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     update_owned = hwnd == root && (data->visible != visible || data->owner != window_owner ||
                                    previous_host != external_host);
+    owner_moved = hwnd == root && !EqualRect(&data->rects.visible, &new_rects->visible);
     update_inferred = hwnd == root && (!(swp_flags & SWP_NOZORDER) ||
                                       data->visible != visible || ((data->style ^ style) & WS_MINIMIZE));
     if (!preserve_fullscreen)
@@ -2117,6 +2158,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     data->rects = *new_rects;
     data->toplevel = subsurface_parent ? subsurface_parent : root;
     data->owner = window_owner;
+    data->popup_anchor = popup_anchor;
     data->subsurface_parent = subsurface_parent;
     data->subsurface_below_parent = subsurface_below_parent;
     data->external_host = external_host;
@@ -2179,8 +2221,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         toplevel_data->fullscreen_backdrop = hwnd;
         refresh_backdrop_host(toplevel_data);
     }
-    if (subsurface_parent) refresh_subsurface_windows(subsurface_parent, FALSE);
-    refresh_subsurface_windows(hwnd, TRUE);
+    if (subsurface_parent) refresh_subsurface_windows(subsurface_parent, FALSE, FALSE);
+    refresh_subsurface_windows(hwnd, TRUE, owner_moved);
     if (update_inferred) queue_inferred_popup_updates(hwnd);
 
     continue_configure = wayland_win_data_configure_state_applied(data);

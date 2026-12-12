@@ -84,6 +84,33 @@ and reparents it into the covering window. The green view should appear
 above the red cover after the raise and again after reparenting. Expect
 zero swaps taking 900 ms or longer in each case.
 
+## Owned popup placement
+
+Run on an unobstructed Wayland desktop at 100% scale. The probe checks focus
+and ownership as a window moves away from its one-pixel helper and back.
+The helper has a popup of its own during both transitions. Moving the helper
+itself then exercises corner contact, a negative offset and overlap.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -x c popup-placement.c.test -x none \
+    -o /tmp/popup-placement.exe -luser32
+env -u DISPLAY WINE_GRAPHICS_DRIVER=wayland WAYLAND_DEBUG=client \
+    wine /tmp/popup-placement.exe 2>/tmp/popup-placement.log &&
+awk '
+    /\.get_popup\(/ { popups++ }
+    /\.popup_done\(/ { dismissed++ }
+    /\.set_position\(401, 60\)/ { gap++ }
+    /\.set_position\(500, 60\)/ { moved++ }
+    /\.set_position\(400, 300\)/ { corner++ }
+    /\.set_position\(-2, 60\)/ { left++ }
+    END { exit !(popups == 3 && !dismissed && gap && moved && corner && left) }
+' /tmp/popup-placement.log
+```
+
+The three xdg popups correspond to the initial shared edge, the restored
+edge and the final overlap. Check the wire trace even on compositors that
+accept detached xdg popups without dismissing them.
+
 ## Presentation feedback
 
 `make presentation-check BUILD_DIR=/path/to/build` compiles the production
