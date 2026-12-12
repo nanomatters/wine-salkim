@@ -1826,6 +1826,22 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
 }
 
 /***********************************************************************
+ *           WAYLAND_SetParent
+ */
+void WAYLAND_SetParent(HWND hwnd, HWND parent, HWND old_parent)
+{
+    HWND root = NtUserGetAncestor(parent, GA_ROOT);
+    struct wayland_win_data *data;
+
+    /* SetParent links the subtree at the top of its new siblings. The
+     * following WindowPosChanged can therefore have SWP_NOZORDER set. */
+    if (!root || root != NtUserGetAncestor(old_parent, GA_ROOT)) return;
+    if (!(data = wayland_win_data_get(root))) return;
+    if (data->wayland_surface) wayland_surface_restack_clients(data->wayland_surface);
+    wayland_win_data_release(data);
+}
+
+/***********************************************************************
  *           WAYLAND_WindowPosChanged
  */
 void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
@@ -2147,6 +2163,9 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
             wayland_win_data_update_wayland_state(data);
         if (layer.output) wayland_output_release(layer.output);
     }
+
+    if (hwnd != root && !(swp_flags & SWP_NOZORDER) && toplevel_surface)
+        wayland_surface_restack_clients(toplevel_surface);
 
     if (previous_backdrop_parent && previous_backdrop_parent != backdrop_parent &&
         (owner_data = wayland_win_data_get_nolock(previous_backdrop_parent)) &&
@@ -3216,8 +3235,16 @@ BOOL WAYLAND_GetWindowMaxTrackSize(HWND hwnd, SIZE *size)
  * or reparented client does not count. */
 static BOOL window_client_surface_attached(struct wayland_win_data *data)
 {
-    return data->client_surface && data->client_surface->wl_subsurface &&
-           data->client_surface->toplevel == data->hwnd;
+    return data->wayland_surface && data->client_surface && data->client_surface->wl_subsurface &&
+           data->client_surface->toplevel == data->hwnd &&
+           data->client_surface->toplevel_wl_surface == data->wayland_surface->wl_surface;
+}
+
+BOOL wayland_win_data_has_scaled_client(struct wayland_win_data *data)
+{
+    return window_client_surface_attached(data) && ReadAcquire(&data->client_surface->has_presented) &&
+           wayland_client_surface_scales_presentation(data->wayland_surface, data->client_surface,
+                                                      data->content_over_producer);
 }
 
 static BOOL window_client_surface_pending_first_frame(struct wayland_win_data *data)
@@ -3309,11 +3336,7 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
             if (has_content_over_producer) invalidate_direct_toplevel(wayland_surface);
             committed = TRUE;
         }
-        else if (window_client_surface_attached(data) &&
-                 ReadAcquire(&data->client_surface->has_presented) &&
-                 wayland_client_surface_scales_presentation(wayland_surface,
-                                                             data->client_surface,
-                                                             has_content_over_producer))
+        else if (wayland_win_data_has_scaled_client(data))
         {
             committed = TRUE;
         }

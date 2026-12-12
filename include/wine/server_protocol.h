@@ -3800,7 +3800,7 @@ struct get_window_list_request
     user_handle_t  handle;
     thread_id_t    tid;
     int            children;
-    char __pad_28[4];
+    int            descendants_first;
 };
 struct get_window_list_reply
 {
@@ -7586,6 +7586,6 @@ union generic_reply
     struct set_process_layout_reply set_process_layout_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 956
+#define SERVER_PROTOCOL_VERSION 957
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

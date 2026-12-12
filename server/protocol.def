@@ -2874,6 +2874,7 @@ enum message_type
     user_handle_t  handle;        /* handle to window to start from */
     thread_id_t    tid;           /* thread owning the listed windows */
     int            children;      /* enumerate children? */
+    int            descendants_first; /* visit descendants before their parent */
 @REPLY
     int            count;         /* total count of windows */
     VARARG(windows,user_handles); /* window handles */

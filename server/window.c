@@ -1063,7 +1063,7 @@ static void append_window_to_list( struct window *win, struct thread *thread, at
 
 /* fill an array with the handles of siblings or children */
 static void get_window_list( struct desktop *desktop, struct window *win, struct thread *thread,
-                             int children, user_handle_t *handles,
+                             int children, int descendants_first, user_handle_t *handles,
                              unsigned int *count, unsigned int max_count )
 {
     struct window *child;
@@ -1085,8 +1085,9 @@ static void get_window_list( struct desktop *desktop, struct window *win, struct
     {
         LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
         {
-            append_window_to_list( child, thread, 0, handles, count, max_count );
-            get_window_list( NULL, child, thread, TRUE, handles, count, max_count );
+            if (!descendants_first) append_window_to_list( child, thread, 0, handles, count, max_count );
+            get_window_list( NULL, child, thread, TRUE, descendants_first, handles, count, max_count );
+            if (descendants_first) append_window_to_list( child, thread, 0, handles, count, max_count );
         }
     }
     else if (!is_desktop_window( win ))  /* siblings starting from specified window */
@@ -3086,7 +3087,7 @@ DECL_HANDLER(get_window_list)
     max_count = min( max_count, MAX_USER_HANDLES );
     if ((data = mem_alloc( max_count * sizeof(*data) )))
     {
-        get_window_list( desktop, win, thread, req->children, data, &count, max_count );
+        get_window_list( desktop, win, thread, req->children, req->descendants_first, data, &count, max_count );
         if (count > max_count)
         {
             free( data );

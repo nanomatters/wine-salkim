@@ -1,0 +1,169 @@
+/* Run on an unobstructed Wayland desktop with a compositor that withholds
+ * frame callbacks for covered windows (e.g. Mutter). */
+#include <windows.h>
+#include <GL/gl.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+struct drawable
+{
+    HDC dc;
+    HGLRC context;
+};
+
+static const char class_name[] = "ChildStacking";
+static const DWORD child_style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+
+static void check(BOOL success, const char *what)
+{
+    if (success) return;
+    fprintf(stderr, "%s failed (error %lu)\n", what, GetLastError());
+    exit(2);
+}
+
+static void pump(DWORD ms)
+{
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    do
+    {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        Sleep(2);
+    } while (GetTickCount() - start < ms);
+}
+
+static HWND create_window(HWND parent, int size)
+{
+    HWND hwnd = CreateWindowA(class_name, class_name, parent ? child_style : WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+                              30, 30, size, size, parent, NULL, GetModuleHandleA(NULL), NULL);
+    check(!!hwnd, "CreateWindow");
+    return hwnd;
+}
+
+static struct drawable attach(HWND hwnd, int interval)
+{
+    PIXELFORMATDESCRIPTOR desc = { .nSize = sizeof(desc), .nVersion = 1, .iPixelType = PFD_TYPE_RGBA,
+                                  .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+                                  .cColorBits = 32 };
+    BOOL (WINAPI *set_interval)(int);
+    struct drawable d;
+    int format;
+
+    d.dc = GetDC(hwnd);
+    format = ChoosePixelFormat(d.dc, &desc);
+    check(format && SetPixelFormat(d.dc, format, &desc), "SetPixelFormat");
+    d.context = wglCreateContext(d.dc);
+    check(d.context && wglMakeCurrent(d.dc, d.context), "wglMakeCurrent");
+    set_interval = (void *)wglGetProcAddress("wglSwapIntervalEXT");
+    check(set_interval && set_interval(interval), "wglSwapIntervalEXT");
+    glClearColor(!interval, interval, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    check(SwapBuffers(d.dc), "SwapBuffers");
+    pump(150);
+    return d;
+}
+
+static unsigned int swap_view(struct drawable view)
+{
+    DWORD start, elapsed;
+
+    check(wglMakeCurrent(view.dc, view.context), "select inner");
+    glClear(GL_COLOR_BUFFER_BIT);
+    start = GetTickCount();
+    check(SwapBuffers(view.dc), "swap inner");
+    elapsed = GetTickCount() - start;
+    pump(75);
+    return elapsed >= 900;
+}
+
+static unsigned int test_view(BOOL borderless, BOOL inner_first)
+{
+    HWND top = create_window(NULL, 640);
+    HWND outer = borderless ? top : create_window(top, 540);
+    HWND inner = create_window(outer, 360);
+    struct drawable ui, view;
+    unsigned int i, stalls = 0;
+
+    pump(300);
+    if (inner_first) view = attach(inner, 1);
+    ui = attach(outer, 0);
+    if (!inner_first) view = attach(inner, 1);
+
+    check(SetWindowPos(outer, NULL, 0, 0, 480, 480, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+          "SetWindowPos");
+    pump(150);
+    for (i = 0; i < 4; i++)
+    {
+        check(wglMakeCurrent(ui.dc, ui.context), "select outer");
+        glClear(GL_COLOR_BUFFER_BIT);
+        check(SwapBuffers(ui.dc), "swap outer");
+        stalls += swap_view(view);
+    }
+    printf("%s, %s first, %u slow swaps\n", borderless ? "borderless" : "nested",
+           inner_first ? "inner" : "outer", stalls);
+    wglMakeCurrent(NULL, NULL);
+    wglDeleteContext(view.context);
+    wglDeleteContext(ui.context);
+    ReleaseDC(inner, view.dc);
+    ReleaseDC(outer, ui.dc);
+    DestroyWindow(top);
+    return stalls;
+}
+
+static unsigned int test_restack(void)
+{
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    HWND top = create_window(NULL, 640);
+    HWND group = create_window(top, 460);
+    HWND inner = create_window(group, 360);
+    HWND cover = create_window(top, 540);
+    struct drawable ui, view;
+    unsigned int i, raised = 0, reparented = 0;
+
+    check(SetWindowPos(cover, HWND_TOP, 0, 0, 0, 0, flags), "cover group");
+    pump(300);
+    ui = attach(cover, 0);
+    view = attach(inner, 1);
+
+    /* Only the ancestor moves. Neither renderer submits a new frame until
+     * the compositor has had a chance to expose the inner view. */
+    check(SetWindowPos(group, HWND_TOP, 0, 0, 0, 0, flags), "raise group");
+    pump(300);
+    for (i = 0; i < 4; i++) raised += swap_view(view);
+    printf("raised group, %u slow swaps\n", raised);
+
+    check(SetWindowPos(group, HWND_BOTTOM, 0, 0, 0, 0, flags), "lower group");
+    pump(300);
+    check(SetParent(group, cover) == top, "SetParent");
+    pump(300);
+    for (i = 0; i < 4; i++) reparented += swap_view(view);
+    printf("reparented group, %u slow swaps\n", reparented);
+
+    wglMakeCurrent(NULL, NULL);
+    wglDeleteContext(view.context);
+    wglDeleteContext(ui.context);
+    ReleaseDC(inner, view.dc);
+    ReleaseDC(cover, ui.dc);
+    DestroyWindow(top);
+    return raised + reparented;
+}
+
+int main(void)
+{
+    WNDCLASSA wc = { .style = CS_OWNDC, .lpfnWndProc = DefWindowProcA, .lpszClassName = class_name };
+    unsigned int stalls;
+
+    wc.hInstance = GetModuleHandleA(NULL);
+    check(!!RegisterClassA(&wc), "RegisterClass");
+    stalls = test_view(FALSE, FALSE);
+    stalls += test_view(FALSE, TRUE);
+    stalls += test_view(TRUE, FALSE);
+    stalls += test_view(TRUE, TRUE);
+    stalls += test_restack();
+    return stalls ? 1 : 0;
+}

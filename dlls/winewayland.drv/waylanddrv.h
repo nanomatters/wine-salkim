@@ -740,7 +740,7 @@ struct wayland_surface
     BOOL resizing;
     enum wayland_surface_ensure_type ensured_contents;
     struct wl_list hwnd_dmabuf_surfaces;
-    /* Includes replacement clients not selected by any wayland_win_data. */
+    /* Front to back, including replacements for the same HWND. */
     struct list client_surfaces;
     struct wayland_hwnd_dmabuf_surface *direct_dmabuf_surface;
     struct wp_linux_drm_syncobj_surface_v1 *direct_dmabuf_syncobj_surface;
@@ -756,6 +756,7 @@ struct wayland_surface
     BOOL carrier_single_pixel;
     BOOL minimize_queued;
     int carrier_width, carrier_height;
+    RECT carrier_opening;
     HRGN child_region;
     HWND clip_producer;
     BOOL shaped;
@@ -861,6 +862,7 @@ BOOL wayland_surface_has_external_commit_owner(const struct wayland_surface *sur
 void wayland_surface_mark_pending_commit(struct wayland_surface *surface);
 void wayland_surface_commit(struct wayland_surface *surface);
 void wayland_surface_commit_pending_state(struct wayland_surface *surface);
+void wayland_surface_restack_clients(struct wayland_surface *surface);
 BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, RECT rect,
                                           enum wayland_surface_config_state state,
                                           BOOL preserve_fullscreen_size);
@@ -1078,6 +1080,7 @@ struct wayland_win_data
 };
 
 struct wayland_win_data *wayland_win_data_get_nolock(HWND hwnd);
+BOOL wayland_win_data_has_scaled_client(struct wayland_win_data *data);
 struct wayland_win_data *wayland_win_data_get_mapped_backdrop(const struct wayland_win_data *host);
 void wayland_win_data_lock(void);
 void wayland_win_data_unlock(void);
@@ -1197,6 +1200,7 @@ void WAYLAND_SetCapture(HWND hwnd, UINT flags);
 void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor);
 BOOL WAYLAND_SetCursorPos(INT x, INT y);
 void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);
+void WAYLAND_SetParent(HWND hwnd, HWND parent, HWND old_parent);
 void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);
 void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style);
 void WAYLAND_SetWindowText(HWND hwnd, LPCWSTR text);

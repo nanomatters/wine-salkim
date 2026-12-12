@@ -64,6 +64,24 @@ it does not simulate a compositor or assert that a frame was displayed. These
 are transport/policy unit tests, not an end-to-end Wayland window-lifecycle or
 game performance test.
 
+## Child surface stacking
+
+Run this separate WGL probe from this directory on an unobstructed Wayland
+desktop with the Wine build under test. Mutter withholds frame callbacks for
+covered windows. Compositors that keep sending them can mask this regression.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -x c child-stacking.c.test -x none \
+    -o /tmp/child-stacking.exe -lopengl32 -lgdi32 -luser32
+env -u DISPLAY WINE_GRAPHICS_DRIVER=wayland WINE_USE_EGL=1 wine /tmp/child-stacking.exe
+```
+
+The probe resizes an outer renderer with `SWP_NOZORDER` in both attachment
+orders. It then raises and lowers a container with no renderer of its own
+and reparents it into the covering window. The green view should appear
+above the red cover after the raise and again after reparenting. Expect
+zero swaps taking 900 ms or longer in each case.
+
 ## Presentation feedback
 
 `make presentation-check BUILD_DIR=/path/to/build` compiles the production

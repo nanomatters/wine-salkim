@@ -96,6 +96,7 @@ static const struct user_driver_funcs waylanddrv_funcs =
     .pSetCursorPos = WAYLAND_SetCursorPos,
     .pSetDesktopWindow = WAYLAND_SetDesktopWindow,
     .pSetLayeredWindowAttributes = WAYLAND_SetLayeredWindowAttributes,
+    .pSetParent = WAYLAND_SetParent,
     .pSetWindowIcons = WAYLAND_SetWindowIcons,
     .pSetWindowStyle = WAYLAND_SetWindowStyle,
     .pSetWindowText = WAYLAND_SetWindowText,

@@ -20,7 +20,8 @@ def main():
     end = source.index("\n}\n", function) + 3
     (out / "import.inc").write_text(source[start:end])
     functions = []
-    for name in ("wayland_surface_attach_client_carrier", "wayland_surface_commit_dmabuf_children"):
+    for name in ("wayland_surface_fill_carrier", "wayland_surface_attach_client_carrier",
+                 "wayland_surface_commit_dmabuf_children"):
         start = source.index("static void " + name + "(")
         functions.append(source[start:source.index("\n}\n", start) + 3])
     (out / "carrier.inc").write_text("\n".join(functions))

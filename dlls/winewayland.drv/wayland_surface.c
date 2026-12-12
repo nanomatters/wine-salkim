@@ -3305,6 +3305,7 @@ static void wayland_surface_clear_carrier(struct wayland_surface *surface)
     surface->carrier_opaque = FALSE;
     surface->carrier_single_pixel = FALSE;
     surface->carrier_width = surface->carrier_height = 0;
+    SetRectEmpty(&surface->carrier_opening);
 }
 
 BOOL wayland_surface_clear_role(struct wayland_surface *surface)
@@ -3941,7 +3942,14 @@ static BOOL wayland_client_surface_should_stack_above_parent(struct wayland_surf
                                                              BOOL content_over_producer,
                                                              DWORD exstyle)
 {
-    if (content_over_producer) return FALSE;
+    struct wayland_client_surface *other;
+
+    /* A pending present can keep a child of the previous wl_surface in the
+     * list. Only current children belong between this renderer and GDI. */
+    if (hwnd != toplevel || content_over_producer) return FALSE;
+    LIST_FOR_EACH_ENTRY(other, &surface->client_surfaces, struct wayland_client_surface, parent_entry)
+        if (other->toplevel_wl_surface == surface->wl_surface && other->client.hwnd != hwnd)
+            return FALSE;
 
     if (ReadAcquire(&client->has_presented) &&
         wayland_client_surface_scales_presentation(surface, client,
@@ -3950,7 +3958,6 @@ static BOOL wayland_client_surface_should_stack_above_parent(struct wayland_surf
 
     /* A single opaque client surface covering the whole toplevel can sit above
      * an opaque parent carrier without using transparent punch-through. */
-    if (hwnd != toplevel) return FALSE;
     if (ReadAcquire(&client->has_alpha)) return FALSE;
     if (exstyle & WS_EX_LAYERED) return FALSE;
     if (!wayland_surface_is_toplevel(surface) || surface->window.minimized) return FALSE;
@@ -3967,9 +3974,79 @@ static void wayland_client_surface_stack(struct wayland_surface *surface,
     if (surface->direct_client == client || stack_above_parent)
         wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
     else
-        wl_subsurface_place_below(client->wl_subsurface,
-                                  wayland_surface_client_stack_anchor(surface));
+    {
+        struct wayland_client_surface *above;
+        struct wl_surface *anchor = wayland_surface_client_stack_anchor(surface);
+        struct list *entry = &client->parent_entry;
+
+        while ((entry = list_prev(&surface->client_surfaces, entry)))
+        {
+            above = LIST_ENTRY(entry, struct wayland_client_surface, parent_entry);
+            if (above->toplevel_wl_surface != surface->wl_surface || above->stack_above_parent) continue;
+            anchor = above->wl_surface;
+            break;
+        }
+        wl_subsurface_place_below(client->wl_subsurface, anchor);
+    }
     wayland_surface_mark_pending_commit(surface);
+}
+
+/* Read the whole tree in stacking order. Separate subtree size queries
+ * could describe a different tree if another thread moved a window. */
+static void wayland_surface_order_clients(struct wayland_surface *surface)
+{
+    struct wayland_client_surface *client, *next;
+    struct list ordered = LIST_INIT(ordered);
+    user_handle_t buffer[128], *windows = buffer;
+    unsigned int count = ARRAY_SIZE(buffer), i;
+    NTSTATUS status;
+
+    for (;;)
+    {
+        SERVER_START_REQ(get_window_list)
+        {
+            req->handle = wine_server_user_handle(surface->hwnd);
+            req->children = TRUE;
+            req->descendants_first = TRUE;
+            wine_server_set_reply(req, windows, count * sizeof(*windows));
+            status = wine_server_call(req);
+            count = reply->count;
+        }
+        SERVER_END_REQ;
+        if (!status) break;
+        if (windows != buffer) free(windows);
+        if (status != STATUS_BUFFER_TOO_SMALL) return;
+        if (!(windows = malloc(count * sizeof(*windows)))) return;
+    }
+
+    /* Preserve replacement order for the same HWND. The toplevel's own
+     * renderer stays after all its children. */
+    for (i = 0; i < count; i++)
+    {
+        LIST_FOR_EACH_ENTRY_SAFE(client, next, &surface->client_surfaces, struct wayland_client_surface, parent_entry)
+        {
+            if (client->client.hwnd != wine_server_ptr_handle(windows[i])) continue;
+            list_remove(&client->parent_entry);
+            list_add_tail(&ordered, &client->parent_entry);
+        }
+    }
+    list_move_head(&surface->client_surfaces, &ordered);
+    if (windows != buffer) free(windows);
+}
+
+/* A Win32 Z-order change moves the whole subtree, even if the window
+ * being moved has no client surface of its own. */
+void wayland_surface_restack_clients(struct wayland_surface *surface)
+{
+    struct wayland_client_surface *client;
+
+    if (list_head(&surface->client_surfaces) == list_tail(&surface->client_surfaces)) return;
+    wayland_surface_order_clients(surface);
+    LIST_FOR_EACH_ENTRY(client, &surface->client_surfaces, struct wayland_client_surface, parent_entry)
+        if (client->toplevel_wl_surface == surface->wl_surface && !client->stack_above_parent)
+            wayland_client_surface_stack(surface, client, FALSE);
+    wayland_surface_commit_pending_state(surface);
+    wl_display_flush(process_wayland.wl_display);
 }
 
 /* Child rectangles stay in Win32 client space even when the virtual desktop's
@@ -4062,7 +4139,8 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
                 wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
                 wayland_surface_mark_pending_commit(surface);
             }
-            wayland_client_surface_stack(surface, client, stack_above_parent);
+            /* A resize does not change the order of overlapping child windows. */
+            if (stack_changed) wayland_client_surface_stack(surface, client, stack_above_parent);
         }
 
         if (rect_changed)
@@ -5710,8 +5788,32 @@ static const struct wl_buffer_listener carrier_buffer_listener =
     carrier_buffer_release
 };
 
+static BOOL wayland_surface_has_black_carrier(const struct wayland_surface *surface)
+{
+    return surface->carrier_attached && (surface->carrier_opaque || !IsRectEmpty(&surface->carrier_opening));
+}
+
+static void wayland_surface_fill_carrier(struct wayland_shm_buffer *buffer, const RECT *opening)
+{
+    UINT32 *pixel = buffer->map_data;
+    int x, y;
+
+    if (IsRectEmpty(opening))
+    {
+        memset(buffer->map_data, 0, buffer->map_size);
+        return;
+    }
+
+    /* A child puts the renderers below the parent. Leave their client area
+     * transparent while keeping the surrounding bars opaque black. */
+    for (y = 0; y < buffer->height; ++y)
+        for (x = 0; x < buffer->width; ++x)
+            *pixel++ = x < opening->left || x >= opening->right ||
+                       y < opening->top || y >= opening->bottom ? 0xff000000 : 0;
+}
+
 static BOOL wayland_surface_attach_carrier(struct wayland_surface *surface, BOOL opaque,
-                                           BOOL single_pixel)
+                                           BOOL single_pixel, RECT opening)
 {
     struct wayland_shm_buffer *shm_buffer;
     struct wl_region *region = NULL;
@@ -5728,6 +5830,7 @@ static BOOL wayland_surface_attach_carrier(struct wayland_surface *surface, BOOL
 
     if (surface->carrier_attached && surface->carrier_opaque == opaque &&
         surface->carrier_single_pixel == single_pixel &&
+        EqualRect(&surface->carrier_opening, &opening) &&
         surface->carrier_width == width && surface->carrier_height == height)
         return TRUE;
 
@@ -5743,7 +5846,7 @@ static BOOL wayland_surface_attach_carrier(struct wayland_surface *surface, BOOL
         return FALSE;
     }
 
-    memset(shm_buffer->map_data, 0, shm_buffer->map_size);
+    wayland_surface_fill_carrier(shm_buffer, &opening);
     wl_buffer_add_listener(shm_buffer->wl_buffer, &carrier_buffer_listener, shm_buffer);
     if (region)
     {
@@ -5758,6 +5861,7 @@ static BOOL wayland_surface_attach_carrier(struct wayland_surface *surface, BOOL
     surface->carrier_attached = TRUE;
     surface->carrier_opaque = opaque;
     surface->carrier_single_pixel = single_pixel;
+    surface->carrier_opening = opening;
     /* Cache the viewport destination, not the backing buffer size. */
     surface->carrier_width = width;
     surface->carrier_height = height;
@@ -5766,13 +5870,20 @@ static BOOL wayland_surface_attach_carrier(struct wayland_surface *surface, BOOL
 
 BOOL wayland_surface_attach_transparent_carrier(struct wayland_surface *surface)
 {
-    return wayland_surface_attach_carrier(surface, FALSE, FALSE);
+    return wayland_surface_attach_carrier(surface, FALSE, FALSE, (RECT){0});
 }
 
-static void wayland_surface_attach_client_carrier(struct wayland_surface *surface, BOOL opaque)
+static void wayland_surface_attach_client_carrier(struct wayland_surface *surface, BOOL opaque, BOOL scaled)
 {
+    RECT opening = {0};
+
+    if (scaled && !opaque)
+    {
+        opening = surface->window.client_rect;
+        OffsetRect(&opening, -surface->window.rect.left, -surface->window.rect.top);
+    }
     wayland_surface_attach_carrier(surface, opaque,
-                                   opaque && wayland_surface_client_covers_presentation(surface));
+                                   opaque && wayland_surface_client_covers_presentation(surface), opening);
 }
 
 static BOOL wayland_surface_replace_direct_dmabuf_with_transparent_shm(struct wayland_surface *surface)
@@ -6126,7 +6237,8 @@ static void wayland_surface_commit_dmabuf_children(struct wayland_surface *surfa
     {
         /* Hosted overlays sit above the parent. Only children underneath it
          * need the parent to be transparent. */
-        wayland_surface_attach_client_carrier(surface, client_above && !surface->dmabuf_bottom);
+        wayland_surface_attach_client_carrier(surface, client_above && !surface->dmabuf_bottom,
+                                              wayland_win_data_has_scaled_client(data));
     }
 
     /* Reconfiguration may have staged parent geometry even without a frame. */
@@ -6726,13 +6838,13 @@ struct wayland_shm_buffer *wayland_shm_buffer_create(int width, int height,
     struct wl_shm_pool *pool;
     int stride, size;
 
-    stride = width * WINEWAYLAND_BYTES_PER_PIXEL;
-    size = stride * height;
-    if (size == 0)
+    if (width <= 0 || height <= 0 || width > INT_MAX / WINEWAYLAND_BYTES_PER_PIXEL / height)
     {
         ERR("Invalid shm_buffer size %dx%d\n", width, height);
         goto err;
     }
+    stride = width * WINEWAYLAND_BYTES_PER_PIXEL;
+    size = stride * height;
 
     shm_buffer = calloc(1, sizeof(*shm_buffer));
     if (!shm_buffer)
@@ -8503,7 +8615,7 @@ static void wayland_client_surface_attach_internal(struct wayland_client_surface
     HWND hwnd = client->client.hwnd;
     RECT client_rect, dst;
     struct wayland_child_visibility_info visibility;
-    BOOL opaque, presentation_scaled, stack_above_parent;
+    BOOL opaque, stack_above_parent;
 
     if (NtUserIsWindowPresentationCloaked(hwnd) ||
         (toplevel && NtUserIsWindowPresentationCloaked(toplevel)))
@@ -8520,6 +8632,7 @@ static void wayland_client_surface_attach_internal(struct wayland_client_surface
     if (!toplevel)
     {
         HWND previous_toplevel = client->toplevel;
+        struct wl_surface *parent = client->toplevel_wl_surface;
 
         if (client->wl_subsurface)
         {
@@ -8537,8 +8650,8 @@ static void wayland_client_surface_attach_internal(struct wayland_client_surface
         if (previous_toplevel && (toplevel_data = wayland_win_data_get(previous_toplevel)))
         {
             surface = toplevel_data->wayland_surface;
-            if (surface && surface->direct_client != client &&
-                surface->carrier_attached && surface->carrier_opaque)
+            if (surface && surface->wl_surface == parent && surface->direct_client != client &&
+                wayland_surface_has_black_carrier(surface) && !wayland_win_data_has_scaled_client(toplevel_data))
             {
                 if (toplevel_data->window_contents)
                     wayland_surface_restore_gdi_shm_contents(surface,
@@ -8584,9 +8697,6 @@ static void wayland_client_surface_attach_internal(struct wayland_client_surface
     stack_above_parent = wayland_client_surface_should_stack_above_parent(
             surface, client, hwnd, toplevel, toplevel_data->content_over_producer,
             client_data ? client_data->exstyle : WS_EX_LAYERED);
-    presentation_scaled = ReadAcquire(&client->has_presented) &&
-                          wayland_client_surface_scales_presentation(surface, client,
-                                                                     toplevel_data->content_over_producer);
 
     if (client->toplevel != toplevel ||
         client->toplevel_wl_surface != surface->wl_surface)
@@ -8598,14 +8708,32 @@ static void wayland_client_surface_attach_internal(struct wayland_client_surface
                                             client->wl_surface,
                                             surface->wl_surface);
         if (!client->wl_subsurface) goto done;
-        list_add_tail(&surface->client_surfaces, &client->parent_entry);
+        client->toplevel = toplevel;
+        client->toplevel_wl_surface = surface->wl_surface;
+        list_add_head(&surface->client_surfaces, &client->parent_entry);
+        if (list_next(&surface->client_surfaces, &client->parent_entry))
+            wayland_surface_order_clients(surface);
 
         /* Present contents independently of the parent surface. */
         wl_subsurface_set_desync(client->wl_subsurface);
+        client->stack_above_parent = surface->direct_client == client || stack_above_parent;
         wayland_client_surface_stack(surface, client, stack_above_parent);
 
-        client->toplevel = toplevel;
-        client->toplevel_wl_surface = surface->wl_surface;
+        /* An opaque toplevel may already sit above the carrier. Move it
+         * behind the new child even if it never presents another frame. */
+        if (hwnd != toplevel)
+        {
+            struct wayland_client_surface *other;
+
+            LIST_FOR_EACH_ENTRY(other, &surface->client_surfaces, struct wayland_client_surface, parent_entry)
+            {
+                if (other->toplevel_wl_surface != surface->wl_surface ||
+                    !other->stack_above_parent || surface->direct_client == other) continue;
+                other->stack_above_parent = FALSE;
+                wayland_client_surface_stack(surface, other, FALSE);
+            }
+        }
+
         SetRect(&client->rect, 0, 0, -1, -1);
 
         TRACE("Created subsurface for toplevel=%p\n", toplevel);
@@ -8646,14 +8774,13 @@ static void wayland_client_surface_attach_internal(struct wayland_client_surface
     /* Apply pending parent state. */
     wayland_surface_commit_pending_state(surface);
 
-    if (presentation_scaled)
-        wayland_surface_attach_client_carrier(surface, TRUE);
-    else if (toplevel_data->window_contents &&
-             surface->carrier_attached && surface->carrier_opaque)
+    if (wayland_win_data_has_scaled_client(toplevel_data))
+        wayland_surface_attach_client_carrier(surface, toplevel_data->client_surface->stack_above_parent, TRUE);
+    else if (toplevel_data->window_contents && wayland_surface_has_black_carrier(surface))
         wayland_surface_restore_gdi_shm_contents(surface,
                                                 toplevel_data->window_contents);
     else if (!toplevel_data->window_contents)
-        wayland_surface_attach_client_carrier(surface, stack_above_parent);
+        wayland_surface_attach_client_carrier(surface, stack_above_parent, FALSE);
 
 done:
     wayland_win_data_release(toplevel_data);

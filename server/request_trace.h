@@ -1831,6 +1831,7 @@ static void dump_get_window_list_request( const struct get_window_list_request *
     fprintf( stderr, ", handle=%08x", req->handle );
     fprintf( stderr, ", tid=%04x", req->tid );
     fprintf( stderr, ", children=%d", req->children );
+    fprintf( stderr, ", descendants_first=%d", req->descendants_first );
 }
 
 static void dump_get_window_list_reply( const struct get_window_list_reply *req )

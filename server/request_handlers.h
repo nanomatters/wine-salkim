@@ -1593,6 +1593,7 @@ C_ASSERT( offsetof(struct get_window_list_request, desktop) == 12 );
 C_ASSERT( offsetof(struct get_window_list_request, handle) == 16 );
 C_ASSERT( offsetof(struct get_window_list_request, tid) == 20 );
 C_ASSERT( offsetof(struct get_window_list_request, children) == 24 );
+C_ASSERT( offsetof(struct get_window_list_request, descendants_first) == 28 );
 C_ASSERT( sizeof(struct get_window_list_request) == 32 );
 C_ASSERT( offsetof(struct get_window_list_reply, count) == 8 );
 C_ASSERT( sizeof(struct get_window_list_reply) == 16 );
