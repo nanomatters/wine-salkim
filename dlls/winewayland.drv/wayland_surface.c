@@ -7726,37 +7726,48 @@ done:
     return ret;
 }
 
+static BOOL wayland_client_surface_is_unmaskable(const struct wayland_client_surface *surface)
+{
+    return surface->visual_constraint.valid &&
+           surface->visual_constraint.visibility == WAYLAND_CHILD_VISIBILITY_UNMASKABLE;
+}
+
 static BOOL wayland_client_surface_is_hwnd_dmabuf_producer(struct wayland_client_surface *surface)
 {
-    struct wayland_win_data *data;
-    HANDLE handle = 0;
     HWND hwnd = surface->client.hwnd;
-    BOOL local_data = FALSE, local_unmaskable = FALSE;
+    BOOL local, producer;
+    HANDLE handle = 0;
 
-    if ((data = wayland_win_data_get(hwnd)))
+    wayland_win_data_lock();
+    local = !!wayland_win_data_get_nolock(hwnd);
+    producer = surface->hwnd_dmabuf_producer;
+    if (local && !wayland_client_surface_is_unmaskable(surface))
+        producer = FALSE;
+    else if (!producer)
     {
-        local_data = TRUE;
-        local_unmaskable = surface->visual_constraint.valid &&
-                           surface->visual_constraint.visibility == WAYLAND_CHILD_VISIBILITY_UNMASKABLE;
-        wayland_win_data_release(data);
-        if (surface->hwnd_dmabuf_producer && !local_unmaskable)
-        {
-            surface->hwnd_dmabuf_producer = FALSE;
-        }
-        if (!local_unmaskable) return FALSE;
-        if (surface->hwnd_dmabuf_producer) return TRUE;
+        /* Recheck the window and its clip after the server round trip. */
+        wayland_win_data_unlock();
+        if (wine_hwnd_dmabuf_claim_channel(hwnd, &handle) != HWND_DMABUF_OK || !handle)
+            return FALSE;
+        NtClose(handle);
+        wayland_win_data_lock();
+        local = !!wayland_win_data_get_nolock(hwnd);
+        producer = !ReadAcquire(&surface->direct_toplevel) &&
+                   (!local || wayland_client_surface_is_unmaskable(surface));
     }
-    else if (surface->hwnd_dmabuf_producer) return TRUE;
 
-    if (wine_hwnd_dmabuf_claim_channel(hwnd, &handle) != HWND_DMABUF_OK || !handle)
-        return FALSE;
+    /* Restacking walks the parent's client list under this same lock. */
+    if (producer != surface->hwnd_dmabuf_producer)
+    {
+        WriteRelease(&surface->hwnd_dmabuf_producer, producer);
+        if (producer && local) wayland_client_surface_attach(surface, NULL);
+    }
+    wayland_win_data_unlock();
 
-    NtClose(handle);
-    surface->hwnd_dmabuf_producer = TRUE;
-    if (local_data) wayland_client_surface_attach(surface, NULL);
-    TRACE("hwnd=%p is an HWND dmabuf producer %s; skipping client surface presents\n",
-          hwnd, local_data ? "for an unmaskable local client surface" : "without local wayland data");
-    return TRUE;
+    if (producer && handle)
+        TRACE("hwnd=%p is an HWND dmabuf producer %s; skipping client surface presents\n",
+              hwnd, local ? "for an unmaskable local client surface" : "without local wayland data");
+    return producer;
 }
 
 static void wayland_client_surface_present(struct client_surface *client, HDC hdc)
@@ -8170,6 +8181,7 @@ static const char *wayland_surface_check_direct_eligibility(struct wayland_win_d
 static const char *wayland_surface_check_direct_promotion(
         struct wayland_win_data *data, struct wayland_client_surface *client)
 {
+    if (client->hwnd_dmabuf_producer) return "the client is a dmabuf producer";
     if (!data->visible) return "the window is not visible";
     return wayland_surface_check_direct_eligibility(data, client);
 }
@@ -8220,11 +8232,6 @@ struct wl_surface *wayland_client_surface_prepare_direct_promotion(struct client
     const char *failure;
 
     *reason = NULL;
-    if (surface->hwnd_dmabuf_producer)
-    {
-        *reason = "the client is a cross-process dmabuf producer";
-        return NULL;
-    }
     if (client->hwnd != hwnd || NtUserGetAncestor(hwnd, GA_ROOT) != hwnd)
     {
         *reason = "not a root window";

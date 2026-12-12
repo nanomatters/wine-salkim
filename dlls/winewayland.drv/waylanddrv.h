@@ -616,7 +616,7 @@ struct wayland_client_surface
     HWND toplevel;
     HANDLE throttle;
     struct wl_callback *wl_callback;
-    BOOL hwnd_dmabuf_producer;
+    LONG hwnd_dmabuf_producer; /* Updated under win_data_mutex, also read by Vulkan. */
     LONG direct_toplevel;
     LONG direct_toplevel_invalidated;
     BOOL owns_wl_surface;

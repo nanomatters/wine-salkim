@@ -190,7 +190,7 @@ static VkResult wayland_vulkan_surface_update(HWND hwnd, const struct vulkan_ins
     VkResult res;
 
     *updated = FALSE;
-    if (impl->hwnd_dmabuf_producer)
+    if (ReadAcquire(&impl->hwnd_dmabuf_producer))
     {
         client_surface_cancel_presentation_retirement(client);
         return VK_SUCCESS;

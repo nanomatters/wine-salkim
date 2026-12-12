@@ -1,0 +1,106 @@
+/* Exercise the transition from a local subsurface to an HWND DMA-BUF producer. */
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include "wine/hwnd_dmabuf.h"
+
+enum { WAYLAND_CHILD_VISIBILITY_UNMASKABLE = 2 };
+
+struct wayland_client_surface
+{
+    struct { HWND hwnd; } client;
+    struct { BOOL valid; int visibility; } visual_constraint;
+    LONG hwnd_dmabuf_producer, direct_toplevel;
+};
+
+static pthread_mutex_t win_data_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct wayland_client_surface client;
+static BOOL local = TRUE;
+static unsigned int claims, closes, detaches;
+static enum { FAIL, CLAIM, CHANGE_CLIP, PROMOTE } action;
+
+static void wayland_win_data_lock(void)
+{
+    assert(!pthread_mutex_lock(&win_data_mutex));
+}
+
+static void wayland_win_data_unlock(void)
+{
+    assert(!pthread_mutex_unlock(&win_data_mutex));
+}
+
+static void *wayland_win_data_get_nolock(HWND hwnd)
+{
+    assert(hwnd == client.client.hwnd);
+    return local ? &client : NULL;
+}
+
+static enum hwnd_dmabuf_status claim_channel(HWND hwnd, HANDLE *handle)
+{
+    /* Simulate a change while the server request is outstanding. */
+    assert(!pthread_mutex_trylock(&win_data_mutex));
+    if (action == CHANGE_CLIP) client.visual_constraint.valid = FALSE;
+    if (action == PROMOTE) client.direct_toplevel = TRUE;
+    wayland_win_data_unlock();
+    claims++;
+    if (action == FAIL) return HWND_DMABUF_NO_FRAME;
+    *handle = (HANDLE)1;
+    return HWND_DMABUF_OK;
+}
+
+static void *try_restack(void *arg)
+{
+    /* A window thread must be excluded until the list removal is complete. */
+    assert(pthread_mutex_trylock(&win_data_mutex) == EBUSY);
+    return NULL;
+}
+
+static void wayland_client_surface_attach(struct wayland_client_surface *surface, HWND toplevel)
+{
+    pthread_t thread;
+
+    assert(!toplevel && local && surface->hwnd_dmabuf_producer);
+    assert(!pthread_create(&thread, NULL, try_restack, NULL));
+    assert(!pthread_join(thread, NULL));
+    detaches++;
+}
+
+#define wine_hwnd_dmabuf_claim_channel claim_channel
+#define NtClose(handle) do { assert(handle); closes++; } while (0)
+#undef TRACE
+#define TRACE(...) ((void)0)
+#include "producer.inc"
+
+void test_dmabuf_producer(void)
+{
+    client.client.hwnd = (HWND)1;
+    client.visual_constraint.visibility = WAYLAND_CHILD_VISIBILITY_UNMASKABLE;
+    client.visual_constraint.valid = TRUE;
+    action = FAIL;
+    assert(!wayland_client_surface_is_hwnd_dmabuf_producer(&client));
+    assert(claims == 1 && !closes && !detaches);
+
+    action = CLAIM;
+    assert(wayland_client_surface_is_hwnd_dmabuf_producer(&client));
+    assert(wayland_client_surface_is_hwnd_dmabuf_producer(&client));
+    assert(claims == 2 && closes == 1 && detaches == 1);
+    client.visual_constraint.valid = FALSE;
+    assert(!wayland_client_surface_is_hwnd_dmabuf_producer(&client));
+    assert(!client.hwnd_dmabuf_producer && claims == 2);
+
+    client.visual_constraint.valid = TRUE;
+    action = CHANGE_CLIP;
+    assert(!wayland_client_surface_is_hwnd_dmabuf_producer(&client));
+    client.visual_constraint.valid = TRUE;
+    action = PROMOTE;
+    assert(!wayland_client_surface_is_hwnd_dmabuf_producer(&client));
+    assert(claims == 4 && closes == 3 && detaches == 1);
+
+    client.direct_toplevel = FALSE;
+    local = FALSE;
+    action = CLAIM;
+    assert(wayland_client_surface_is_hwnd_dmabuf_producer(&client));
+    assert(claims == 5 && closes == 4 && detaches == 1);
+    puts("DMA-BUF producer detach excludes restacking and rechecks window state");
+}

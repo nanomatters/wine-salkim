@@ -25,8 +25,10 @@ Wayland server on a private socket. The server rejects the first import and
 accepts the next two on the same connection. It also checks that only v6
 receives the requested DRM sampling device. The carrier test alternates game
 presents with hosted overlay updates and checks the backing buffer requested
-for each. This target requires the Wayland scanner and the client and server
-development libraries.
+for each. The producer test checks that a window thread cannot restack during
+detach and that a change in clipping or direct presentation during the channel
+query cancels the switch. This target requires the Wayland scanner and the
+client and server development libraries.
 
 `make managed-shm-check` creates real Vulkan 1.0 and 1.1 instances and devices
 from Wine's translated extension lists. It exercises the 1.0 KHR queries, the

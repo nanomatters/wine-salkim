@@ -25,6 +25,9 @@ def main():
         start = source.index("static void " + name + "(")
         functions.append(source[start:source.index("\n}\n", start) + 3])
     (out / "carrier.inc").write_text("\n".join(functions))
+    start = source.index("static BOOL wayland_client_surface_is_unmaskable(")
+    end = source.index("static void wayland_client_surface_present(", start)
+    (out / "producer.inc").write_text(source[start:end])
     protocol = here.parent / "linux-dmabuf-unstable-v1.xml"
     for mode, filename in [("client-header", "client.h"), ("server-header", "server.h"),
                            ("private-code", "protocol.c")]:
@@ -35,7 +38,7 @@ def main():
         "-D_GNU_SOURCE", "-D__WINESRC__", "-UNDEBUG", "-Wno-unused-parameter",
         "-I" + str(here.parents[2] / "include"), "-I" + str(out),
         "-x", "c", str(here / "dmabuf-import.c.test"), str(here / "dmabuf-carrier.c.test"),
-        str(out / "protocol.c"),
+        str(here / "dmabuf-producer.c.test"), "-pthread", str(out / "protocol.c"),
         "-o", str(out / "test")] + shlex.split(flags), check=True)
     subprocess.run([out / "test"], check=True, timeout=10)
 

@@ -159,10 +159,12 @@ static void test_import(void)
 }
 
 extern void test_dmabuf_carriers(void);
+extern void test_dmabuf_producer(void);
 
 int main(void)
 {
     test_dmabuf_carriers();
+    test_dmabuf_producer();
     for (version = 5; version <= 6; version++) test_import();
     puts("DMA-BUF v5/v6 import, rejection, retry and sampling device passed");
     return 0;
