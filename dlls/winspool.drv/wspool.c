@@ -52,7 +52,6 @@ HINSTANCE WINSPOOL_hInstance = NULL;
 static HMODULE hlocalspl;
 static CRITICAL_SECTION discovery_cs = { NULL, -1, 0, 0, 0, 0 };
 static HANDLE init_mutex;
-static BOOL (WINAPI *pInitializePrintProvidor)(LPPRINTPROVIDOR, DWORD, LPWSTR);
 PRINTPROVIDOR *backend = NULL;
 
 /* Printer discovery may load a provider or a driver. A caller in DllMain
@@ -84,8 +83,9 @@ BOOL lock_printer_section( CRITICAL_SECTION *cs )
  */
 BOOL load_backend(void)
 {
+    BOOL (WINAPI *pInitializePrintProvidor)(LPPRINTPROVIDOR, DWORD, LPWSTR);
     static PRINTPROVIDOR mybackend;
-    DWORD res;
+    HMODULE module;
 
     if (!lock_printer_section( &backend_cs ))
     {
@@ -97,22 +97,23 @@ BOOL load_backend(void)
         LeaveCriticalSection(&backend_cs);
         return TRUE;
     }
-    hlocalspl = LoadLibraryA("localspl.dll");
-    if (hlocalspl) {
-        pInitializePrintProvidor = (void *) GetProcAddress(hlocalspl, "InitializePrintProvidor");
-        if (pInitializePrintProvidor) {
-
+    if ((module = LoadLibraryA( "localspl.dll" )))
+    {
+        pInitializePrintProvidor = (void *)GetProcAddress( module, "InitializePrintProvidor" );
+        if (pInitializePrintProvidor)
+        {
             /* native localspl does not clear unused entries */
             memset(&mybackend, 0, sizeof(mybackend));
-            res = pInitializePrintProvidor(&mybackend, sizeof(mybackend), NULL);
-            if (res) {
+            if (pInitializePrintProvidor( &mybackend, sizeof(mybackend), NULL ))
+            {
+                hlocalspl = module;
                 backend = &mybackend;
                 LeaveCriticalSection(&backend_cs);
                 TRACE("backend: %p (%p)\n", backend, hlocalspl);
                 return TRUE;
             }
         }
-        FreeLibrary(hlocalspl);
+        FreeLibrary( module );
     }
 
     LeaveCriticalSection(&backend_cs);
@@ -177,7 +178,7 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
         if (init_mutex) CloseHandle( init_mutex );
         DeleteCriticalSection( &discovery_cs );
         DeleteCriticalSection(&backend_cs);
-        FreeLibrary(hlocalspl);
+        if (hlocalspl) FreeLibrary( hlocalspl );
         break;
     }
 

@@ -445,7 +445,11 @@ static config_module_t *get_config_module(const WCHAR *device, BOOL grab)
     }
 
     size = sizeof(driver);
-    if (!GetPrinterDriverDirectoryW(NULL, NULL, 1, (LPBYTE)driver, size, &size)) goto ret;
+    if (!GetPrinterDriverDirectoryW(NULL, NULL, 1, (LPBYTE)driver, size, &size))
+    {
+        RegCloseKey( driver_key );
+        goto ret;
+    }
 
     len = size / sizeof(WCHAR) - 1;
     driver[len++] = '\\';
@@ -467,7 +471,10 @@ static config_module_t *get_config_module(const WCHAR *device, BOOL grab)
 
     len = wcslen( device );
     if (!(ret = malloc(FIELD_OFFSET(config_module_t, name[len + 1]))))
+    {
+        FreeLibrary( driver_module );
         goto ret;
+    }
 
     ret->ref = 2; /* one for config_module and one for the caller */
     ret->module = driver_module;
