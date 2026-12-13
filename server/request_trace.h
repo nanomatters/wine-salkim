@@ -3715,6 +3715,19 @@ static void dump_set_process_layout_request( const struct set_process_layout_req
     dump_uint64( " layout=", &req->layout );
 }
 
+static void dump_get_image_section_fd_request( const struct get_image_section_fd_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    dump_uint64( ", offset=", &req->offset );
+    dump_uint64( ", addr=", &req->addr );
+    fprintf( stderr, ", size=%u", req->size );
+}
+
+static void dump_get_image_section_fd_reply( const struct get_image_section_fd_reply *req )
+{
+    fprintf( stderr, " padding=%u", req->padding );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -4043,6 +4056,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_set_cursor_data_request,
     (dump_func)dump_get_cursor_data_request,
     (dump_func)dump_set_process_layout_request,
+    (dump_func)dump_get_image_section_fd_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4371,6 +4385,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_cursor_data_reply,
     NULL,
+    (dump_func)dump_get_image_section_fd_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4699,6 +4714,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "set_cursor_data",
     "get_cursor_data",
     "set_process_layout",
+    "get_image_section_fd",
 };
 
 static const struct

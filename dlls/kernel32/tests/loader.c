@@ -20,6 +20,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 
 #include "ntstatus.h"
@@ -1852,6 +1853,71 @@ static void test_VirtualProtect(void *base, void *section)
     SetLastError(0xdeadbeef);
     ret = VirtualProtect(section, page_size, orig_prot, &old_prot);
     ok(ret, "VirtualProtect error %ld\n", GetLastError());
+}
+
+static void test_unaligned_image_section(void)
+{
+    const DWORD size = 0x100200;
+    IMAGE_NT_HEADERS nt = nt_header_template;
+    IMAGE_SECTION_HEADER sec = { ".text" };
+    MEMORY_BASIC_INFORMATION info;
+    char name[MAX_PATH];
+    BYTE *data, *view[2] = {0};
+    HANDLE file, map;
+    DWORD i, old;
+    BOOL ret;
+
+    nt.OptionalHeader.SectionAlignment = page_size;
+    nt.OptionalHeader.SizeOfHeaders = nt.OptionalHeader.FileAlignment = 0x200;
+    nt.OptionalHeader.SizeOfImage = page_size + ALIGN_SIZE( size, page_size );
+    sec.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    sec.PointerToRawData = nt.OptionalHeader.FileAlignment;
+    sec.VirtualAddress = page_size;
+    sec.Misc.VirtualSize = sec.SizeOfRawData = size;
+
+    data = malloc( size );
+    if (!data) return;
+    for (i = 0; i < size; ++i) data[i] = i ^ (i >> 8);
+    if (!create_test_dll_sections( &dos_header, &nt, &sec, data, name )) goto done;
+    file = CreateFileA( name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed %lu\n", GetLastError() );
+    if (file == INVALID_HANDLE_VALUE) goto delete;
+
+    for (i = 0; i < 2; ++i)
+    {
+        map = CreateFileMappingW( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
+        ok( !!map, "CreateFileMapping failed %lu\n", GetLastError() );
+        if (!map) break;
+        view[i] = MapViewOfFile( map, FILE_MAP_READ, 0, 0, 0 );
+        CloseHandle( map );
+        ok( !!view[i], "MapViewOfFile failed %lu\n", GetLastError() );
+        if (!view[i]) break;
+        ret = VirtualQuery( view[i] + page_size, &info, sizeof(info) ) == sizeof(info);
+        ok( ret, "VirtualQuery failed %lu\n", GetLastError() );
+        if (!ret) break;
+        ok( info.Type == MEM_IMAGE, "Got type %#lx\n", info.Type );
+        ok( info.Protect == PAGE_EXECUTE_READ, "Got protection %#lx\n", info.Protect );
+        ok( !memcmp( view[i] + page_size, data, size ), "Wrong section data in view %lu\n", i );
+        ok( !view[i][page_size + size], "Expected zero padding in view %lu\n", i );
+    }
+    CloseHandle( file );
+
+    if (view[0] && view[1])
+    {
+        ret = VirtualProtect( view[0] + page_size, page_size, PAGE_EXECUTE_WRITECOPY, &old );
+        ok( ret, "VirtualProtect failed %lu\n", GetLastError() );
+        if (ret)
+        {
+            view[0][page_size] ^= 0xff;
+            ok( view[1][page_size] == data[0], "Write visible in second image view\n" );
+        }
+    }
+    for (i = 0; i < 2; ++i)
+        if (view[i]) UnmapViewOfFile( view[i] );
+delete:
+    DeleteFileA( name );
+done:
+    free( data );
 }
 
 static void test_section_access(void)
@@ -4861,6 +4927,7 @@ START_TEST(loader)
     test_filenames();
     test_ResolveDelayLoadedAPI();
     test_ImportDescriptors();
+    test_unaligned_image_section();
     test_section_access();
     test_import_resolution();
     test_export_forwarder_dep_chain();

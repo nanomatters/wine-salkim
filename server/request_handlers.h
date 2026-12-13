@@ -331,6 +331,7 @@ DECL_HANDLER(set_window_cloaked);
 DECL_HANDLER(set_cursor_data);
 DECL_HANDLER(get_cursor_data);
 DECL_HANDLER(set_process_layout);
+DECL_HANDLER(get_image_section_fd);
 
 typedef void (*req_handler)( const void *req, void *reply );
 static const req_handler req_handlers[REQ_NB_REQUESTS] =
@@ -659,6 +660,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_set_cursor_data,
     (req_handler)req_get_cursor_data,
     (req_handler)req_set_process_layout,
+    (req_handler)req_get_image_section_fd,
 };
 
 C_ASSERT( sizeof(abstime_t) == 8 );
@@ -2512,3 +2514,10 @@ C_ASSERT( offsetof(struct get_cursor_data_reply, total) == 8 );
 C_ASSERT( sizeof(struct get_cursor_data_reply) == 16 );
 C_ASSERT( offsetof(struct set_process_layout_request, layout) == 16 );
 C_ASSERT( sizeof(struct set_process_layout_request) == 24 );
+C_ASSERT( offsetof(struct get_image_section_fd_request, handle) == 12 );
+C_ASSERT( offsetof(struct get_image_section_fd_request, offset) == 16 );
+C_ASSERT( offsetof(struct get_image_section_fd_request, addr) == 24 );
+C_ASSERT( offsetof(struct get_image_section_fd_request, size) == 32 );
+C_ASSERT( sizeof(struct get_image_section_fd_request) == 40 );
+C_ASSERT( offsetof(struct get_image_section_fd_reply, padding) == 8 );
+C_ASSERT( sizeof(struct get_image_section_fd_reply) == 16 );

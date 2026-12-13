@@ -36,6 +36,13 @@
 #ifdef HAVE_LINUX_MAJOR_H
 #include <linux/major.h>
 #endif
+#ifdef HAVE_LINUX_MEMFD_H
+#include <linux/memfd.h>
+#include <sys/mman.h>
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
+#endif
 #ifdef HAVE_SYS_STATVFS_H
 #include <sys/statvfs.h>
 #endif
@@ -133,6 +140,17 @@ struct closed_fd
     char           *unix_name;  /* name to unlink on close, points to parent fd unix_name */
 };
 
+struct image_section
+{
+    struct image_section *next;
+    struct timespec       mtime, ctime;
+    off_t                 file_size;
+    file_pos_t            offset;
+    data_size_t           size;
+    data_size_t           padding;
+    int                   fd;
+};
+
 struct fd
 {
     struct object        obj;         /* object header */
@@ -145,6 +163,8 @@ struct fd
     struct list          locks;       /* list of locks on this fd */
     client_ptr_t         map_addr;    /* default mapping address for PE files */
     mem_size_t           map_size;    /* mapping size for PE files */
+    struct image_section *sections;   /* aligned copies for SEC_IMAGE views */
+    process_id_t         mapper_pid;  /* first process to request a large image section */
     unsigned int         access;      /* file access (FILE_READ_DATA etc.) */
     unsigned int         options;     /* file options (FILE_DELETE_ON_CLOSE, FILE_SYNCHRONOUS...) */
     unsigned int         sharing;     /* file sharing mode */
@@ -1593,6 +1613,18 @@ static struct object *fd_get_sync( struct object *obj )
     return grab_object( fd->sync );
 }
 
+static void free_image_sections( struct fd *fd )
+{
+    struct image_section *section;
+
+    while ((section = fd->sections))
+    {
+        fd->sections = section->next;
+        close( section->fd );
+        free( section );
+    }
+}
+
 static void fd_destroy( struct object *obj )
 {
     struct fd *fd = (struct fd *)obj;
@@ -1602,6 +1634,7 @@ static void fd_destroy( struct object *obj )
     free_async_queue( &fd->wait_q );
 
     if (fd->map_addr) free_map_addr( fd->map_addr, fd->map_size );
+    free_image_sections( fd );
     if (fd->completion) release_object( fd->completion );
     remove_fd_locks( fd );
     list_remove( &fd->inode_entry );
@@ -1721,6 +1754,8 @@ static struct fd *alloc_fd_object(void)
     fd->closed     = NULL;
     fd->map_addr   = 0;
     fd->map_size   = 0;
+    fd->sections   = NULL;
+    fd->mapper_pid = 0;
     fd->access     = 0;
     fd->options    = 0;
     fd->sharing    = 0;
@@ -1763,6 +1798,8 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
     fd->closed     = NULL;
     fd->map_addr   = 0;
     fd->map_size   = 0;
+    fd->sections   = NULL;
+    fd->mapper_pid = 0;
     fd->access     = 0;
     fd->options    = options;
     fd->sharing    = 0;
@@ -3158,6 +3195,135 @@ DECL_HANDLER(get_handle_fd)
         }
         release_object( fd );
     }
+}
+
+#if defined(HAVE_MEMFD_CREATE) && defined(MFD_EXEC) && defined(F_ADD_SEALS)
+
+#define THP_PATH "/sys/kernel/mm/transparent_hugepage/"
+
+enum thp_policy { THP_UNKNOWN, THP_ALWAYS, THP_ADVISE, THP_NEVER, THP_FORCE };
+
+static enum thp_policy read_thp_policy( const char *path, enum thp_policy inherited )
+{
+    char buf[128];
+    int fd, len;
+
+    /* Older kernels only have the global settings. */
+    if ((fd = open( path, O_RDONLY )) == -1) return errno == ENOENT ? inherited : THP_UNKNOWN;
+    len = read( fd, buf, sizeof(buf) - 1 );
+    close( fd );
+    if (len <= 0) return THP_UNKNOWN;
+    buf[len] = 0;
+    if (strstr( buf, "[inherit]" )) return inherited;
+    if (strstr( buf, "[always]" )) return THP_ALWAYS;
+    if (strstr( buf, "[never]" ) || strstr( buf, "[deny]" )) return THP_NEVER;
+    if (strstr( buf, "[madvise]" ) || strstr( buf, "[advise]" ) || strstr( buf, "[within_size]" ))
+        return THP_ADVISE;
+    if (strstr( buf, "[force]" )) return THP_FORCE;
+    return THP_UNKNOWN;
+}
+
+static int can_use_shmem_huge_pages(void)
+{
+    enum thp_policy global, pmd;
+
+    /* A memfd needs the global policy for mmap alignment and the per-size
+     * policy for allocation when the loader fills it with MADV_HUGEPAGE. */
+    global = read_thp_policy( THP_PATH "shmem_enabled", THP_UNKNOWN );
+    if (global == THP_NEVER || global == THP_UNKNOWN) return 0;
+    pmd = read_thp_policy( THP_PATH "hugepages-2048kB/shmem_enabled", global );
+    if (global == THP_FORCE) return pmd == THP_FORCE;  /* only inherited sizes */
+    return pmd == THP_ALWAYS || pmd == THP_ADVISE;
+}
+
+/* Preserve the first loader's anonymous pages if a sandbox hides the policy. */
+static int prefer_anonymous_huge_pages(void)
+{
+    static int prefer_anon = -1;
+    enum thp_policy anon;
+
+    if (prefer_anon != -1) return prefer_anon;
+    anon = read_thp_policy( THP_PATH "enabled", THP_UNKNOWN );
+    anon = read_thp_policy( THP_PATH "hugepages-2048kB/enabled", anon );
+    prefer_anon = (anon == THP_ALWAYS || anon == THP_UNKNOWN) && !can_use_shmem_huge_pages();
+    return prefer_anon;
+}
+#undef THP_PATH
+#endif
+
+/* Image mappings of the same inode reuse one fd object, kept alive by their
+ * views. Let the client populate the memfd so large reads never stall the server. */
+DECL_HANDLER(get_image_section_fd)
+{
+#if defined(HAVE_MEMFD_CREATE) && defined(MFD_EXEC) && defined(F_ADD_SEALS)
+    static unsigned int flags = MFD_EXEC | MFD_CLOEXEC | MFD_ALLOW_SEALING;
+    const unsigned int huge_page_size = 2 * 1024 * 1024;
+    struct image_section *section;
+    struct stat st;
+    struct fd *fd;
+    int tmp;
+
+    if (!(fd = get_handle_fd_obj( current->process, req->handle, SECTION_MAP_READ ))) return;
+    if (fd->access != (FILE_MAPPING_ACCESS | FILE_MAPPING_IMAGE) || !fd->inode || is_fd_removable( fd ) ||
+        fstat( fd->unix_fd, &st ) == -1 || !S_ISREG( st.st_mode ) ||
+        !req->size || req->offset >= st.st_size || req->size > st.st_size - req->offset)
+        goto failed;
+
+    /* A Unix writer can change the file in place despite Windows sharing rules. */
+    if ((section = fd->sections) &&
+        (section->file_size != st.st_size ||
+         section->mtime.tv_sec != st.st_mtim.tv_sec || section->mtime.tv_nsec != st.st_mtim.tv_nsec ||
+         section->ctime.tv_sec != st.st_ctim.tv_sec || section->ctime.tv_nsec != st.st_ctim.tv_nsec))
+        free_image_sections( fd );
+
+    for (section = fd->sections; section; section = section->next)
+        if (section->offset == req->offset && section->size == req->size) break;
+
+    if (!section)
+    {
+        /* Match the first mapping's alignment so shmem can use huge pages.
+         * Later loaders must use the same offset even at a different base. */
+        unsigned int padding = req->size >= huge_page_size ? req->addr & (huge_page_size - 1) : 0;
+
+        /* Keep anonymous huge pages for single-process images. */
+        if (req->size >= huge_page_size && prefer_anonymous_huge_pages())
+        {
+            if (!fd->mapper_pid) fd->mapper_pid = get_process_id( current->process );
+            if (fd->mapper_pid == get_process_id( current->process )) goto failed;
+        }
+
+        if ((tmp = memfd_create( "wine-image", flags )) == -1)
+        {
+            if (errno != EINVAL || !(flags & MFD_EXEC)) goto failed;
+            flags &= ~MFD_EXEC;  /* pre-6.3 kernels */
+            if ((tmp = memfd_create( "wine-image", flags )) == -1) goto failed;
+        }
+        if (ftruncate( tmp, (off_t)req->size + padding ) == -1 ||
+            fcntl( tmp, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW ) == -1 ||
+            !(section = malloc( sizeof(*section) )))
+        {
+            close( tmp );
+            goto failed;
+        }
+        section->mtime = st.st_mtim;
+        section->ctime = st.st_ctim;
+        section->file_size = st.st_size;
+        section->offset = req->offset;
+        section->size = req->size;
+        section->padding = padding;
+        section->fd = tmp;
+        section->next = fd->sections;
+        fd->sections = section;
+    }
+    reply->padding = section->padding;
+    send_client_fd( current->process, section->fd, req->handle );
+    release_object( fd );
+    return;
+
+failed:
+    release_object( fd );
+#endif
+    set_error( STATUS_NOT_SUPPORTED );
 }
 
 /* perform a read on a file object */

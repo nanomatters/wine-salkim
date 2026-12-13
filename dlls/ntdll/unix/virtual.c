@@ -3275,13 +3275,97 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 }
 
 
+#if defined(__linux__) && defined(F_ADD_SEALS)
+/* Only a sealed file is ready for mapping. A process lock is dropped on
+ * close or exit, so the next loader can redo an interrupted copy. */
+static BOOL prepare_image_section( int tmp, off_t padding, int fd, off_t offset, size_t size )
+{
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    unsigned int retries = 0;
+    size_t pos = 0;
+    int seals;
+    char *ptr;
+
+    for (;;)
+    {
+        if ((seals = fcntl( tmp, F_GET_SEALS )) == -1) return FALSE;
+        if (seals & F_SEAL_WRITE) return TRUE;
+        if (!fcntl( tmp, F_SETLK, &lock )) break;
+        /* Don't wait indefinitely under virtual_mutex for a suspended process. */
+        if (errno != EAGAIN || ++retries > 100) return FALSE;
+        usleep( 1000 );
+    }
+
+    if ((seals = fcntl( tmp, F_GET_SEALS )) == -1) return FALSE;
+    if (seals & F_SEAL_WRITE) return TRUE;
+
+    ptr = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, tmp, padding );
+    if (ptr == MAP_FAILED) return FALSE;
+#ifdef MADV_DONTFORK
+    /* A child inheriting this writable mapping would prevent sealing the file. */
+    madvise( ptr, size, MADV_DONTFORK );
+#endif
+#ifdef MADV_HUGEPAGE
+    madvise( ptr, size, MADV_HUGEPAGE );
+#endif
+    while (pos < size)
+    {
+        ssize_t n = pread( fd, ptr + pos, size - pos, offset + pos );
+        if (n == -1 && errno == EINTR) continue;
+        if (n <= 0) break;
+        pos += n;
+    }
+    munmap( ptr, size );
+    return pos == size && !fcntl( tmp, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL );
+}
+#endif
+
+/* An unaligned raw offset normally costs a private copy in every process.
+ * Populate one aligned file and map it privately before applying relocations. */
+static BOOL map_image_section_copy( HANDLE mapping, void *addr, int fd, off_t offset, size_t size )
+{
+#if defined(__linux__) && defined(F_ADD_SEALS)
+    obj_handle_t handle;
+    data_size_t padding;
+    int tmp = -1;
+    BOOL ret = FALSE;
+
+    /* Signals are already blocked. Don't wait under virtual_mutex for a
+     * thread that may fault while returning a handle to the application. */
+    if (process_exiting || pthread_mutex_trylock( &fd_cache_mutex )) return FALSE;
+    SERVER_START_REQ( get_image_section_fd )
+    {
+        req->handle = wine_server_obj_handle( mapping );
+        req->offset = offset;
+        req->addr = wine_server_client_ptr( addr );
+        req->size = size;
+        if (!server_call_unlocked( req ))
+        {
+            padding = reply->padding;
+            if ((tmp = wine_server_receive_fd( &handle )) != -1)
+                assert( wine_server_ptr_handle( handle ) == mapping );
+        }
+    }
+    SERVER_END_REQ;
+    pthread_mutex_unlock( &fd_cache_mutex );
+    if (tmp == -1) return FALSE;
+
+    if (prepare_image_section( tmp, padding, fd, offset, size ))
+        ret = mmap( addr, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, tmp, padding ) != MAP_FAILED;
+    close( tmp );
+    return ret;
+#else
+    return FALSE;
+#endif
+}
+
 /***********************************************************************
  *           map_image_into_view
  *
  * Map an executable (PE format) image into an existing view.
  * virtual_mutex must be held by caller.
  */
-static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
+static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, HANDLE mapping, int fd,
                                      struct pe_image_info *image_info, USHORT machine,
                                      int shared_fd, BOOL removable )
 {
@@ -3297,6 +3381,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     char *ptr = view->base;
     SIZE_T header_size, header_map_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+    BOOL share_sections;
     INT_PTR delta;
 
     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
@@ -3354,6 +3439,15 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         goto done;
     }
 
+
+    share_sections = !removable && (image_info->image_charact & IMAGE_FILE_DLL) &&
+                     align_mask == page_mask && host_page_mask == page_mask;
+    /* PE32 absolute addresses can cause copy-on-write on nearly every code page. */
+    if (share_sections && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+        ((image_info->map_addr && image_info->map_addr != image_info->base) ||
+         wine_server_client_ptr( ptr ) != image_info->base) &&
+        get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC ))
+        share_sections = FALSE;
 
     /* map all the sections */
 
@@ -3418,10 +3512,17 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
         if (!sec[i].PointerToRawData || !file_size) continue;
 
-        /* Note: if the section is not aligned properly map_file_into_view will magically
-         *       fall back to read(), so we don't need to check anything here.
-         */
         end = file_start + file_size;
+        /* Only replace the private read fallback. The backing file ends with
+         * the section, so the last page already has the required zero padding. */
+        if (share_sections &&
+            (sec[i].Characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE)) &&
+            !(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) && file_size >= 1024 * 1024 &&
+            (file_start & host_page_mask) && !(sec[i].VirtualAddress & host_page_mask) &&
+            end >= file_start && end <= st.st_size &&
+            map_image_section_copy( mapping, ptr + sec[i].VirtualAddress, fd, file_start, file_size ))
+            continue;
+
         if (sec[i].PointerToRawData >= st.st_size ||
             end > ((st.st_size + sector_align) & ~sector_align) ||
             end < file_start ||
@@ -3682,7 +3783,7 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type );
     if (status) goto done;
 
-    status = map_image_into_view( view, nt_name, unix_fd, image_info, machine, shared_fd, needs_close );
+    status = map_image_into_view( view, nt_name, mapping, unix_fd, image_info, machine, shared_fd, needs_close );
     if (status == STATUS_SUCCESS)
     {
         if (offset)

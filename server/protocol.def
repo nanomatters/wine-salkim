@@ -4604,3 +4604,13 @@ enum fsync_type
 @REQ(set_process_layout)
     client_ptr_t layout;          /* keyboard layout HKL, or zero to clear it */
 @END
+
+/* Get the backing fd for a page-misaligned, read-only PE section. */
+@REQ(get_image_section_fd)
+    obj_handle_t handle;          /* SEC_IMAGE mapping */
+    file_pos_t   offset;          /* file offset of the section */
+    client_ptr_t addr;            /* section address in the calling process */
+    data_size_t  size;            /* bytes to copy */
+@REPLY
+    data_size_t  padding;         /* offset of the section in the backing fd */
+@END

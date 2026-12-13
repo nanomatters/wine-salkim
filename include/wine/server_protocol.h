@@ -6600,6 +6600,23 @@ struct set_process_layout_reply
 };
 
 
+struct get_image_section_fd_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+    file_pos_t   offset;
+    client_ptr_t addr;
+    data_size_t  size;
+    char __pad_36[4];
+};
+struct get_image_section_fd_reply
+{
+    struct reply_header __header;
+    data_size_t  padding;
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6926,6 +6943,7 @@ enum request
     REQ_set_cursor_data,
     REQ_get_cursor_data,
     REQ_set_process_layout,
+    REQ_get_image_section_fd,
     REQ_NB_REQUESTS
 };
 
@@ -7257,6 +7275,7 @@ union generic_request
     struct set_cursor_data_request set_cursor_data_request;
     struct get_cursor_data_request get_cursor_data_request;
     struct set_process_layout_request set_process_layout_request;
+    struct get_image_section_fd_request get_image_section_fd_request;
 };
 union generic_reply
 {
@@ -7586,8 +7605,9 @@ union generic_reply
     struct set_cursor_data_reply set_cursor_data_reply;
     struct get_cursor_data_reply get_cursor_data_reply;
     struct set_process_layout_reply set_process_layout_reply;
+    struct get_image_section_fd_reply get_image_section_fd_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 958
+#define SERVER_PROTOCOL_VERSION 960
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
