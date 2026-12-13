@@ -84,7 +84,7 @@ and reparents it into the covering window. The green view should appear
 above the red cover after the raise and again after reparenting. Expect
 zero swaps taking 900 ms or longer in each case.
 
-## Owned popup placement
+## Owned popup placement and teardown
 
 Run on an unobstructed Wayland desktop at 100% scale. The probe checks focus
 and ownership as a window moves away from its one-pixel helper and back.
@@ -97,19 +97,31 @@ x86_64-w64-mingw32-gcc -O2 -x c popup-placement.c.test -x none \
 env -u DISPLAY WINE_GRAPHICS_DRIVER=wayland WAYLAND_DEBUG=client \
     wine /tmp/popup-placement.exe 2>/tmp/popup-placement.log &&
 awk '
-    /\.get_popup\(/ { popups++ }
+    match($0, /xdg_popup[#@][0-9]+/) {
+        id = substr($0, RSTART, RLENGTH)
+        if (/\.get_popup\(/) opened[++popups] = id
+        if (/\.destroy\(/) closed[++count] = id
+    }
+    /Destroying popup owner/ { rebuilt = (popups == 10 && count == 6) }
+    /xdg_toplevel[#@][0-9]+\.destroy\(/ && popups >= 5 && count != popups { early++ }
     /\.popup_done\(/ { dismissed++ }
     /\.set_position\(401, 60\)/ { gap++ }
     /\.set_position\(500, 60\)/ { moved++ }
     /\.set_position\(400, 300\)/ { corner++ }
     /\.set_position\(-2, 60\)/ { left++ }
-    END { exit !(popups == 3 && !dismissed && gap && moved && corner && left) }
+    END { exit !(rebuilt && popups == 10 && count == 10 && !early && !dismissed &&
+                 gap && moved && corner && left && closed[3] == opened[3] &&
+                 closed[4] == opened[7] && closed[5] == opened[6] && closed[6] == opened[5] &&
+                 closed[7] == opened[10] && closed[8] == opened[9] && closed[9] == opened[8] &&
+                 closed[10] == opened[4]) }
 ' /tmp/popup-placement.log
 ```
 
-The three xdg popups correspond to the initial shared edge, the restored
-edge and the final overlap. Check the wire trace even on compositors that
-accept detached xdg popups without dismissing them.
+The first three xdg popups correspond to the initial shared edge, the
+restored edge and the final overlap. Closing the third must leave its sibling
+and that sibling's popup intact. Reparenting popups 5–7 must release them
+innermost first and recreate all three as popups 8–10 before the owner closes.
+Closing the owner must then release the rebuilt branch before popup 4.
 
 ## Presentation feedback
 

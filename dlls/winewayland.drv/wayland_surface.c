@@ -2149,7 +2149,8 @@ static void xdg_popup_handle_configure(void *private, struct xdg_popup *xdg_popu
 
     if (!(data = wayland_win_data_get(hwnd))) return;
 
-    if ((surface = data->wayland_surface) && wayland_surface_is_popup(surface))
+    if ((surface = data->wayland_surface) && wayland_surface_is_popup(surface) &&
+        surface->xdg_popup == xdg_popup)
     {
         SetRect(&surface->pending.rect, x, y, x + width, y + height);
         surface->pending.rect = map_rect_from_surface(surface, surface->pending.rect);
@@ -2166,20 +2167,21 @@ static void xdg_popup_handle_done(void *private, struct xdg_popup *xdg_popup)
     struct wayland_surface *surface;
     struct wayland_win_data *data;
     HWND hwnd = private;
-    BOOL grabbed = FALSE;
+    BOOL grabbed;
 
     TRACE("Compositor dismissed popup hwnd=%p\n", hwnd);
 
-    /* the protocol requires us to destroy the xdg_popup */
-    xdg_popup_destroy(xdg_popup);
-
     if (!(data = wayland_win_data_get(hwnd))) return;
-    if ((surface = data->wayland_surface) && surface->xdg_popup == xdg_popup)
+    if (!(surface = data->wayland_surface) || !wayland_surface_is_popup(surface) ||
+        surface->xdg_popup != xdg_popup)
     {
-        grabbed = surface->xdg_popup_grabbed;
-        surface->xdg_popup = NULL;
-        wayland_surface_clear_role(surface);
+        wayland_win_data_release(data);
+        return;
     }
+    grabbed = surface->xdg_popup_grabbed;
+    /* Queue an ungrabbed popup's refresh before its children's. */
+    if (!grabbed) request_window_state_update(hwnd);
+    wayland_surface_clear_role(surface);
     wayland_win_data_release(data);
 
     if (grabbed)
@@ -2190,11 +2192,7 @@ static void xdg_popup_handle_done(void *private, struct xdg_popup *xdg_popup)
          * map it again. End tracking on the owning window thread. */
         NtUserPostMessage(owner, WM_CANCELMODE, 0, 0);
         NtUserPostMessage(owner, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
-        return;
     }
-
-    /* Ungrabbed popups may still be wanted by the application. */
-    request_window_state_update(hwnd);
 }
 
 static void xdg_popup_handle_reposition(void *private, struct xdg_popup *xdg_popup, uint32_t token)
@@ -2417,6 +2415,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd, BYTE alpha, DWORD flag
     wl_list_init(&surface->output_list);
     wl_list_init(&surface->hwnd_dmabuf_surfaces);
     list_init(&surface->client_surfaces);
+    list_init(&surface->popup_children);
     surface->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor);
     if (!surface->wl_surface)
     {
@@ -2851,7 +2850,7 @@ void wayland_surface_make_popup(struct wayland_surface *surface,
     assert(!surface->role || surface->role == WAYLAND_SURFACE_ROLE_POPUP);
 
     OffsetRect(&rect, -owner->window.rect.left, -owner->window.rect.top);
-    if (surface->xdg_popup && surface->owner_hwnd == owner->hwnd)
+    if (surface->xdg_popup && surface->popup_parent == owner)
     {
         if (!surface->current.serial) return;
 
@@ -2878,7 +2877,6 @@ void wayland_surface_make_popup(struct wayland_surface *surface,
 
     if (!wayland_surface_clear_role(surface)) return;
     surface->role = WAYLAND_SURFACE_ROLE_POPUP;
-    surface->owner_hwnd = NULL;
     surface->xdg_popup_grabbed = FALSE;
 
     wayland_surface_init_fractional_scale(surface, owner->window.scale);
@@ -2897,6 +2895,8 @@ void wayland_surface_make_popup(struct wayland_surface *surface,
                                                xdg_positioner);
     xdg_positioner_destroy(xdg_positioner);
     if (!surface->xdg_popup) goto err;
+    surface->popup_parent = owner;
+    list_add_head(&owner->popup_children, &surface->popup_entry);
     xdg_popup_add_listener(surface->xdg_popup, &xdg_popup_listener, surface->hwnd);
 
     if (wayland_is_popup_menu_class(surface->hwnd))
@@ -2915,7 +2915,6 @@ void wayland_surface_make_popup(struct wayland_surface *surface,
     }
 
     wayland_surface_sync_alpha(surface);
-    surface->owner_hwnd = owner->hwnd;
     wayland_surface_commit(surface);
     wl_display_flush(process_wayland.wl_display);
 
@@ -2995,13 +2994,6 @@ err:
     ERR("Failed to assign layer role to wayland surface\n");
 }
 
-/**********************************************************************
- *          wayland_surface_clear_role
- *
- * Clears the role related Wayland objects of a Wayland surface, making it a
- * plain surface again. We can later assign the same role (but not a
- * different one!) to the surface.
- */
 /* Keep a retired client wl_surface until its matching host VkSurfaceKHR dies. */
 static BOOL wayland_client_surface_retire_wl_surface(struct wayland_client_surface *client,
                                                      struct wl_surface *wl_surface,
@@ -3310,7 +3302,7 @@ static void wayland_surface_clear_carrier(struct wayland_surface *surface)
     SetRectEmpty(&surface->carrier_opening);
 }
 
-BOOL wayland_surface_clear_role(struct wayland_surface *surface)
+static BOOL wayland_surface_clear_single_role(struct wayland_surface *surface)
 {
     struct wl_surface *parent = surface->wl_surface;
 
@@ -3343,6 +3335,8 @@ BOOL wayland_surface_clear_role(struct wayland_surface *surface)
 
         if (surface->xdg_popup)
         {
+            list_remove(&surface->popup_entry);
+            surface->popup_parent = NULL;
             xdg_popup_destroy(surface->xdg_popup);
             surface->xdg_popup = NULL;
         }
@@ -3353,7 +3347,6 @@ BOOL wayland_surface_clear_role(struct wayland_surface *surface)
             surface->xdg_surface = NULL;
         }
 
-        surface->owner_hwnd = NULL;
         surface->xdg_popup_grabbed = FALSE;
         break;
 
@@ -3443,6 +3436,34 @@ BOOL wayland_surface_clear_role(struct wayland_surface *surface)
 
     wl_display_flush(process_wayland.wl_display);
     return TRUE;
+}
+
+/**********************************************************************
+ *          wayland_surface_clear_role
+ *
+ * Queue refreshes on the way down and release roles on the way back up.
+ * The caller holds win_data_mutex until the parent links are detached.
+ * The wl_surface can later take the same role again.
+ */
+BOOL wayland_surface_clear_role(struct wayland_surface *surface)
+{
+    struct wayland_surface *current = surface, *parent;
+    struct list *entry;
+
+    for (;;)
+    {
+        while ((entry = list_head(&current->popup_children)))
+        {
+            current = LIST_ENTRY(entry, struct wayland_surface, popup_entry);
+            request_window_state_update(current->hwnd);
+        }
+        if (current == surface) return wayland_surface_clear_single_role(surface);
+
+        /* Clearing a popup unlinks it. Its HWND may outlive the parent role. */
+        parent = current->popup_parent;
+        if (!wayland_surface_clear_single_role(current)) return FALSE;
+        current = parent;
+    }
 }
 
 BOOL wayland_surface_unmap(struct wayland_surface *surface)

@@ -876,6 +876,18 @@ static void refresh_subsurface_windows(HWND owner, BOOL wake_unbound, BOOL moved
     {
         struct wayland_surface *surface;
 
+        /* A popup on another thread may have refreshed before its owner. */
+        if (wake_unbound && data->pending_popup_owner == owner)
+        {
+            struct wayland_win_data *parent = wayland_win_data_get_nolock(owner);
+            if (parent && parent->wayland_surface && parent->wayland_surface->xdg_surface)
+            {
+                if (NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0))
+                    data->pending_popup_owner = NULL;
+                continue;
+            }
+        }
+
         /* An owned popup can stay at the same screen position while its
          * owner moves. Re-evaluate the attachment on the popup thread. */
         if (moved && data->popup_anchor == owner && data->visible)
@@ -940,7 +952,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     enum wayland_surface_role role;
     BOOL visible, layer_set, keep_toplevel_mapped, fullscreen_target_active;
     BOOL first_show_minimized;
-    BOOL recreate_layer = FALSE;
+    BOOL recreate_surface = FALSE;
     BOOL server_decor = FALSE;
     DWORD exstyle = data->exstyle;
     DWORD style = data->style;
@@ -1010,14 +1022,21 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
     /* A layer's output and namespace are fixed when the role is created.
      * The initial commit must also be on a surface with no previous buffer. */
     if (role == WAYLAND_SURFACE_ROLE_LAYER && surface)
-        recreate_layer = surface->role == WAYLAND_SURFACE_ROLE_NONE ||
-                         (surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
-                          (!surface->zwlr_layer_surface_v1 || surface->layer_output != layer->output ||
-                           surface->layer_kind != layer->kind));
+        recreate_surface = surface->role == WAYLAND_SURFACE_ROLE_NONE ||
+                           (surface->role == WAYLAND_SURFACE_ROLE_LAYER &&
+                            (!surface->zwlr_layer_surface_v1 || surface->layer_output != layer->output ||
+                             surface->layer_kind != layer->kind));
+
+    /* A new popup parent starts a new branch. Reusing the old wl_surface
+     * can attach children to the retired branch until the compositor has
+     * removed it from its popup tree. */
+    if (role == WAYLAND_SURFACE_ROLE_POPUP && surface && surface->role == role &&
+        surface->popup_parent != owner_surface)
+        recreate_surface = TRUE;
 
     /* Keep frame callbacks reachable until registered native presentation returns. */
     if (client && surface && surface->role != WAYLAND_SURFACE_ROLE_NONE &&
-        (surface->role != role || recreate_layer) &&
+        (surface->role != role || recreate_surface) &&
         client_surface_suspend_presentation(&client->client, TRUE))
     {
         TRACE("deferring role change for hwnd=%p while a present is active\n", data->hwnd);
@@ -1030,7 +1049,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
         wayland_surface_has_external_commit_owner(parent_surface))
         invalidate_direct_toplevel(parent_surface);
 
-    if (recreate_layer)
+    if (recreate_surface)
     {
         if (client) wayland_client_surface_attach(client, NULL);
         wayland_surface_destroy(data->wayland_surface);
@@ -1492,13 +1511,11 @@ static inline HWND get_active_window(void)
 static struct wayland_surface *get_surface_parent(struct wayland_surface *surface)
 {
     struct wayland_win_data *data;
-    HWND parent;
 
     if (!surface) return NULL;
-    if (wayland_surface_is_popup(surface)) parent = surface->owner_hwnd;
-    else if (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE) parent = surface->toplevel_hwnd;
-    else return NULL;
-    data = wayland_win_data_get_nolock(parent);
+    if (wayland_surface_is_popup(surface)) return surface->popup_parent;
+    if (surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE) return NULL;
+    data = wayland_win_data_get_nolock(surface->toplevel_hwnd);
     return data ? data->wayland_surface : NULL;
 }
 
@@ -1675,27 +1692,25 @@ HWND wayland_keyboard_get_focus_owner(HWND hwnd)
 
 BOOL wayland_window_has_popup_grab(HWND hwnd)
 {
-    struct wayland_win_data *data, *owner_data;
-    struct wayland_surface *surface;
+    struct wayland_win_data *data;
+    struct wayland_surface *surface, *popup;
     BOOL grabbed = FALSE;
 
-    pthread_mutex_lock(&win_data_mutex);
-    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
+    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+    if ((surface = data->wayland_surface))
     {
-        surface = data->wayland_surface;
-        while (surface && wayland_surface_is_popup(surface) && surface->xdg_popup_grabbed)
+        /* A nested grab requires a grab on each intervening popup. */
+        grabbed = wayland_surface_is_popup(surface) && surface->xdg_popup_grabbed;
+        LIST_FOR_EACH_ENTRY(popup, &surface->popup_children, struct wayland_surface, popup_entry)
         {
-            if (surface->hwnd == hwnd || surface->owner_hwnd == hwnd)
+            if (popup->xdg_popup_grabbed)
             {
                 grabbed = TRUE;
-                goto done;
+                break;
             }
-            owner_data = wayland_win_data_get_nolock(surface->owner_hwnd);
-            surface = owner_data ? owner_data->wayland_surface : NULL;
         }
     }
-done:
-    pthread_mutex_unlock(&win_data_mutex);
+    wayland_win_data_release(data);
     return grabbed;
 }
 
@@ -2055,12 +2070,16 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     }
     /* for it to be a popup, we need a valid xdg surface.
      * Demote to subsurface instead if this condition is not met. */
+    data->pending_popup_owner = NULL;
     if (owner_surface && !owner_surface->xdg_surface)
     {
         /* if the window is unmanaged and the owner
          * is not visible, we cannot use a subsurface. */
         if (owner_surface->role != WAYLAND_SURFACE_ROLE_NONE)
+        {
             toplevel_surface = owner_surface;
+            data->pending_popup_owner = owner;
+        }
         owner_surface = NULL;
     }
     if (owner_surface) layer.kind = WAYLAND_LAYER_NONE;
@@ -2272,7 +2291,7 @@ static void wayland_win_data_refresh_output_targets(struct wayland_win_data *dat
         data->application_fullscreen_output = NULL;
     }
     if (!surface) return;
-    if (surface->requested_output == removed)
+    if (surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->requested_output == removed)
     {
         surface->requested_output = NULL;
         surface->fullscreen_requested = FALSE;

@@ -700,7 +700,7 @@ struct wayland_surface
     enum wayland_surface_role role;
 
     struct xdg_surface *xdg_surface;
-    HWND owner_hwnd;
+    struct list popup_children; /* Live xdg_popup roles, newest first. */
 
     union
     {
@@ -712,11 +712,14 @@ struct wayland_surface
             /* Last fullscreen preference sent to the compositor, not placement. */
             const struct wl_output *requested_output;
             BOOL fullscreen_requested;
+            HWND owner_hwnd;
         };
         struct
         {
             struct xdg_popup *xdg_popup;
             BOOL xdg_popup_grabbed;
+            struct wayland_surface *popup_parent;
+            struct list popup_entry;
         };
         struct
         {
@@ -1027,6 +1030,7 @@ struct wayland_win_data
     HWND toplevel;
     HWND owner;
     HWND popup_anchor; /* Owner whose bounds determine this helper's surface role. */
+    HWND pending_popup_owner; /* Owner missing its xdg_surface at the last update. */
     /* Presentation parent, independent of Win32 ownership. */
     HWND subsurface_parent;
     BOOL subsurface_below_parent;

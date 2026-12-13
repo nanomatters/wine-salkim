@@ -33,11 +33,21 @@ static void place(HWND hwnd, int x, int y)
     pump();
 }
 
+static HWND show_popup(const WNDCLASSA *wc, HWND owner, DWORD exstyle, int x, int y, int size)
+{
+    HWND popup = CreateWindowExA(WS_EX_TOOLWINDOW | exstyle, wc->lpszClassName, NULL,
+                                 WS_POPUP, x, y, size, size, owner, NULL, wc->hInstance, NULL);
+    check(!!popup, "CreateWindow(popup)");
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+    pump();
+    return popup;
+}
+
 int main(void)
 {
     WNDCLASSA wc = { .lpszClassName = "PopupPlacement", .lpfnWndProc = DefWindowProcA,
                      .hbrBackground = (HBRUSH)(COLOR_WINDOW + 1) };
-    HWND owner, popup, nested;
+    HWND owner, popup, sibling, nested, child, leaf;
     RECT rect, actual;
 
     wc.hInstance = GetModuleHandleA(NULL);
@@ -51,17 +61,9 @@ int main(void)
 
     /* A shared edge permits xdg_popup. Move just the owner to open a
      * one-pixel gap, widen it, then return to the original position. */
-    popup = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, NULL,
-                            WS_POPUP, rect.right, rect.top + 60, 1, 1, owner, NULL, wc.hInstance, NULL);
-    check(!!popup, "CreateWindow(popup)");
-    ShowWindow(popup, SW_SHOWNOACTIVATE);
-    pump();
+    popup = show_popup(&wc, owner, WS_EX_NOACTIVATE, rect.right, rect.top + 60, 1);
     /* A nested popup must survive replacement of its parent's surface. */
-    nested = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, NULL,
-                             WS_POPUP, rect.right, rect.top + 60, 1, 1, popup, NULL, wc.hInstance, NULL);
-    check(!!nested, "CreateWindow(nested)");
-    ShowWindow(nested, SW_SHOWNOACTIVATE);
-    pump();
+    nested = show_popup(&wc, popup, WS_EX_NOACTIVATE, rect.right, rect.top + 60, 1);
     place(owner, rect.left - 1, rect.top);
     place(owner, rect.left - 100, rect.top);
     check(GetWindowRect(popup, &actual) && actual.left == rect.right && actual.top == rect.top + 60,
@@ -78,7 +80,25 @@ int main(void)
     place(popup, rect.left + 20, rect.top + 60);
     check(IsWindowVisible(popup) && GetWindow(popup, GW_OWNER) == owner, "popup ownership");
     check(GetFocus() == owner && GetActiveWindow() == owner, "owner focus");
-    DestroyWindow(popup);
-    DestroyWindow(owner);
+
+    /* Closing an older sibling must leave the nested xdg_popup pair intact. */
+    sibling = show_popup(&wc, owner, 0, rect.left + 60, rect.top + 60, 120);
+    nested = show_popup(&wc, sibling, 0, rect.left + 80, rect.top + 80, 40);
+    check(DestroyWindow(popup), "DestroyWindow(popup)");
+    pump();
+    check(IsWindowVisible(sibling) && IsWindowVisible(nested), "sibling visibility");
+
+    /* Rebuild a three-level branch without moving either descendant. */
+    child = show_popup(&wc, nested, 0, rect.left + 85, rect.top + 85, 30);
+    leaf = show_popup(&wc, child, 0, rect.left + 90, rect.top + 90, 10);
+    check((HWND)SetWindowLongPtrA(nested, GWLP_HWNDPARENT, (LONG_PTR)owner) == sibling,
+          "reparent popup");
+    place(nested, rect.left + 81, rect.top + 80);
+    check(GetWindow(nested, GW_OWNER) == owner && IsWindowVisible(leaf), "reparented branch");
+    fputs("Destroying popup owner\n", stderr);
+    check(DestroyWindow(owner), "DestroyWindow(owner)");
+    pump();
+    check(!IsWindow(sibling) && !IsWindow(nested) && !IsWindow(child) && !IsWindow(leaf),
+          "owned popup destruction");
     return 0;
 }
