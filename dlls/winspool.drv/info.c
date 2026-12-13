@@ -709,7 +709,9 @@ static WCHAR *get_ppd_dir( void )
     return dir;
 }
 
-static BOOL init_unix_printers( void )
+static void old_printer_check( BOOL delete_phase );
+
+static void init_unix_printers( void )
 {
     WCHAR *port, *ppd_dir = NULL, *default_printer = NULL;
     unsigned int size, num;
@@ -724,7 +726,7 @@ static BOOL init_unix_printers( void )
     if (create_printers_reg_key( system_printers_key, &printers_key ))
     {
         ERR( "Can't create Printers key\n" );
-        return FALSE;
+        return;
     }
 
     size = 10000;
@@ -732,11 +734,12 @@ static BOOL init_unix_printers( void )
     {
         size *= 2;
         free( enum_params.printers );
-        enum_params.printers = malloc( size );
+        if (!(enum_params.printers = malloc( size ))) goto end;
         status = UNIX_CALL( enum_printers, &enum_params );
     } while (status == STATUS_BUFFER_OVERFLOW);
     if (status) goto end;
 
+    old_printer_check( FALSE );
     TRACE( "Found %d CUPS %s:\n", num, (num == 1) ? "printer" : "printers" );
     for (i = 0; i < num; i++)
     {
@@ -757,7 +760,7 @@ static BOOL init_unix_printers( void )
         }
         else
         {
-            if (!ppd_dir && !(ppd_dir = get_ppd_dir())) break;
+            if (!ppd_dir && !(ppd_dir = get_ppd_dir())) continue;
             if (!add_printer_driver( printer->name, ppd_dir )) continue;
 
             port = malloc( sizeof(L"CUPS:") + wcslen( printer->name ) * sizeof(WCHAR) );
@@ -794,10 +797,10 @@ static BOOL init_unix_printers( void )
         RemoveDirectoryW( ppd_dir );
         free( ppd_dir );
     }
+    old_printer_check( TRUE );
 end:
     free( enum_params.printers );
     RegCloseKey( printers_key );
-    return TRUE;
 }
 
 static void set_ppd_overrides( HANDLE printer )
@@ -1107,9 +1110,7 @@ void WINSPOOL_LoadSystemPrinters(void)
         RegCloseKey( printers_key );
     }
 
-    old_printer_check( FALSE );
     init_unix_printers();
-    old_printer_check( TRUE );
 }
 
 /******************************************************************

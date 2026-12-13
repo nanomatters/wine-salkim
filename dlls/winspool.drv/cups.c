@@ -80,6 +80,7 @@ static void *libcups_handle;
 #define CUPS_FUNCS \
     DO_FUNC(cupsFreeDests); \
     DO_FUNC(cupsGetDests); \
+    DO_FUNC(cupsLastError); \
     DO_FUNC(cupsGetOption);
 #define CUPS_OPT_FUNCS \
     DO_FUNC(cupsGetPPD); \
@@ -215,9 +216,19 @@ static NTSTATUS enum_printers( void *args )
     cups_dest_t *dests;
 
     *params->num = 0;
-    if (!pcupsGetDests) return STATUS_NOT_SUPPORTED;
+    if (!libcups_handle) return STATUS_NOT_SUPPORTED;
 
     num = pcupsGetDests( &dests );
+    if (!num)
+    {
+        ipp_status_t error = pcupsLastError();
+
+        /* An empty server can report IPP_NOT_FOUND. A connection failure
+         * also returns zero but must not remove the registered printers. */
+        pcupsFreeDests( num, dests );
+        if (error == IPP_OK || error == IPP_NOT_FOUND) return STATUS_SUCCESS;
+        return STATUS_UNSUCCESSFUL;
+    }
 
     for (i = 0; i < num; i++)
     {
