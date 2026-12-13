@@ -26,9 +26,11 @@
 extern HINSTANCE WINSPOOL_hInstance;
 
 extern PRINTPROVIDOR * backend;
+extern BOOL lock_printer_section( CRITICAL_SECTION *cs );
 extern BOOL load_backend(void);
 
 extern void WINSPOOL_LoadSystemPrinters(void);
+extern HANDLE ensure_system_printers(void);
 
 #define IDS_CAPTION       10
 #define IDS_FILE_EXISTS   11

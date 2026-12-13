@@ -50,8 +50,20 @@ static CRITICAL_SECTION backend_cs = { &backend_cs_debug, -1, 0, 0, 0, 0 };
 HINSTANCE WINSPOOL_hInstance = NULL;
 
 static HMODULE hlocalspl;
+static CRITICAL_SECTION discovery_cs = { NULL, -1, 0, 0, 0, 0 };
+static HANDLE init_mutex;
 static BOOL (WINAPI *pInitializePrintProvidor)(LPPRINTPROVIDOR, DWORD, LPWSTR);
 PRINTPROVIDOR *backend = NULL;
+
+/* Printer discovery may load a provider or a driver. A caller in DllMain
+ * must not wait for a thread that needs the loader lock. */
+BOOL lock_printer_section( CRITICAL_SECTION *cs )
+{
+    if (TryEnterCriticalSection( cs )) return TRUE;
+    if (RtlIsCriticalSectionLockedByThread( NtCurrentTeb()->Peb->LoaderLock )) return FALSE;
+    EnterCriticalSection( cs );
+    return TRUE;
+}
 
 /******************************************************************************
  * load_backend [internal]
@@ -75,7 +87,16 @@ BOOL load_backend(void)
     static PRINTPROVIDOR mybackend;
     DWORD res;
 
-    EnterCriticalSection(&backend_cs);
+    if (!lock_printer_section( &backend_cs ))
+    {
+        SetLastError( RPC_S_SERVER_UNAVAILABLE );
+        return FALSE;
+    }
+    if (backend)
+    {
+        LeaveCriticalSection(&backend_cs);
+        return TRUE;
+    }
     hlocalspl = LoadLibraryA("localspl.dll");
     if (hlocalspl) {
         pInitializePrintProvidor = (void *) GetProcAddress(hlocalspl, "InitializePrintProvidor");
@@ -101,6 +122,39 @@ BOOL load_backend(void)
     return FALSE;
 }
 
+/* Discovery calls back into winspool to register and open printers. Publish the
+ * mutex under the recursive discovery lock before making any of those calls. */
+HANDLE ensure_system_printers(void)
+{
+    DWORD error = GetLastError(), wait;
+    BOOL created;
+    HANDLE mutex;
+
+    if (!lock_printer_section( &discovery_cs )) return NULL;
+    if (init_mutex) goto done;
+    if (!(init_mutex = CreateMutexW( NULL, TRUE, L"__WINE_WINSPOOL_MUTEX__" )))
+    {
+        ERR( "Failed to create mutex\n" );
+        goto done;
+    }
+
+    created = GetLastError() != ERROR_ALREADY_EXISTS;
+    wait = created ? WAIT_OBJECT_0 : WaitForSingleObject( init_mutex, INFINITE );
+    if (wait == WAIT_FAILED)
+    {
+        CloseHandle( init_mutex );
+        init_mutex = NULL;
+        goto done;
+    }
+    if (created || wait == WAIT_ABANDONED) WINSPOOL_LoadSystemPrinters();
+    ReleaseMutex( init_mutex );
+done:
+    mutex = init_mutex;
+    LeaveCriticalSection( &discovery_cs );
+    SetLastError( error );
+    return mutex;
+}
+
 /******************************************************************************
  *  DllMain
  *
@@ -116,11 +170,12 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
         DisableThreadLibraryCalls( instance );
         if (!__wine_init_unix_call())
             UNIX_CALL( process_attach, NULL );
-        WINSPOOL_LoadSystemPrinters();
         break;
 
     case DLL_PROCESS_DETACH:
         if (reserved) break;
+        if (init_mutex) CloseHandle( init_mutex );
+        DeleteCriticalSection( &discovery_cs );
         DeleteCriticalSection(&backend_cs);
         FreeLibrary(hlocalspl);
         break;

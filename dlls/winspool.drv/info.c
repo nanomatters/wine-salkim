@@ -402,7 +402,8 @@ static config_module_t *get_config_module(const WCHAR *device, BOOL grab)
     DWORD r, type;
     LSTATUS res;
 
-    EnterCriticalSection(&config_modules_cs);
+    if (grab) ensure_system_printers();
+    if (!lock_printer_section( &config_modules_cs )) return NULL;
     entry = wine_rb_get(&config_modules, device);
     if (entry) {
         ret = WINE_RB_ENTRY_VALUE(entry, config_module_t, entry);
@@ -1083,28 +1084,11 @@ static void old_printer_check( BOOL delete_phase )
     free(pi);
 }
 
-static HANDLE init_mutex;
-
 void WINSPOOL_LoadSystemPrinters(void)
 {
     HKEY printers_key, printer_key;
     DWORD               needed, num, i;
     WCHAR               PrinterName[256];
-
-    /* FIXME: The init code should be moved to spoolsv.exe */
-    init_mutex = CreateMutexW( NULL, TRUE, L"__WINE_WINSPOOL_MUTEX__" );
-    if (!init_mutex)
-    {
-        ERR( "Failed to create mutex\n" );
-        return;
-    }
-    if (GetLastError() == ERROR_ALREADY_EXISTS)
-    {
-        WaitForSingleObject( init_mutex, INFINITE );
-        ReleaseMutex( init_mutex );
-        TRACE( "Init already done\n" );
-        return;
-    }
 
     /* This ensures that all printer entries have a valid Name value.  If causes
        problems later if they don't.  If one is found to be missed we create one
@@ -1126,9 +1110,6 @@ void WINSPOOL_LoadSystemPrinters(void)
     old_printer_check( FALSE );
     init_unix_printers();
     old_printer_check( TRUE );
-
-    ReleaseMutex( init_mutex );
-    return;
 }
 
 /******************************************************************
@@ -2026,6 +2007,7 @@ BOOL WINAPI OpenPrinter2A(LPSTR name, HANDLE *printer,
 BOOL WINAPI OpenPrinter2W(LPWSTR name, HANDLE *printer,
     PRINTER_DEFAULTSW *defaults, PRINTER_OPTIONSW *options)
 {
+    HANDLE init_mutex;
     HKEY key;
 
     TRACE("(%s,%p,%p,%p)\n", debugstr_w(name), printer, defaults, options);
@@ -2040,10 +2022,12 @@ BOOL WINAPI OpenPrinter2W(LPWSTR name, HANDLE *printer,
         return FALSE;
     }
 
+    init_mutex = ensure_system_printers();
+
     /* Get the unique handle of the printer or Printserver */
     *printer = get_opened_printer_entry( name, defaults );
 
-    if (*printer && WINSPOOL_GetOpenedPrinterRegKey( *printer, &key ) == ERROR_SUCCESS)
+    if (*printer && init_mutex && WINSPOOL_GetOpenedPrinterRegKey( *printer, &key ) == ERROR_SUCCESS)
     {
         DWORD deleting = 0, size = sizeof( deleting ), type;
         DWORD status;
@@ -2617,6 +2601,7 @@ HANDLE WINAPI AddPrinterW(LPWSTR pName, DWORD Level, LPBYTE pPrinter)
         SetLastError(ERROR_INVALID_PARAMETER);
 	return 0;
     }
+    ensure_system_printers();
     if (create_printers_reg_key( system_printers_key, &printers_key ))
     {
         ERR("Can't create Printers key\n");
@@ -2831,7 +2816,11 @@ BOOL WINAPI DeletePrinter(HANDLE hPrinter)
         return FALSE;
     }
 
-    EnterCriticalSection(&config_modules_cs);
+    if (!lock_printer_section( &config_modules_cs ))
+    {
+        SetLastError( ERROR_BUSY );
+        return FALSE;
+    }
     if ((config_module = get_config_module(lpNameW, FALSE))) {
         wine_rb_remove(&config_modules, &config_module->entry);
         release_config_module(config_module);
@@ -4056,6 +4045,7 @@ static BOOL WINSPOOL_EnumPrintersW(DWORD dwType, LPWSTR lpszName,
 	return FALSE;
     }
 
+    ensure_system_printers();
     if (create_printers_reg_key( system_printers_key, &printers_key ))
     {
         ERR("Can't create Printers key\n");
@@ -5033,6 +5023,8 @@ BOOL WINAPI EnumPrinterDriversW(LPWSTR pName, LPWSTR pEnvironment, DWORD Level,
     if(pDriverInfo && cbBuf > 0)
         memset( pDriverInfo, 0, cbBuf);
 
+    ensure_system_printers();
+
     /* Exception:  pull all printers */
     if (pEnvironment && !wcscmp( pEnvironment, L"all" ))
     {
@@ -5308,6 +5300,8 @@ BOOL WINAPI GetDefaultPrinterW(LPWSTR name, LPDWORD namesize)
         return FALSE;
     }
 
+    ensure_system_printers();
+
     /* make the buffer big enough for the stuff from the profile/registry,
      * the content must fit into the local buffer to compute the correct
      * size even if the extern buffer is too small or not given.
@@ -5416,6 +5410,7 @@ BOOL WINAPI SetDefaultPrinterW(LPCWSTR pszPrinter)
     LONG    lres;
 
     TRACE("(%s)\n", debugstr_w(pszPrinter));
+    ensure_system_printers();
     if ((pszPrinter == NULL) || (pszPrinter[0] == '\0')) {
 
         default_printer[0] = '\0';
@@ -6267,6 +6262,7 @@ BOOL WINAPI AddPrinterDriverExW( LPWSTR pName, DWORD level, LPBYTE pDriverInfo, 
         return FALSE;
     }
 
+    ensure_system_printers();
     return backend->fpAddPrinterDriverEx(pName, level, pDriverInfo, dwFileCopyFlags);
 }
 
@@ -6584,6 +6580,7 @@ BOOL WINAPI DeletePrinterDriverExW( LPWSTR pName, LPWSTR pEnvironment,
         return FALSE;
     }
 
+    ensure_system_printers();
     hkey_drivers = WINSPOOL_OpenDriverReg(pEnvironment);
 
     if(!hkey_drivers)
@@ -6913,7 +6910,7 @@ BOOL WINAPI EnumMonitorsW(LPWSTR pName, DWORD Level, LPBYTE pMonitors,
  */
 BOOL WINAPI SpoolerInit(void)
 {
-
+    ensure_system_printers();
     if ((backend == NULL)  && !load_backend()) return FALSE;
     return TRUE;
 }
@@ -7212,6 +7209,7 @@ BOOL WINAPI EnumPrintProcessorsW(LPWSTR pName, LPWSTR pEnvironment, DWORD Level,
         return FALSE;
     }
 
+    ensure_system_printers();
     return backend->fpEnumPrintProcessors(pName, pEnvironment, Level, pPPInfo,
                                           cbBuf, pcbNeeded, pcReturned);
 }

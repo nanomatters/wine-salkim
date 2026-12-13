@@ -130,39 +130,16 @@ DC_ATTR *get_dc_attr( HDC hdc )
     return dc_attr->disabled ? NULL : dc_attr;
 }
 
+static const WCHAR display_prefix[] = L"\\\\.\\DISPLAY";
+
 static BOOL is_display_device( const WCHAR *name )
 {
-    const WCHAR *p = name;
-
-    if (!name)
-        return FALSE;
-
-    if (wcsnicmp( name, L"\\\\.\\DISPLAY", lstrlenW(L"\\\\.\\DISPLAY") )) return FALSE;
-
-    p += lstrlenW(L"\\\\.\\DISPLAY");
-
-    if (!iswdigit( *p++ ))
-        return FALSE;
-
-    for (; *p; p++)
-    {
-        if (!iswdigit( *p ))
-            return FALSE;
-    }
-
-    return TRUE;
+    return name && !wcsnicmp( name, display_prefix, ARRAY_SIZE(display_prefix) - 1 );
 }
 
-static BOOL get_driver_name( const WCHAR *device, WCHAR *driver, DWORD size )
+static BOOL get_printer_driver_name( const WCHAR *device, WCHAR *driver, DWORD size )
 {
     WCHAR *p;
-
-    /* display is a special case */
-    if (!wcsicmp( device, L"display" ) || is_display_device( device ))
-    {
-        lstrcpynW( driver, L"display", size );
-        return TRUE;
-    }
 
     size = GetProfileStringW(L"devices", device, L"", driver, size);
     if (!size)
@@ -208,10 +185,14 @@ static const WCHAR printer_env[] = L"arm64";
 #error not defined for this cpu
 #endif
 
-static driver_entry_point load_driver( LPCWSTR name )
+static driver_entry_point load_driver( const WCHAR *device, const WCHAR *name )
 {
     HMODULE module;
     struct graphics_driver *driver, *new_driver;
+    WCHAR buf[300];
+
+    if (device && get_printer_driver_name( device, buf, ARRAY_SIZE(buf) )) name = buf;
+    if (!name) return NULL;
 
     if ((module = GetModuleHandleW( name )))
     {
@@ -294,22 +275,14 @@ HDC WINAPI CreateDCW( LPCWSTR driver, LPCWSTR device, LPCWSTR output,
     UNICODE_STRING device_str, output_str;
     driver_entry_point entry_point = NULL;
     const WCHAR *display = NULL, *p;
-    WCHAR buf[300], *port = NULL;
+    WCHAR *port = NULL;
     struct print *print = NULL;
     BOOL is_display = FALSE;
     HANDLE hspool = NULL;
     DC_ATTR *dc_attr;
     HDC ret;
 
-    if (!device || !get_driver_name( device, buf, 300 ))
-    {
-        if (!driver)
-        {
-            ERR( "no device found for %s\n", debugstr_w(device) );
-            return 0;
-        }
-        lstrcpyW(buf, driver);
-    }
+    if (!device && !driver) return 0;
 
     if (output)
     {
@@ -327,17 +300,19 @@ HDC WINAPI CreateDCW( LPCWSTR driver, LPCWSTR device, LPCWSTR output,
         display = device;
         is_display = TRUE;
     }
-    else if (!wcsicmp( buf, L"display" ) || is_display_device( buf ))
+    else if ((driver && !wcsicmp( driver, L"display" )) || (device && !wcsicmp( device, L"display" )))
     {
         is_display = TRUE;
     }
-    else if (!(entry_point = load_driver( buf )))
-    {
-        ERR( "no driver found for %s\n", debugstr_w(buf) );
-        return 0;
-    }
+    /* Opening the printer populates the driver name in the devices profile. */
     else if (!OpenPrinterW( (WCHAR *)device, &hspool, &prn_defaults ))
     {
+        return 0;
+    }
+    else if (!(entry_point = load_driver( device, driver )))
+    {
+        ERR( "no driver found for %s\n", debugstr_w(device) );
+        ClosePrinter( hspool );
         return 0;
     }
     else if (output && !(port = HeapAlloc( GetProcessHeap(), 0, output_str.Length + sizeof(WCHAR) )))
@@ -356,9 +331,11 @@ HDC WINAPI CreateDCW( LPCWSTR driver, LPCWSTR device, LPCWSTR output,
 
     if (display)
     {
-        /* Use only the display name. For example, \\.\DISPLAY1 in \\.\DISPLAY1\Monitor0 */
-        p = display + 12;
+        /* Reject child monitor names without starting printer discovery. */
+        p = display + ARRAY_SIZE(display_prefix) - 1;
+        if (!iswdigit( *p )) return 0;
         while (iswdigit( *p )) p++;
+        if (*p) return 0;
 
         device_str.Length = device_str.MaximumLength = (p - display) * sizeof(WCHAR);
         device_str.Buffer = (WCHAR *)display;
