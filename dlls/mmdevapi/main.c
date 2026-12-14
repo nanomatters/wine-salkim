@@ -171,6 +171,9 @@ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
 
         if(next)
             *next = ',';
+
+        if(drvs.priority == Priority_Preferred)
+            break;
     }
 
     if (drvs.module != 0)
