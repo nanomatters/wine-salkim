@@ -37,7 +37,8 @@ static HRESULT endpoint_result = S_OK, render_release_result = S_OK;
 static LONG notify_refs = 1;
 static pthread_barrier_t admission_barrier;
 static _Thread_local BOOL wait_before_lock;
-static float render_buffer[2048];
+static unsigned int render_channels = 1;
+static float render_buffer[480 * 12];
 
 static void *test_malloc(size_t size);
 static void *test_calloc(size_t count, size_t size);
@@ -207,7 +208,7 @@ static HRESULT WINAPI client_period(IAudioClient *iface, REFERENCE_TIME *period,
 static HRESULT WINAPI client_initialize(IAudioClient *iface, AUDCLNT_SHAREMODE share, DWORD flags,
         REFERENCE_TIME duration, REFERENCE_TIME period, const WAVEFORMATEX *format, const GUID *guid)
 {
-    assert(format->nChannels == 1 && format->nSamplesPerSec == 48000);
+    assert(format->nChannels == render_channels && format->nSamplesPerSec == 48000);
     return S_OK;
 }
 static HRESULT WINAPI client_event(IAudioClient *iface, HANDLE event)
@@ -218,7 +219,7 @@ static HRESULT WINAPI client_event(IAudioClient *iface, HANDLE event)
 static ULONG WINAPI render_release(IAudioRenderClient *iface) { return 1; }
 static HRESULT WINAPI render_get(IAudioRenderClient *iface, UINT32 frames, BYTE **buffer)
 {
-    assert(frames <= ARRAY_SIZE(render_buffer));
+    assert(frames <= ARRAY_SIZE(render_buffer) / render_channels);
     *buffer = (BYTE *)render_buffer;
     return S_OK;
 }
@@ -291,6 +292,62 @@ static void init_stream(SpatialAudioStreamImpl *stream, SpatialAudioImpl *client
     stream->buf = render_buffer;
     test_initialize_cs(&stream->lock);
     list_init(&stream->objects);
+}
+
+static void check_channel_order(const AudioObjectType *types, unsigned int count, DWORD mask)
+{
+    SpatialAudioImpl client;
+    SpatialAudioStreamImpl stream;
+    ISpatialAudioObjectRenderStream *iface = &stream.ISpatialAudioObjectRenderStream_iface;
+    ISpatialAudioObject *objects[12];
+    UINT32 dynamic, frames, bytes;
+    unsigned int i;
+    BYTE *data;
+
+    assert(count && count <= ARRAY_SIZE(objects));
+    init_client(&client);
+    init_stream(&stream, &client);
+    stream.params.EventHandle = (HANDLE)0x5678;
+    stream.params.ObjectFormat = &client.object_fmtex.Format;
+    stream.params.StaticObjectTypeMask = 0;
+    for (i = 0; i < count; ++i) stream.params.StaticObjectTypeMask |= types[i];
+    render_channels = count;
+    assert(activate_stream(&stream) == S_OK);
+    assert(stream.stream_fmtex.dwChannelMask == mask);
+
+    /* Activate in reverse order and tag each object's first sample with its expected channel. */
+    assert(SAORS_BeginUpdatingAudioObjects(iface, &dynamic, &frames) == S_OK);
+    for (i = count; i--;)
+    {
+        assert(SAORS_ActivateSpatialAudioObject(iface, types[i], &objects[i]) == S_OK);
+        assert(ISpatialAudioObject_GetBuffer(objects[i], &data, &bytes) == S_OK);
+        assert(frames && bytes == frames * sizeof(float));
+        ((float *)data)[0] = (i + 1) / 16.0f;
+    }
+    assert(SAORS_EndUpdatingAudioObjects(iface) == S_OK);
+    for (i = 0; i < count; ++i)
+    {
+        assert(render_buffer[i] == (i + 1) / 16.0f);
+        assert(ISpatialAudioObject_Release(objects[i]) == 0);
+    }
+    test_delete_cs(&stream.lock);
+}
+
+static void channel_order(void)
+{
+    static const AudioObjectType surround[] = {
+        AudioObjectType_FrontLeft, AudioObjectType_FrontRight, AudioObjectType_FrontCenter,
+        AudioObjectType_LowFrequency, AudioObjectType_BackLeft, AudioObjectType_BackRight,
+        AudioObjectType_SideLeft, AudioObjectType_SideRight, AudioObjectType_TopFrontLeft,
+        AudioObjectType_TopFrontRight, AudioObjectType_TopBackLeft, AudioObjectType_TopBackRight,
+    };
+    static const AudioObjectType sparse[] = {
+        AudioObjectType_BackRight, AudioObjectType_BackCenter, AudioObjectType_SideLeft,
+    };
+
+    check_channel_order(surround, ARRAY_SIZE(surround), KSAUDIO_SPEAKER_7POINT1_SURROUND |
+            SPEAKER_TOP_FRONT_LEFT | SPEAKER_TOP_FRONT_RIGHT | SPEAKER_TOP_BACK_LEFT | SPEAKER_TOP_BACK_RIGHT);
+    check_channel_order(sparse, ARRAY_SIZE(sparse), SPEAKER_BACK_RIGHT | SPEAKER_BACK_CENTER | SPEAKER_SIDE_LEFT);
 }
 
 static void object_oom(void)
@@ -543,7 +600,7 @@ int main(int argc, char **argv)
         {"format_oom", format_oom}, {"duplicate_failure", duplicate_failure},
         {"endpoint_failure", endpoint_failure}, {"end_failure", end_failure},
         {"zero_frames", zero_frames}, {"constructor_oom", constructor_oom},
-        {"null_pointers", null_pointers},
+        {"null_pointers", null_pointers}, {"channel_order", channel_order},
     };
     struct rlimit no_core = {0, 0};
     unsigned int i, failures = 0, run = 0;

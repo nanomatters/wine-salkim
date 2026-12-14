@@ -236,8 +236,10 @@ static void mix_static_object(SpatialAudioStreamImpl *stream, SpatialAudioObject
 {
     float *in = object->buf, *out;
     UINT32 i;
-    if(object->static_idx == ~0 ||
-            stream->static_object_map[object->static_idx] == ~0){
+
+    if (object->static_idx >= ARRAY_SIZE(stream->static_object_map) ||
+            stream->static_object_map[object->static_idx] == ~0u)
+    {
         WARN("Got unmapped static object?! Not mixing. Type: 0x%x\n", object->type);
         return;
     }
@@ -766,33 +768,40 @@ static WAVEFORMATEX *clone_fmtex(const WAVEFORMATEX *src)
     return r;
 }
 
-static void static_mask_to_channels(AudioObjectType static_mask, WORD *count, DWORD *mask, UINT32 *map)
+static void static_mask_to_channels(SpatialAudioStreamImpl *stream)
 {
-    UINT32 out_chan = 0, map_idx = 0;
-    *count = 0;
-    *mask = 0;
-#define CONVERT_MASK(f, t) \
-    if(static_mask & f){ \
-        *count += 1; \
-        *mask |= t; \
-        map[map_idx++] = out_chan++; \
-        TRACE("mapping 0x%x to %u\n", f, out_chan - 1); \
-    }else{ \
-        map[map_idx++] = ~0; \
+    /* WAVEFORMATEXTENSIBLE interleaves samples in ascending speaker bit order. */
+    static const struct { AudioObjectType type; DWORD speaker; } channels[] =
+    {
+        {AudioObjectType_FrontLeft,     SPEAKER_FRONT_LEFT},
+        {AudioObjectType_FrontRight,    SPEAKER_FRONT_RIGHT},
+        {AudioObjectType_FrontCenter,   SPEAKER_FRONT_CENTER},
+        {AudioObjectType_LowFrequency,  SPEAKER_LOW_FREQUENCY},
+        {AudioObjectType_BackLeft,      SPEAKER_BACK_LEFT},
+        {AudioObjectType_BackRight,     SPEAKER_BACK_RIGHT},
+        {AudioObjectType_BackCenter,    SPEAKER_BACK_CENTER},
+        {AudioObjectType_SideLeft,      SPEAKER_SIDE_LEFT},
+        {AudioObjectType_SideRight,     SPEAKER_SIDE_RIGHT},
+        {AudioObjectType_TopFrontLeft,  SPEAKER_TOP_FRONT_LEFT},
+        {AudioObjectType_TopFrontRight, SPEAKER_TOP_FRONT_RIGHT},
+        {AudioObjectType_TopBackLeft,   SPEAKER_TOP_BACK_LEFT},
+        {AudioObjectType_TopBackRight,  SPEAKER_TOP_BACK_RIGHT},
+    };
+    WAVEFORMATEXTENSIBLE *format = &stream->stream_fmtex;
+    unsigned int i;
+
+    memset(stream->static_object_map, 0xff, sizeof(stream->static_object_map));
+    format->dwChannelMask = 0;
+    format->Format.nChannels = 0;
+    for (i = 0; i < ARRAY_SIZE(channels); ++i)
+    {
+        AudioObjectType type = channels[i].type;
+
+        if (!(stream->params.StaticObjectTypeMask & type)) continue;
+        TRACE("mapping 0x%x to %u\n", type, format->Format.nChannels);
+        format->dwChannelMask |= channels[i].speaker;
+        stream->static_object_map[AudioObjectType_to_index(type)] = format->Format.nChannels++;
     }
-    CONVERT_MASK(AudioObjectType_FrontLeft, SPEAKER_FRONT_LEFT);
-    CONVERT_MASK(AudioObjectType_FrontRight, SPEAKER_FRONT_RIGHT);
-    CONVERT_MASK(AudioObjectType_FrontCenter, SPEAKER_FRONT_CENTER);
-    CONVERT_MASK(AudioObjectType_LowFrequency, SPEAKER_LOW_FREQUENCY);
-    CONVERT_MASK(AudioObjectType_SideLeft, SPEAKER_SIDE_LEFT);
-    CONVERT_MASK(AudioObjectType_SideRight, SPEAKER_SIDE_RIGHT);
-    CONVERT_MASK(AudioObjectType_BackLeft, SPEAKER_BACK_LEFT);
-    CONVERT_MASK(AudioObjectType_BackRight, SPEAKER_BACK_RIGHT);
-    CONVERT_MASK(AudioObjectType_TopFrontLeft, SPEAKER_TOP_FRONT_LEFT);
-    CONVERT_MASK(AudioObjectType_TopFrontRight, SPEAKER_TOP_FRONT_RIGHT);
-    CONVERT_MASK(AudioObjectType_TopBackLeft, SPEAKER_TOP_BACK_LEFT);
-    CONVERT_MASK(AudioObjectType_TopBackRight, SPEAKER_TOP_BACK_RIGHT);
-    CONVERT_MASK(AudioObjectType_BackCenter, SPEAKER_BACK_CENTER);
 }
 
 static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
@@ -823,9 +832,7 @@ static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
     }
 
     stream->stream_fmtex.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    static_mask_to_channels(stream->params.StaticObjectTypeMask,
-            &stream->stream_fmtex.Format.nChannels, &stream->stream_fmtex.dwChannelMask,
-            stream->static_object_map);
+    static_mask_to_channels(stream);
     stream->stream_fmtex.Format.nSamplesPerSec = stream->params.ObjectFormat->nSamplesPerSec;
     stream->stream_fmtex.Format.wBitsPerSample = stream->params.ObjectFormat->wBitsPerSample;
     stream->stream_fmtex.Format.nBlockAlign = (stream->stream_fmtex.Format.nChannels * stream->stream_fmtex.Format.wBitsPerSample) / 8;
