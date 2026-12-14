@@ -22,6 +22,63 @@
 
 GST_DEBUG_CATEGORY(wine);
 
+bool push_event(GstPad *pad, GstEvent *event)
+{
+    return gst_pad_push_event(pad, event);
+}
+
+static NTSTATUS read_video_sample(struct wg_sample *sample, GstBuffer *buffer,
+        const GstVideoInfo *src, const GstVideoInfo *dst, const GstVideoAlignment *align,
+        enum wg_transform_edge_replication mode)
+{
+    bool needs_copy = sample_needs_buffer_copy(sample, buffer);
+
+    return read_transform_output_video(sample, buffer, needs_copy, src, dst, align, mode);
+}
+
+static void test_queued_buffer(BOOL shared)
+{
+    struct wg_transform transform = {0};
+    BYTE data[16 * 16 * 3 / 2];
+    struct wg_sample sample = {.data = (UINT_PTR)data, .max_size = sizeof(data)};
+    struct wg_transform_read_data_params params = {(wg_transform_t)(UINT_PTR)&transform, &sample};
+    GstBuffer *current, *queued;
+    GstCaps *caps;
+    unsigned int i;
+
+    transform.allocator = wg_allocator_create();
+    transform.output_queue = gst_atomic_queue_new(2);
+    caps = gst_caps_from_string("video/x-raw,format=I420,width=16,height=16,framerate=30/1");
+
+    /* A decoder draining several pictures can use the caller's sample for
+     * the second picture while returning the first from its own memory. */
+    wg_allocator_provide_sample(transform.allocator, &sample);
+    queued = gst_buffer_new_allocate(transform.allocator, sizeof(data), NULL);
+    assert(gst_buffer_memset(queued, 0, 0x62, sizeof(data)) == sizeof(data));
+    assert(sample.refcount == 1 && data[0] == 0x62);
+    current = gst_buffer_new_allocate(NULL, sizeof(data), NULL);
+    assert(gst_buffer_memset(current, 0, 0x31, sizeof(data)) == sizeof(data));
+    transform.output_sample = gst_sample_new(current, caps, NULL, NULL);
+    gst_atomic_queue_push(transform.output_queue, gst_sample_new(queued, caps, NULL, NULL));
+    gst_buffer_unref(queued);
+    if (!shared) gst_buffer_unref(current);
+    gst_caps_unref(caps);
+
+    assert(wg_transform_read_data(&params) == STATUS_SUCCESS && params.result == S_OK);
+    assert(!sample.refcount && sample.size == sizeof(data));
+    for (i = 0; i < sizeof(data); ++i) assert(data[i] == 0x31);
+    if (shared) gst_buffer_unref(current);
+
+    memset(data, 0xcc, sizeof(data));
+    sample.flags = sample.size = 0;
+    assert(wg_transform_read_data(&params) == STATUS_SUCCESS && params.result == S_OK);
+    assert(!sample.refcount && sample.size == sizeof(data));
+    for (i = 0; i < sizeof(data); ++i) assert(data[i] == 0x62);
+
+    gst_atomic_queue_unref(transform.output_queue);
+    wg_allocator_destroy(transform.allocator);
+}
+
 enum fill_action { FILL_RIGHT = 1, FILL_BOTTOM = 2 };
 
 static void fill_frame_padded_bits(GstBuffer *buffer, const GstVideoAlignment *align,
@@ -214,7 +271,7 @@ static void test_bottom_padding(const char *game)
     sample.data = (UINT_PTR)data;
     sample.max_size = dst.size;
     assert(!setenv("SteamGameId", game, 1));
-    assert(read_transform_output_video(&sample, buffer, &src, &dst, &align, WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == STATUS_SUCCESS);
+    assert(read_video_sample(&sample, buffer, &src, &dst, &align, WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == STATUS_SUCCESS);
     assert(sample.size == dst.size);
     for (i = 0; i < dst.size; ++i) assert(data[i] == (i < (guint)dst.stride[0] ? 0x17 : 0x23));
     free(data);
@@ -250,7 +307,7 @@ static void test_shared_buffer(const char *game, guint bottom, guint right, BOOL
     GST_BUFFER_DURATION(buffer) = 20000;
     if (game) assert(!setenv("SteamGameId", game, 1));
     else unsetenv("SteamGameId");
-    assert(read_transform_output_video(&sample, buffer, &info, &info, &align,
+    assert(read_video_sample(&sample, buffer, &info, &info, &align,
             fill ? WG_TRANSFORM_EDGE_REPLICATION_ALWAYS : WG_TRANSFORM_EDGE_REPLICATION_NEVER) == STATUS_SUCCESS);
     assert(sample.size == info.size && sample.pts == 100 && sample.duration == 200);
     assert((sample.flags & (WG_SAMPLE_FLAG_HAS_PTS | WG_SAMPLE_FLAG_HAS_DURATION))
@@ -303,7 +360,7 @@ static void test_aperture_alias(GstVideoFormat format)
     buffer = gst_buffer_new_wrapped_full(GST_MEMORY_FLAG_READONLY, data, info.size, 0, info.size, NULL, NULL);
     extra_ref = gst_buffer_ref(buffer);
     assert(!setenv("SteamGameId", "536280", 1));
-    assert(read_transform_output_video(&sample, buffer, &info, &info, &align, WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == STATUS_SUCCESS);
+    assert(read_video_sample(&sample, buffer, &info, &info, &align, WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == STATUS_SUCCESS);
     assert(sample.size == info.size && GST_MINI_OBJECT_REFCOUNT_VALUE(buffer) == 2);
     for (plane = 0; plane < GST_VIDEO_INFO_N_PLANES(&info); ++plane)
     {
@@ -373,7 +430,7 @@ static void test_copy_failure(gsize source_size, gsize destination_size, NTSTATU
     sample.max_size = destination_size;
     sample.size = 123;
     assert(!setenv("SteamGameId", "1839950", 1));
-    assert(read_transform_output_video(&sample, buffer, &src, &dst, &align, WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == expected);
+    assert(read_video_sample(&sample, buffer, &src, &dst, &align, WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == expected);
     assert(!sample.size && !sample.flags);
     assert(GST_MINI_OBJECT_REFCOUNT_VALUE(buffer) == 2);
     for (byte = 0; byte < dst.size + 16; ++byte) assert(data[byte] == 0xcc);
@@ -474,7 +531,7 @@ static void test_policy(GstVideoFormat format, enum wg_transform_edge_replicatio
         memset(map.data, 0x55, map.size);
         gst_buffer_unmap(buffer, &map);
     }
-    assert(read_transform_output_video(&sample, buffer, &src, &dst, &align, mode) == STATUS_SUCCESS);
+    assert(read_video_sample(&sample, buffer, &src, &dst, &align, mode) == STATUS_SUCCESS);
     for (i = dst.offset[0] + 2 * dst.stride[0]; i < 4 * dst.stride[0]; i++)
         assert(data[i] == (fill ? 0x55 : 0xcc));
     assert(sample.size == dst.size);
@@ -498,7 +555,7 @@ static void test_alias_capacity(void)
     buffer = gst_buffer_new_wrapped_full(GST_MEMORY_FLAG_READONLY, data, info.size, 0, info.size, NULL, NULL);
     sample.data = (UINT_PTR)data;
     sample.max_size = info.size - 1;
-    assert(read_transform_output_video(&sample, buffer, &info, &info, &align,
+    assert(read_video_sample(&sample, buffer, &info, &info, &align,
             WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == STATUS_BUFFER_TOO_SMALL);
     assert(!sample.size && !sample.flags && GST_MINI_OBJECT_REFCOUNT_VALUE(buffer) == 1);
     for (i = 0; i < info.size; i++) assert(data[i] == 0xcc);
@@ -525,7 +582,7 @@ static void test_empty_alias(BOOL resize, BOOL has_pts)
     GST_BUFFER_DURATION(buffer) = 20000;
     sample.data = (UINT_PTR)data;
     sample.max_size = info.size;
-    assert(read_transform_output_video(&sample, buffer, &info, &info, &align,
+    assert(read_video_sample(&sample, buffer, &info, &info, &align,
             WG_TRANSFORM_EDGE_REPLICATION_ALWAYS) == STATUS_UNSUCCESSFUL);
     assert(!sample.size && !sample.flags && GST_MINI_OBJECT_REFCOUNT_VALUE(buffer) == 1);
     assert(GST_BUFFER_PTS(buffer) == (has_pts ? 10000 : GST_CLOCK_TIME_NONE));
@@ -585,6 +642,8 @@ int main(int argc, char **argv)
 
     gst_init(&argc, &argv);
     GST_DEBUG_CATEGORY_INIT(wine, "wine-padding-test", 0, NULL);
+    test_queued_buffer(FALSE);
+    test_queued_buffer(TRUE);
     test_bottom_padding("1449280");
     test_bottom_padding("1839950");
     test_right_padding(GST_VIDEO_FORMAT_BGR);

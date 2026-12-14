@@ -1239,8 +1239,8 @@ static bool edge_replication_enabled(enum wg_transform_edge_replication edge_rep
     }
 }
 
-static NTSTATUS copy_video_buffer(GstBuffer *buffer, GstVideoInfo *src_video_info,
-        GstVideoInfo *dst_video_info, const GstVideoAlignment *align,
+static NTSTATUS copy_video_buffer(GstBuffer *buffer, const GstVideoInfo *src_video_info,
+        const GstVideoInfo *dst_video_info, const GstVideoAlignment *align,
         enum wg_transform_edge_replication edge_replication, struct wg_sample *sample, gsize *total_size)
 {
     NTSTATUS status = STATUS_UNSUCCESSFUL;
@@ -1383,7 +1383,7 @@ static void set_sample_flags_from_buffer(struct wg_sample *sample, GstBuffer *bu
         sample->flags |= WG_SAMPLE_FLAG_DISCONTINUITY;
 }
 
-static bool sample_needs_buffer_copy(struct wg_sample *sample, GstBuffer *buffer, gsize *total_size)
+static bool sample_needs_buffer_copy(struct wg_sample *sample, GstBuffer *buffer)
 {
     GstMapInfo info;
     bool needs_copy;
@@ -1392,16 +1392,16 @@ static bool sample_needs_buffer_copy(struct wg_sample *sample, GstBuffer *buffer
     {
         GST_ERROR("Failed to map buffer %"GST_PTR_FORMAT, buffer);
         sample->size = 0;
-        return STATUS_UNSUCCESSFUL;
+        return true;
     }
     needs_copy = info.data != wg_sample_data(sample);
-    *total_size = sample->size = info.size;
+    sample->size = info.size;
     gst_buffer_unmap(buffer, &info);
 
     return needs_copy;
 }
 
-static void sample_replicate_edges(struct wg_sample *sample, GstVideoInfo *info, const GstVideoAlignment *align)
+static void sample_replicate_edges(struct wg_sample *sample, const GstVideoInfo *info, const GstVideoAlignment *align)
 {
     GstVideoFrame frame;
     GstBuffer *buffer;
@@ -1423,14 +1423,14 @@ static void sample_replicate_edges(struct wg_sample *sample, GstVideoInfo *info,
     gst_buffer_unref(buffer);
 }
 
-static NTSTATUS read_transform_output_video(struct wg_sample *sample, GstBuffer *buffer,
+static NTSTATUS read_transform_output_video(struct wg_sample *sample, GstBuffer *buffer, bool needs_copy,
         const GstVideoInfo *src_video_info, const GstVideoInfo *dst_video_info, const GstVideoAlignment *align,
         enum wg_transform_edge_replication edge_replication)
 {
-    gsize total_size;
+    gsize total_size = sample->size;
     NTSTATUS status;
-    bool needs_copy;
-    if (!(needs_copy = sample_needs_buffer_copy(sample, buffer, &total_size)))
+
+    if (!needs_copy)
     {
         if (!total_size)
             status = STATUS_UNSUCCESSFUL;
@@ -1466,13 +1466,12 @@ static NTSTATUS read_transform_output_video(struct wg_sample *sample, GstBuffer 
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS read_transform_output(struct wg_sample *sample, GstBuffer *buffer)
+static NTSTATUS read_transform_output(struct wg_sample *sample, GstBuffer *buffer, bool needs_copy)
 {
-    gsize total_size;
+    gsize total_size = sample->size;
     NTSTATUS status;
-    bool needs_copy;
 
-    if (!(needs_copy = sample_needs_buffer_copy(sample, buffer, &total_size)))
+    if (!needs_copy)
         status = STATUS_SUCCESS;
     else
         status = copy_buffer(buffer, sample, &total_size);
@@ -1565,7 +1564,7 @@ NTSTATUS wg_transform_read_data(void *args)
     GstBuffer *output_buffer;
     const char *output_mime;
     GstCaps *output_caps;
-    bool discard_data;
+    bool discard_data, needs_copy;
     NTSTATUS status;
 
     if (sample->stride != transform->attrs.output_plane_stride)
@@ -1617,11 +1616,16 @@ NTSTATUS wg_transform_read_data(void *args)
         return STATUS_SUCCESS;
     }
 
+    /* A queued buffer may be using the caller's sample. Preserve that buffer
+     * before overwriting the sample with the current output. */
+    if ((needs_copy = sample_needs_buffer_copy(sample, output_buffer)))
+        wg_allocator_release_sample(transform->allocator, sample, false);
+
     if (!strcmp(output_mime, "video/x-raw"))
-        status = read_transform_output_video(sample, output_buffer,
+        status = read_transform_output_video(sample, output_buffer, needs_copy,
                 &src_video_info, &dst_video_info, &align, transform->attrs.edge_replication);
     else
-        status = read_transform_output(sample, output_buffer);
+        status = read_transform_output(sample, output_buffer, needs_copy);
 
     if ((sample->flags & (WG_SAMPLE_FLAG_PRESERVE_TIMESTAMPS | WG_SAMPLE_FLAG_HAS_PTS)) ==
             (WG_SAMPLE_FLAG_PRESERVE_TIMESTAMPS | WG_SAMPLE_FLAG_HAS_PTS))
@@ -1629,7 +1633,8 @@ NTSTATUS wg_transform_read_data(void *args)
 
     if (status)
     {
-        wg_allocator_release_sample(transform->allocator, sample, false);
+        if (!needs_copy)
+            wg_allocator_release_sample(transform->allocator, sample, false);
         return status;
     }
 
@@ -1657,7 +1662,8 @@ NTSTATUS wg_transform_read_data(void *args)
     }
 
     params->result = S_OK;
-    wg_allocator_release_sample(transform->allocator, sample, discard_data);
+    if (!needs_copy)
+        wg_allocator_release_sample(transform->allocator, sample, discard_data);
     return STATUS_SUCCESS;
 }
 

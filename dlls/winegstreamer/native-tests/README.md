@@ -50,7 +50,7 @@ Those responses must neither reach WG as a complete buffer nor enter the
 cache. These are parser read-thread unit tests, not playback or performance
 tests.
 
-## Video output padding
+## Video output buffers
 
 The `video_padding` target includes the production GStreamer transform code and
 uses real GStreamer video buffers to check padding replication. It requires
@@ -65,3 +65,6 @@ undersized destinations and incomplete source frames. The checks run the real
 copy, mapping and padding helpers rather than replacing GStreamer providers.
 Exact-sized aliased buffers with left padding exercise writable wrapping without
 copying the same planes again. Incompatible formats and dimensions still fail.
+The allocator test queues two pictures with the caller's sample backing the
+second one. It verifies both pictures when the first buffer is writable and
+when the decoder retains a reference to it.
