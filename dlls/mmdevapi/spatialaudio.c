@@ -245,7 +245,12 @@ static void mix_static_object(SpatialAudioStreamImpl *stream, SpatialAudioObject
     }
     out = stream->buf + stream->static_object_map[object->static_idx];
     for(i = 0; i < frames; ++i){
-        *out += *in;
+        UINT32 bits;
+
+        /* Check the exponent without doing arithmetic on signalling NaNs. */
+        memcpy(&bits, in, sizeof(bits));
+        if ((bits & 0x7f800000u) != 0x7f800000u)
+            *out += *in;
         ++in;
         out += stream->stream_fmtex.Format.nChannels;
     }

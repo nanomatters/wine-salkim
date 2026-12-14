@@ -350,6 +350,51 @@ static void channel_order(void)
     check_channel_order(sparse, ARRAY_SIZE(sparse), SPEAKER_BACK_RIGHT | SPEAKER_BACK_CENTER | SPEAKER_SIDE_LEFT);
 }
 
+static void nonfinite_samples(void)
+{
+    /* Quiet NaN, signalling NaN and both infinities. */
+    static const UINT32 invalid[] = {0x7fe3d070, 0x7fa3d070, 0x7f800000, 0xff800000};
+    const UINT32 count = ARRAY_SIZE(invalid);
+    SpatialAudioImpl client;
+    SpatialAudioStreamImpl stream;
+    ISpatialAudioObjectRenderStream *iface = &stream.ISpatialAudioObjectRenderStream_iface;
+    ISpatialAudioObject *object;
+    UINT32 dynamic, frames, bytes;
+    unsigned int i;
+    BYTE *data;
+
+    init_client(&client);
+    init_stream(&stream, &client);
+    stream.params.EventHandle = (HANDLE)0x5678;
+    stream.params.ObjectFormat = &client.object_fmtex.Format;
+    render_channels = 2;
+    assert(activate_stream(&stream) == S_OK);
+    assert(SAORS_BeginUpdatingAudioObjects(iface, &dynamic, &frames) == S_OK);
+
+    /* End the first object with a block of invalid samples followed by valid ones. */
+    assert(SAORS_ActivateSpatialAudioObject(iface, AudioObjectType_FrontLeft, &object) == S_OK);
+    assert(ISpatialAudioObject_GetBuffer(object, &data, &bytes) == S_OK);
+    assert(frames > 2 * count && bytes == frames * sizeof(float));
+    memcpy(data, invalid, sizeof(invalid));
+    for (i = count; i < frames; ++i) ((float *)data)[i] = 0.5f;
+    assert(ISpatialAudioObject_SetEndOfStream(object, 2 * count) == S_OK);
+    assert(ISpatialAudioObject_Release(object) == 0);
+
+    /* Invalid samples in the replacement must preserve the previous contribution. */
+    assert(SAORS_ActivateSpatialAudioObject(iface, AudioObjectType_FrontLeft, &object) == S_OK);
+    assert(ISpatialAudioObject_GetBuffer(object, &data, &bytes) == S_OK);
+    for (i = 0; i < frames; ++i) ((float *)data)[i] = -0.25f;
+    memcpy(data + sizeof(invalid), invalid, sizeof(invalid));
+    assert(SAORS_EndUpdatingAudioObjects(iface) == S_OK);
+    for (i = 0; i < frames; ++i)
+    {
+        assert(render_buffer[2 * i] == (i >= count && i < 2 * count ? 0.5f : -0.25f));
+        assert(render_buffer[2 * i + 1] == 0.0f);
+    }
+    assert(ISpatialAudioObject_Release(object) == 0);
+    test_delete_cs(&stream.lock);
+}
+
 static void object_oom(void)
 {
     SpatialAudioImpl client;
@@ -601,6 +646,7 @@ int main(int argc, char **argv)
         {"endpoint_failure", endpoint_failure}, {"end_failure", end_failure},
         {"zero_frames", zero_frames}, {"constructor_oom", constructor_oom},
         {"null_pointers", null_pointers}, {"channel_order", channel_order},
+        {"nonfinite_samples", nonfinite_samples},
     };
     struct rlimit no_core = {0, 0};
     unsigned int i, failures = 0, run = 0;
