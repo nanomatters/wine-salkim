@@ -139,6 +139,7 @@ struct source
 struct edid_monitor_info
 {
     unsigned int flags;
+    unsigned int width_mm, height_mm;
     /* MONITOR_INFO_HAS_MONITOR_ID */
     unsigned short manufacturer, product_code;
     char monitor_id_string[8];
@@ -471,6 +472,39 @@ static void monitor_release( struct monitor *monitor )
 
 C_ASSERT(sizeof(DEVMODEW) - offsetof(DEVMODEW, dmFields) == 0x94);
 
+static void get_edid_image_size( struct edid_monitor_info *info, const unsigned char *edid )
+{
+    static const unsigned char header[] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
+    const unsigned char *timing = edid + 54;
+    unsigned char checksum = 0;
+    unsigned int i;
+
+    if (memcmp( edid, header, sizeof(header) ) || edid[18] != 1) return;
+    for (i = 0; i < 128; i++) checksum += edid[i];
+    if (checksum) return;
+
+    /* Detailed timings specify the image size in millimetres. */
+    for (i = 0; i < 4; i++, timing += 18)
+    {
+        unsigned int width, height;
+
+        if (!timing[0] && !timing[1]) continue;
+        width = timing[12] | ((timing[14] & 0xf0) << 4);
+        height = timing[13] | ((timing[14] & 0x0f) << 8);
+        if (!width || !height) continue;
+        info->width_mm = width;
+        info->height_mm = height;
+        return;
+    }
+
+    /* A single nonzero size byte describes an aspect ratio in EDID 1.4. */
+    if (edid[21] && edid[22])
+    {
+        info->width_mm = edid[21] * 10;
+        info->height_mm = edid[22] * 10;
+    }
+}
+
 static void get_monitor_info_from_edid( struct edid_monitor_info *info, const unsigned char *edid, unsigned int edid_len )
 {
     unsigned int i, j;
@@ -479,7 +513,10 @@ static void get_monitor_info_from_edid( struct edid_monitor_info *info, const un
     const char *s;
 
     info->flags = 0;
+    info->width_mm = info->height_mm = 0;
     if (!edid || edid_len < 128) return;
+
+    get_edid_image_size( info, edid );
 
     w = (edid[8] << 8) | edid[9]; /* Manufacturer ID, big endian. */
     for (i = 0; i < 3; ++i)
@@ -3893,13 +3930,51 @@ struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UIN
     return rects;
 }
 
+static BOOL get_physical_monitor_dpi( const struct monitor *monitor, UINT *x, UINT *y )
+{
+    const struct edid_monitor_info *info = &monitor->edid_info;
+    UINT width_mm = info->width_mm, height_mm = info->height_mm;
+    const DEVMODEW *mode;
+
+    if (!monitor->source || !width_mm || !height_mm) return FALSE;
+    mode = &monitor->source->physical;
+    if (!mode->dmPelsWidth || !mode->dmPelsHeight) return FALSE;
+
+    /* The host mode is already rotated, while the EDID describes the panel. */
+    if ((mode->dmPelsWidth > mode->dmPelsHeight && width_mm < height_mm) ||
+        (mode->dmPelsWidth < mode->dmPelsHeight && width_mm > height_mm))
+    {
+        width_mm = info->height_mm;
+        height_mm = info->width_mm;
+    }
+
+    *x = muldiv( mode->dmPelsWidth, 254, width_mm * 10 );
+    *y = muldiv( mode->dmPelsHeight, 254, height_mm * 10 );
+    return TRUE;
+}
+
 static void get_monitor_dpi( HMONITOR handle, UINT type, UINT *x, UINT *y )
 {
+    UINT dpi = get_thread_dpi(), dpi_x, dpi_y;
     struct monitor *monitor;
-    UINT dpi_x, dpi_y;
 
+    if (dpi && type == MDT_EFFECTIVE_DPI)
+    {
+        *x = *y = dpi;
+        return;
+    }
     if (!lock_display_devices( FALSE )) return;
-    if ((monitor = get_monitor_from_handle( handle )))
+    monitor = get_monitor_from_handle( handle );
+    /* Without viewing distance information, use raw DPI for angular DPI too. */
+    if (monitor && type != MDT_EFFECTIVE_DPI && get_physical_monitor_dpi( monitor, &dpi_x, &dpi_y ))
+    {
+        UINT effective = monitor->source->dpi ? monitor->source->dpi : system_dpi;
+
+        *x = dpi ? muldiv( dpi_x, dpi, effective ) : dpi_x;
+        *y = dpi ? muldiv( dpi_y, dpi, effective ) : dpi_y;
+    }
+    else if (dpi) *x = *y = dpi;
+    else if (monitor)
     {
         monitor_get_dpi( monitor, type, &dpi_x, &dpi_y );
         *x = round_fractional_dpi( dpi_x );
@@ -5713,12 +5788,7 @@ BOOL WINAPI NtUserGetDpiForMonitor( HMONITOR monitor, UINT type, UINT *x, UINT *
         RtlSetLastWin32Error( ERROR_INVALID_ADDRESS );
         return FALSE;
     }
-    switch (NTUSER_DPI_CONTEXT_GET_AWARENESS( get_thread_dpi_awareness_context() ))
-    {
-    case DPI_AWARENESS_UNAWARE:      *x = *y = USER_DEFAULT_SCREEN_DPI; break;
-    case DPI_AWARENESS_SYSTEM_AWARE: *x = *y = system_dpi; break;
-    default:                         get_monitor_dpi( monitor, type, x, y ); break;
-    }
+    get_monitor_dpi( monitor, type, x, y );
     return TRUE;
 }
 
