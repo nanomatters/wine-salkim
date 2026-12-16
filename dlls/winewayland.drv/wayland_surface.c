@@ -32,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <errno.h>
 
 #include "ntstatus.h"
@@ -5079,6 +5080,7 @@ static struct wl_buffer *wayland_hwnd_dmabuf_create_shm_wl_buffer(
 {
     struct wl_shm_pool *pool;
     struct wl_buffer *wl_buffer;
+    struct stat st;
     uint32_t format;
     UINT64 size;
 
@@ -5087,6 +5089,9 @@ static struct wl_buffer *wayland_hwnd_dmabuf_create_shm_wl_buffer(
     if (!desc->stride || desc->height > (UINT_MAX - desc->offset) / desc->stride) return NULL;
     size = desc->offset + (UINT64)desc->stride * desc->height;
     if (!size || size > INT_MAX) return NULL;
+
+    /* A pool larger than the producer's file can disconnect the host. */
+    if (fstat(fd, &st) < 0 || st.st_size < (off_t)size) return NULL;
 
     if (!(pool = wl_shm_create_pool(process_wayland.wl_shm, fd, (int)size)))
         return NULL;

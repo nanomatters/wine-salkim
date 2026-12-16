@@ -15,7 +15,7 @@ def main():
     out = args.build_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     source = (here.parent / "wayland_surface.c").read_text()
-    start = source.index("struct dmabuf_import\n")
+    start = source.index("static BOOL wayland_hwnd_shm_format_from_fourcc(")
     function = source.index("static struct wl_buffer *wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(", start)
     end = source.index("\n}\n", function) + 3
     (out / "import.inc").write_text(source[start:end])

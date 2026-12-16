@@ -1,9 +1,12 @@
-/* Exercise both linux-dmabuf import replies without a DRM device. */
+/* Exercise SHM and linux-dmabuf imports without a DRM device. */
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,10 +20,12 @@ static struct
 {
     struct wl_display *wl_display;
     struct wl_event_queue *wl_event_queue;
+    struct wl_shm *wl_shm;
     struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf_v1;
 } process_wayland;
 
 struct wayland_hwnd_dmabuf_surface { HWND hwnd; };
+static BOOL wayland_shm_supports_fourcc(uint32_t fourcc) { return FALSE; }
 #undef WARN
 #define WARN(...) ((void)0)
 #include "import.inc"
@@ -97,6 +102,7 @@ static void serve(int fd)
     struct wl_client *client;
 
     assert((server = wl_display_create()));
+    assert(!wl_display_init_shm(server));
     assert(wl_global_create(server, &zwp_linux_dmabuf_v1_interface, version, NULL, bind_dmabuf));
     assert((client = wl_client_create(server, fd)));
     wl_client_add_destroy_listener(client, &disconnected);
@@ -109,6 +115,27 @@ static void global(void *data, struct wl_registry *registry, unsigned int name, 
 {
     if (!strcmp(type, zwp_linux_dmabuf_v1_interface.name))
         process_wayland.zwp_linux_dmabuf_v1 = wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, ver);
+    else if (!strcmp(type, wl_shm_interface.name))
+        process_wayland.wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+}
+
+static void test_shm_import(struct wayland_hwnd_dmabuf_surface *surface)
+{
+    hwnd_dmabuf_frame_desc_t desc = { .width = 2, .height = 2, .stride = 8, .offset = 16,
+        .fourcc = HWND_DMABUF_SHM_FORMAT_XRGB8888, .flags = HWND_DMABUF_FLAG_SHM };
+    struct wl_buffer *buffer;
+    int fd = memfd_create("shm-import", MFD_CLOEXEC);
+
+    /* The second slot must fit in full, including its offset into the file. */
+    assert(fd >= 0 && !ftruncate(fd, 31));
+    assert(!wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, &desc, fd));
+    assert(!ftruncate(fd, 32));
+    assert((buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, &desc, fd)));
+    wl_buffer_destroy(buffer);
+    desc.offset = 0;
+    assert((buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, &desc, fd)));
+    wl_buffer_destroy(buffer);
+    close(fd);
 }
 
 static void test_import(void)
@@ -138,6 +165,9 @@ static void test_import(void)
     registry = wl_display_get_registry(process_wayland.wl_display);
     wl_registry_add_listener(registry, &listener, NULL);
     assert(wl_display_roundtrip(process_wayland.wl_display) >= 0 && process_wayland.zwp_linux_dmabuf_v1);
+    assert(process_wayland.wl_shm);
+    test_shm_import(&surface);
+    wl_shm_destroy(process_wayland.wl_shm);
     assert((fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0);
 
     /* A missing fd is a cache miss. Only a negative reply is an import failure. */
