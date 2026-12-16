@@ -3893,16 +3893,19 @@ struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UIN
     return rects;
 }
 
-static UINT get_monitor_dpi( HMONITOR handle, UINT type, UINT *x, UINT *y )
+static void get_monitor_dpi( HMONITOR handle, UINT type, UINT *x, UINT *y )
 {
     struct monitor *monitor;
-    UINT dpi = system_dpi;
+    UINT dpi_x, dpi_y;
 
-    if (!lock_display_devices( FALSE )) return 0;
-    if ((monitor = get_monitor_from_handle( handle ))) dpi = monitor_get_dpi( monitor, type, x, y );
+    if (!lock_display_devices( FALSE )) return;
+    if ((monitor = get_monitor_from_handle( handle )))
+    {
+        monitor_get_dpi( monitor, type, &dpi_x, &dpi_y );
+        *x = round_fractional_dpi( dpi_x );
+        *y = round_fractional_dpi( dpi_y );
+    }
     unlock_display_devices();
-
-    return dpi;
 }
 
 /**********************************************************************
