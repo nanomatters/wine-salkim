@@ -146,6 +146,17 @@ failed:
 }
 
 
+/* Escape from Tarkov's UnityPlayer reuses loader stack space for an uninitialized
+ * SRW lock. Clear a separate frame the size of the former DLL path buffer. */
+static void DECLSPEC_NOINLINE clear_loader_stack(void)
+{
+    WCHAR buffer[MAX_PATH];
+
+    memset( buffer, 0, sizeof(buffer) );
+    __asm__ __volatile__( "" : : "m" (buffer) : "memory" ); /* keep the memset */
+}
+
+
 /******************************************************************
  *      load_library
  */
@@ -182,6 +193,7 @@ static HMODULE load_library( const UNICODE_STRING *libname, DWORD flags )
                 SetLastError( ERROR_DLL_NOT_FOUND );
         }
     }
+    if (module) clear_loader_stack();
     return module;
 }
 
