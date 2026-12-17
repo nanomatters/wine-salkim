@@ -420,6 +420,7 @@ static BOOL stroke_and_fill_path( dibdrv_physdev *dev, BOOL stroke, BOOL fill )
     if (!(path = get_gdi_flat_path( dc, fill ? &interior : NULL ))) return FALSE;
     if (!(total = get_gdi_path_data( path, &points, &types ))) goto done;
 
+    if (dev->window_surface) window_surface_lock_bits( dev->window_surface );
     if (stroke && dev->pen_uses_region) outline = NtGdiCreateRectRgn( 0, 0, 0, 0 );
 
     /* if not using a region, paint the interior first so the outline can overlap it */
@@ -465,6 +466,7 @@ static BOOL stroke_and_fill_path( dibdrv_physdev *dev, BOOL stroke, BOOL fill )
         if (ret) ret = pen_region( dev, outline );
         NtGdiDeleteObjectApp( outline );
     }
+    if (dev->window_surface) window_surface_unlock( dev->window_surface );
 
 done:
     free_gdi_path( path );

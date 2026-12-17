@@ -525,7 +525,7 @@ static inline void lock_surface( struct windrv_physdev *dev )
 
     if (!dev->lock_count++)
     {
-        window_surface_lock( surface );
+        window_surface_lock_bits( surface );
         if (IsRectEmpty( dev->dibdrv->bounds ) || !surface->draw_start_ticks)
             surface->draw_start_ticks = NtGetTickCount();
     }
@@ -548,14 +548,14 @@ static inline void lock_surfaces( struct windrv_physdev *dst_dev, struct windrv_
     /* Order by backing surface, since different DCs may use the same surface. */
     if (src_dev && (UINT_PTR)src_dev->surface < (UINT_PTR)dst_dev->surface)
     {
-        if (!src_dev->lock_count++) window_surface_lock( src_dev->surface );
+        if (!src_dev->lock_count++) window_surface_lock_bits( src_dev->surface );
         lock_surface( dst_dev );
     }
     else
     {
         lock_surface( dst_dev );
         if (src_dev && !src_dev->lock_count++ && dst_dev->surface != src_dev->surface)
-            window_surface_lock( src_dev->surface );
+            window_surface_lock_bits( src_dev->surface );
     }
 }
 

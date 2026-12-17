@@ -85,6 +85,7 @@ struct foreign_gdi_surface
     unsigned int frame_seq;
     unsigned int ring_generation;
     int width, height, stride, size;
+    void *pending_clear;
     BOOL lost, slots_created, linked;
     struct foreign_gdi_slot slots[FOREIGN_GDI_RING_SIZE];
 };
@@ -454,6 +455,18 @@ static const struct window_surface_funcs foreign_gdi_surface_funcs =
     foreign_gdi_surface_flush,
     foreign_gdi_surface_destroy
 };
+
+/* Called with the surface locked, before accessing pixels through a DC or directly. */
+static void init_foreign_gdi_bits( struct window_surface *surface )
+{
+    struct foreign_gdi_surface *foreign;
+
+    if (surface->funcs != &foreign_gdi_surface_funcs) return;
+    foreign = foreign_gdi_surface_from_window_surface( surface );
+    if (!foreign->pending_clear) return;
+    memset( foreign->pending_clear, 0xff, foreign->size );
+    foreign->pending_clear = NULL;
+}
 
 static struct foreign_gdi_surface *foreign_gdi_surface_create( HWND hwnd, int width, int height )
 {
@@ -1056,6 +1069,7 @@ W32KAPI struct window_surface *window_surface_create( UINT size, const struct wi
                                                       const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
 {
     struct window_surface *surface;
+    void *bits = NULL;
 
     if (!(surface = calloc( 1, size ))) return NULL;
     surface->funcs = funcs;
@@ -1067,7 +1081,7 @@ W32KAPI struct window_surface *window_surface_create( UINT size, const struct wi
     surface->alpha_mask = 0;
     reset_bounds( &surface->bounds );
 
-    if (!bitmap) bitmap = NtGdiCreateDIBSection( 0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, NULL );
+    if (!bitmap) bitmap = NtGdiCreateDIBSection( 0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, &bits );
     if (!(surface->color_bitmap = bitmap))
     {
         free( surface );
@@ -1076,7 +1090,12 @@ W32KAPI struct window_surface *window_surface_create( UINT size, const struct wi
 
     pthread_mutex_init( &surface->mutex, NULL );
 
-    memset( window_surface_get_color( surface, info ), 0xff, info->bmiHeader.biSizeImage );
+    /* GetDC(NULL) is often used only to query display properties. Leave the
+     * pages of a foreign surface untouched until GDI needs its pixels. */
+    if (funcs == &foreign_gdi_surface_funcs && bits)
+        foreign_gdi_surface_from_window_surface( surface )->pending_clear = bits;
+    else
+        memset( window_surface_get_color( surface, info ), 0xff, info->bmiHeader.biSizeImage );
 
     TRACE( "created surface %p for hwnd %p rect %s\n", surface, hwnd, wine_dbgstr_rect( &surface->rect ) );
     return surface;
@@ -1125,6 +1144,12 @@ W32KAPI void window_surface_lock( struct window_surface *surface )
     pthread_mutex_lock( &surface->mutex );
 }
 
+void window_surface_lock_bits( struct window_surface *surface )
+{
+    window_surface_lock( surface );
+    init_foreign_gdi_bits( surface );
+}
+
 W32KAPI void window_surface_unlock( struct window_surface *surface )
 {
     if (surface == &dummy_surface) return;
@@ -1151,6 +1176,7 @@ void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info
     get_image_from_bitmap( bmp, info, &gdi_bits, &coords );
     GDI_ReleaseObj( surface->color_bitmap );
 
+    init_foreign_gdi_bits( surface );
     return gdi_bits.ptr;
 }
 
