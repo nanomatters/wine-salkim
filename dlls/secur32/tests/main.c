@@ -310,16 +310,14 @@ cleanup:
 
 START_TEST(main)
 {
+    test_samss();
     InitFunctionPtrs();
     if(pInitSecurityInterfaceA)
         testInitSecurityInterface();
     if(pFreeContextBuffer)
     {
         if(pEnumerateSecurityPackagesA)
-        {
             testEnumerateSecurityPackages();
-            test_samss();
-        }
         if(pQuerySecurityPackageInfoA)
         {
             testQuerySecurityPackageInfo();
