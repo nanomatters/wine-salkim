@@ -1522,7 +1522,6 @@ static void free_driver_object( void *obj )
 {
     struct wine_driver *driver = obj;
     RtlFreeUnicodeString( &driver->driver_obj.DriverName );
-    RtlFreeUnicodeString( &driver->driver_obj.DriverExtension->ServiceKeyName );
     free_kernel_object( driver );
 }
 
@@ -1544,6 +1543,8 @@ POBJECT_TYPE IoDriverObjectType = &driver_type;
 NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
 {
     struct wine_driver *driver;
+    const WCHAR *driver_name, *key_name;
+    UNICODE_STRING registry_path;
     NTSTATUS status;
     unsigned int i;
 
@@ -1562,11 +1563,17 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
     driver->driver_obj.DriverInit      = init;
     driver->driver_obj.DriverExtension = &driver->driver_extension;
     driver->driver_extension.DriverObject   = &driver->driver_obj;
-    if (!build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->driver_extension.ServiceKeyName ))
+    driver_name = driver->driver_obj.DriverName.Buffer;
+    if (!build_driver_keypath( driver_name, &registry_path ))
     {
         free_driver_object( driver );
         return STATUS_NO_MEMORY;
     }
+
+    /* ServiceKeyName shares the driver's copy of DriverName. */
+    key_name = wcsrchr( driver_name, '\\' );
+    RtlInitUnicodeString( &driver->driver_extension.ServiceKeyName, key_name ? key_name + 1 : driver_name );
+
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         driver->driver_obj.MajorFunction[i] = unhandled_irp;
     list_init( &driver->root_pnp_devices );
@@ -1576,7 +1583,8 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
         ERR( "failed to insert driver %s in tree\n", debugstr_us(name) );
     LeaveCriticalSection( &drivers_cs );
 
-    status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->driver_extension.ServiceKeyName );
+    status = driver->driver_obj.DriverInit( &driver->driver_obj, &registry_path );
+    RtlFreeUnicodeString( &registry_path );
     if (status)
     {
         IoDeleteDriver( &driver->driver_obj );
@@ -4644,15 +4652,11 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
 /* call the driver init entry point */
 static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING *keyname )
 {
+    const WCHAR *driver_name = driver_object->DriverExtension->ServiceKeyName.Buffer;
     unsigned int i;
     NTSTATUS status;
     const IMAGE_NT_HEADERS *nt;
-    const WCHAR *driver_name;
     HMODULE module;
-
-    /* Retrieve driver name from the keyname */
-    driver_name = wcsrchr( keyname->Buffer, '\\' );
-    driver_name++;
 
     module = load_driver( driver_name, keyname );
     if (!module)

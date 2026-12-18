@@ -3680,11 +3680,22 @@ static NTSTATUS WINAPI driver_Close(DEVICE_OBJECT *device, IRP *irp)
     return STATUS_SUCCESS;
 }
 
+static void check_service_key_name(DRIVER_OBJECT *driver)
+{
+    const UNICODE_STRING *name = &driver->DriverExtension->ServiceKeyName;
+    UNICODE_STRING expected;
+
+    RtlInitUnicodeString(&expected, L"WineTestDriver");
+    ok(name->Buffer && RtlEqualUnicodeString(name, &expected, TRUE),
+            "Unexpected service key name %.*ls.\n", (int)(name->Length / sizeof(WCHAR)), name->Buffer);
+}
+
 static VOID WINAPI driver_Unload(DRIVER_OBJECT *driver)
 {
     UNICODE_STRING linkW;
 
     DbgPrint("unloading driver\n");
+    check_service_key_name(driver);
 
     IoFreeWorkItem(work_item);
     work_item = NULL;
@@ -3711,6 +3722,7 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, PUNICODE_STRING registry)
 
     RtlInitUnicodeString(&nameW, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WineTestDriver");
     ok(registry && RtlEqualUnicodeString(registry, &nameW, TRUE), "Unexpected driver registry path.\n");
+    check_service_key_name(driver);
 
     driver_obj = driver;
 
