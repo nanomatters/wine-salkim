@@ -2647,8 +2647,8 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
         if (!size.cx || (size.cx < 800 && !enable_lowres) || size.cx > max_size.cx) continue;
         if (!size.cy || (size.cy < 600 && !enable_lowres) || size.cy > max_size.cy) continue;
         /* Don't report modes larger than the requested FSR single mode or custom size */
-        if (fsr_custom_size.cx && default_sizes[i].cx > fsr_custom_size.cx) continue;
-        if (fsr_custom_size.cy && default_sizes[i].cy > fsr_custom_size.cy) continue;
+        if (fsr_custom_size.cx && size.cx > fsr_custom_size.cx) continue;
+        if (fsr_custom_size.cy && size.cy > fsr_custom_size.cy) continue;
         count += add_screen_size( sizes, count, size );
     }
 
