@@ -46,6 +46,8 @@
 #include "ddk/hidclass.h"
 #include "ddk/hidsdi.h"
 #include "ddk/hidpi.h"
+#include "ddk/wdm.h"
+#include "wine/exception.h"
 #include "wine/test.h"
 #include "wine/mssign.h"
 
@@ -3392,6 +3394,78 @@ static void test_pnp_tree_driver(struct testsign_context *ctx)
     SetCurrentDirectoryA(cwd);
 }
 
+static unsigned int unwind_count;
+
+static void CALLBACK count_unwind(BOOL normal)
+{
+    if (!normal) ++unwind_count;
+}
+
+static void DECLSPEC_NOINLINE read_noaccess_page(void *page)
+{
+    __TRY
+    {
+        (void)*(volatile BYTE *)page;
+    }
+    __FINALLY(count_unwind)
+}
+
+static LONG CALLBACK filter_page_read(EXCEPTION_POINTERS *ptrs, void *page)
+{
+    const EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
+
+    if (record->ExceptionCode != STATUS_ACCESS_VIOLATION || record->NumberParameters != 2
+            || record->ExceptionInformation[0] != EXCEPTION_READ_FAULT
+            || (void *)record->ExceptionInformation[1] != page)
+        return EXCEPTION_CONTINUE_SEARCH;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static NTSTATUS WINAPI init_with_page_fault(DRIVER_OBJECT *driver, UNICODE_STRING *key)
+{
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    void *page;
+
+    page = VirtualAlloc(NULL, 1, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    ok(!!page, "VirtualAlloc failed, error %lu.\n", GetLastError());
+    if (!page) return STATUS_NO_MEMORY;
+    __TRY
+    {
+        read_noaccess_page(page);
+    }
+    __EXCEPT_CTX(filter_page_read, page)
+    {
+        status = GetExceptionCode();
+    }
+    __ENDTRY
+    VirtualFree(page, 0, MEM_RELEASE);
+    return status;
+}
+
+static void test_driver_init_exception(void)
+{
+    NTSTATUS (WINAPI *pIoCreateDriver)(UNICODE_STRING *, PDRIVER_INITIALIZE);
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Driver\\WineTestInitException");
+    NTSTATUS status;
+    HMODULE module;
+
+    /* Only Wine supports calling IoCreateDriver from user space. */
+    if (!winetest_platform_is_wine) return;
+    module = LoadLibraryW(L"ntoskrnl.exe");
+    ok(!!module, "Failed to load ntoskrnl.exe, error %lu.\n", GetLastError());
+    if (!module) return;
+    pIoCreateDriver = (void *)GetProcAddress(module, "IoCreateDriver");
+    ok(!!pIoCreateDriver, "IoCreateDriver is missing.\n");
+    if (pIoCreateDriver)
+    {
+        unwind_count = 0;
+        status = pIoCreateDriver(&name, init_with_page_fault);
+        ok(status == STATUS_ACCESS_VIOLATION, "Unexpected initialization status %#lx.\n", status);
+        ok(unwind_count == 1, "Got %u abnormal terminations.\n", unwind_count);
+    }
+    FreeLibrary(module);
+}
+
 START_TEST(ntoskrnl)
 {
     WCHAR filename[MAX_PATH], filename2[MAX_PATH], filename3[MAX_PATH], info_filename[MAX_PATH];
@@ -3407,6 +3481,8 @@ START_TEST(ntoskrnl)
                                                                  "SetFileCompletionNotificationModes");
     pDevCreateObjectQuery = (void *)GetProcAddress(cfgmgr32, "DevCreateObjectQuery");
     pDevCloseObjectQuery = (void *)GetProcAddress(cfgmgr32, "DevCloseObjectQuery");
+
+    test_driver_init_exception();
 
     if (IsWow64Process(GetCurrentProcess(), &is_wow64) && is_wow64)
     {
