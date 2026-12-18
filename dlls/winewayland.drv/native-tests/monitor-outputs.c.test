@@ -1238,6 +1238,29 @@ static void accept_configure(int width, int height, unsigned int serial)
     assert(!window.updating_output);
 }
 
+static void test_fullscreen_bars(void)
+{
+    const RECT clients[] = {{240, 0, 1680, 1080}, {0, 140, 1920, 940}};
+    unsigned int i;
+
+    for (i = 0; i < sizeof(clients) / sizeof(clients[0]); ++i)
+    {
+        setup_configure_sequence();
+        window.application_fullscreen = FALSE;
+        window.rects.window = window.rects.client = clients[i];
+        reconfigure_accepted_contents();
+        assert(surface.window.preserve_fullscreen_size);
+        accept_configure(1920, 1080, 2);
+        dispatch();
+        assert(!position_changes && !size_changes);
+        assert(EqualRect(&surface.window.rect, &outputs[0].rect));
+        assert(EqualRect(&surface.window.shm_source, &outputs[0].rect));
+        assert(EqualRect(&surface.window.client_rect, &clients[i]));
+        assert(EqualRect(&surface.window.window_rect, &clients[i]));
+        cleanup();
+    }
+}
+
 static void test_backdrop_stacking(void)
 {
     init();
@@ -2346,6 +2369,7 @@ int main(void)
     test_layout_refresh_and_removal();
     test_requested_output_does_not_follow_observation();
     test_real_configure_output_guard();
+    test_fullscreen_bars();
     test_fractional_fullscreen_configure();
     test_configure_membership_order();
     test_rejected_layout_does_not_change_placement();

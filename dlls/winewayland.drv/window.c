@@ -411,11 +411,28 @@ static BOOL wayland_win_data_has_fixed_output(const struct wayland_win_data *dat
     return FALSE;
 }
 
+/* win32u expands the visible rect to the whole output and centers the
+ * scaled client inside it. Keep both rectangles through fullscreen configures. */
+static BOOL wayland_win_data_has_fullscreen_bars(const struct wayland_win_data *data)
+{
+    const struct window_rects *rects = &data->rects;
+    RECT intersection;
+
+    return data->is_fullscreen && !data->application_fullscreen &&
+           !data->virtual_desktop && !data->has_present_rect &&
+           !(data->style & (WS_CAPTION | WS_THICKFRAME)) &&
+           (!data->client_surface || list_empty(&data->client_surface->fullscreen_requests)) &&
+           EqualRect(&rects->window, &rects->client) && !EqualRect(&rects->visible, &rects->client) &&
+           intersect_rect(&intersection, &rects->visible, &rects->client) &&
+           EqualRect(&intersection, &rects->client);
+}
+
 BOOL wayland_win_data_get_fullscreen_rect(const struct wayland_win_data *data,
                                           BOOL active, RECT *rect)
 {
     struct wayland_surface *surface = data->wayland_surface;
 
+    if (wayland_win_data_has_fullscreen_bars(data)) return FALSE;
     if (!wayland_win_data_get_requested_fullscreen_rect(data, active, rect))
     {
         if (!data->is_fullscreen || (!data->has_present_rect &&
@@ -435,7 +452,7 @@ static BOOL wayland_win_data_has_fixed_fullscreen_size(const struct wayland_win_
 {
     RECT rect;
 
-    return data->virtual_desktop || data->has_present_rect ||
+    return data->virtual_desktop || data->has_present_rect || wayland_win_data_has_fullscreen_bars(data) ||
            (data->client_surface &&
             wayland_client_surface_get_fullscreen_rect(data->client_surface, active, &rect));
 }
@@ -525,7 +542,7 @@ static BOOL wayland_win_data_retargets_fullscreen(const struct wayland_win_data 
 BOOL wayland_win_data_covers_virtual_screen(const struct wayland_win_data *data)
 {
     RECT intersection, virtual_screen = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
-    RECT rect = data->rects.client;
+    RECT rect = wayland_win_data_has_fullscreen_bars(data) ? data->rects.visible : data->rects.client;
 
     if (!data->virtual_desktop)
         wayland_win_data_get_presentation_rect(data, TRUE, &rect);
@@ -2400,11 +2417,13 @@ static void wayland_window_update_output(HWND hwnd)
         wayland_surface_get_output(surface) == surface->presentation_output->wl_output &&
         wayland_output_get_layout_rect(surface->presentation_output->wl_output, &target))
     {
+        const RECT *origin = wayland_win_data_has_fullscreen_bars(data) ?
+                             &data->rects.visible : &data->rects.client;
+
         /* A fullscreen configure identifies its origin. Windowed placement
          * cannot be inferred from output membership and remains unchanged. */
         rect = data->rects.window;
-        OffsetRect(&rect, target.left - data->rects.client.left,
-                    target.top - data->rects.client.top);
+        OffsetRect(&rect, target.left - origin->left, target.top - origin->top);
         reposition = !EqualRect(&rect, &data->rects.window);
     }
     if (reposition)
