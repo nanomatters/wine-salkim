@@ -3752,6 +3752,7 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, PUNICODE_STRING registry)
 
     DbgPrint("loading driver\n");
 
+    ok(driver->Type == IO_TYPE_DRIVER, "Unexpected driver object type %d.\n", driver->Type);
     RtlInitUnicodeString(&nameW, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WineTestDriver");
     ok(registry && RtlEqualUnicodeString(registry, &nameW, TRUE), "Unexpected driver registry path.\n");
     check_service_key_name(driver);

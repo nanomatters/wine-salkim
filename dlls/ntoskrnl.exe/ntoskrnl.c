@@ -1559,6 +1559,7 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
         return status;
     }
 
+    driver->driver_obj.Type            = IO_TYPE_DRIVER;
     driver->driver_obj.Size            = sizeof(driver->driver_obj);
     driver->driver_obj.DriverInit      = init;
     driver->driver_obj.DriverExtension = &driver->driver_extension;
