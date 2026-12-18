@@ -2697,7 +2697,6 @@ static void *create_thread_object( HANDLE handle )
 
     thread->header.Type = 6;
     thread->header.WaitListHead.Blink = INVALID_HANDLE_VALUE; /* mark as kernel object */
-    thread->user_affinity = 0;
 
     if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ))
     {
@@ -2959,25 +2958,32 @@ VOID WINAPI KeSetSystemAffinityThread(KAFFINITY affinity)
 
 KAFFINITY WINAPI KeSetSystemAffinityThreadEx(KAFFINITY affinity)
 {
-    DWORD_PTR system_affinity = KeQueryActiveProcessors();
+    GROUP_AFFINITY group = {affinity & KeQueryActiveProcessors()}, previous;
+
+    KeSetSystemGroupAffinityThread(&group, &previous);
+    return previous.Mask;
+}
+
+/***********************************************************************
+ *           KeSetSystemGroupAffinityThread   (NTOSKRNL.EXE.@)
+ */
+void WINAPI KeSetSystemGroupAffinityThread(GROUP_AFFINITY *affinity, GROUP_AFFINITY *previous)
+{
     PKTHREAD thread = KeGetCurrentThread();
-    GROUP_AFFINITY old, new;
+    GROUP_AFFINITY old, result = {0};
 
-    TRACE("affinity %#Ix.\n", affinity);
+    TRACE("group %u, mask %#Ix, previous %p.\n", affinity->Group, affinity->Mask, previous);
 
-    affinity &= system_affinity;
+    if (thread && affinity->Mask &&
+        !NtQueryInformationThread(GetCurrentThread(), ThreadGroupInformation, &old, sizeof(old), NULL) &&
+        !NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, affinity, sizeof(*affinity)))
+    {
+        /* A zero previous mask tells the caller to restore the saved user affinity. */
+        if (thread->user_affinity.Mask) result = old;
+        else thread->user_affinity = old;
+    }
 
-    NtQueryInformationThread(GetCurrentThread(), ThreadGroupInformation,
-            &old, sizeof(old), NULL);
-
-    if (old.Mask != system_affinity)
-        thread->user_affinity = old.Mask;
-
-    memset(&new, 0, sizeof(new));
-    new.Mask = affinity;
-
-    return NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new))
-            ? 0 : thread->user_affinity;
+    if (previous) *previous = result;
 }
 
 
@@ -2991,20 +2997,24 @@ void WINAPI KeRevertToUserAffinityThread(void)
 
 void WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity)
 {
-    DWORD_PTR system_affinity = KeQueryActiveProcessors();
-    PRKTHREAD thread = KeGetCurrentThread();
-    GROUP_AFFINITY new;
+    GROUP_AFFINITY group = {affinity & KeQueryActiveProcessors()};
 
-    TRACE("affinity %#Ix.\n", affinity);
+    if (!affinity || group.Mask) KeRevertToUserGroupAffinityThread(&group);
+}
 
-    affinity &= system_affinity;
+/***********************************************************************
+ *           KeRevertToUserGroupAffinityThread   (NTOSKRNL.EXE.@)
+ */
+void WINAPI KeRevertToUserGroupAffinityThread(GROUP_AFFINITY *previous)
+{
+    PKTHREAD thread = KeGetCurrentThread();
 
-    memset(&new, 0, sizeof(new));
-    new.Mask = affinity ? affinity
-            : (thread->user_affinity ? thread->user_affinity : system_affinity);
-
-    NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new));
-    thread->user_affinity = affinity;
+    if (previous->Mask)
+        KeSetSystemGroupAffinityThread(previous, NULL);
+    else if (thread && !previous->Group && thread->user_affinity.Mask &&
+             !NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation,
+                     &thread->user_affinity, sizeof(thread->user_affinity)))
+        thread->user_affinity.Mask = 0;
 }
 
 /***********************************************************************

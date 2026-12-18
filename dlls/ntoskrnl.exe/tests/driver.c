@@ -2607,6 +2607,52 @@ static void test_processor_numbers(void)
     ok(get_index(&number) == INVALID_PROCESSOR_INDEX, "Invalid number accepted.\n");
 }
 
+static void test_group_affinity(void)
+{
+    void (WINAPI *set)(GROUP_AFFINITY *, GROUP_AFFINITY *);
+    void (WINAPI *revert)(GROUP_AFFINITY *);
+    KAFFINITY (WINAPI *get_mask)(USHORT);
+    GROUP_AFFINITY full = {0}, single = {0}, invalid = {0}, first, previous;
+
+    set = get_proc_address("KeSetSystemGroupAffinityThread");
+    revert = get_proc_address("KeRevertToUserGroupAffinityThread");
+    get_mask = get_proc_address("KeQueryGroupAffinity");
+    if (!set || !revert || !get_mask)
+    {
+        win_skip("Group affinity functions are unavailable.\n");
+        return;
+    }
+
+    full.Mask = get_mask(0);
+    single.Mask = full.Mask & -full.Mask;
+    memset(&first, 0xcc, sizeof(first));
+    set(&full, &first);
+    ok(!first.Group && !first.Mask, "Unexpected initial affinity %u:%#Ix.\n", first.Group, first.Mask);
+    set(&single, &previous);
+    ok(!previous.Group && previous.Mask == full.Mask,
+            "Unexpected previous affinity %u:%#Ix.\n", previous.Group, previous.Mask);
+    revert(&previous);
+
+    memset(&previous, 0xcc, sizeof(previous));
+    set(&invalid, &previous);
+    ok(!previous.Group && !previous.Mask, "Unexpected affinity %u:%#Ix.\n", previous.Group, previous.Mask);
+    invalid.Group = ALL_PROCESSOR_GROUPS;
+    invalid.Mask = single.Mask;
+    memset(&previous, 0xcc, sizeof(previous));
+    set(&invalid, &previous);
+    ok(!previous.Group && !previous.Mask, "Unexpected affinity %u:%#Ix.\n", previous.Group, previous.Mask);
+    set(&single, &previous);
+    ok(!previous.Group && previous.Mask == full.Mask,
+            "Unexpected restored affinity %u:%#Ix.\n", previous.Group, previous.Mask);
+    revert(&first);
+
+    set(&single, NULL);
+    set(&full, &previous);
+    ok(!previous.Group && previous.Mask == single.Mask,
+            "Unexpected previous affinity %u:%#Ix.\n", previous.Group, previous.Mask);
+    revert(&first);
+}
+
 static void test_affinity(void)
 {
     KAFFINITY (WINAPI *pKeSetSystemAffinityThreadEx)(KAFFINITY affinity);
@@ -3083,6 +3129,7 @@ static NTSTATUS main_test(DEVICE_OBJECT *device, IRP *irp, IO_STACK_LOCATION *st
     test_executable_pool();
 #endif
     test_processor_numbers();
+    test_group_affinity();
     test_affinity();
     test_dpc();
     test_process_memory(test_input);
