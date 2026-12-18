@@ -281,6 +281,62 @@ static void test_queue(void)
     IoFreeIrp(irp);
 }
 
+static void test_copy_memory(void)
+{
+    NTSTATUS (WINAPI *copy)(void *, MM_COPY_ADDRESS, SIZE_T, ULONG, SIZE_T *);
+    NTSTATUS (WINAPI *allocate)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+    NTSTATUS (WINAPI *release)(HANDLE, void **, SIZE_T *, ULONG);
+    MM_COPY_ADDRESS source;
+    SIZE_T size = 2 * PAGE_SIZE, count;
+    char *pages = NULL, *target;
+    NTSTATUS status;
+    void *base;
+
+    copy = get_proc_address("MmCopyMemory");
+    if (!copy)
+    {
+        win_skip("MmCopyMemory is not available.\n");
+        return;
+    }
+    allocate = get_proc_address("ZwAllocateVirtualMemory");
+    release = get_proc_address("ZwFreeVirtualMemory");
+    if (!allocate || !release) return;
+
+    status = allocate(NtCurrentProcess(), (void **)&pages, 0, &size, MEM_RESERVE, PAGE_READWRITE);
+    ok(!status, "Reserve returned %#lx.\n", status);
+    if (status) return;
+    target = ExAllocatePool(NonPagedPool, 32);
+    ok(!!target, "ExAllocatePool failed.\n");
+    if (!target) goto done;
+    base = pages;
+    size = PAGE_SIZE;
+    status = allocate(NtCurrentProcess(), &base, 0, &size, MEM_COMMIT, PAGE_READWRITE);
+    ok(!status, "Commit returned %#lx.\n", status);
+    if (status) goto done;
+    memset(pages + PAGE_SIZE - 13, 0x35, 13);
+    source.VirtualAddress = pages + PAGE_SIZE - 13;
+    count = 0xdeadbeef;
+    status = copy(target, source, 13, MM_COPY_MEMORY_VIRTUAL, &count);
+    ok(!status && count == 13, "Got status %#lx, count %Iu.\n", status, count);
+    ok(!kmemcmp(target, source.VirtualAddress, 13), "Wrong data.\n");
+
+    memset(target, 0, 32);
+    count = 0xdeadbeef;
+    status = copy(target, source, 32, MM_COPY_MEMORY_VIRTUAL, &count);
+    ok(status && count == 13, "Got status %#lx, count %Iu.\n", status, count);
+    ok(!kmemcmp(target, source.VirtualAddress, 13) && !target[13], "Wrong partial copy.\n");
+    source.VirtualAddress = pages + PAGE_SIZE;
+    status = copy(target, source, 1, MM_COPY_MEMORY_VIRTUAL, &count);
+    ok(status && !count, "Got status %#lx, count %Iu.\n", status, count);
+    status = copy(target, source, 1, MM_COPY_MEMORY_PHYSICAL | MM_COPY_MEMORY_VIRTUAL, &count);
+    ok(status == STATUS_INVALID_PARAMETER, "Got status %#lx.\n", status);
+done:
+    if (target) ExFreePool(target);
+    size = 0;
+    status = release(NtCurrentProcess(), (void **)&pages, &size, MEM_RELEASE);
+    ok(!status, "ZwFreeVirtualMemory returned %#lx.\n", status);
+}
+
 static void test_mdl_section(void)
 {
     NTSTATUS (WINAPI *create_section)(HANDLE *, ACCESS_MASK, const OBJECT_ATTRIBUTES *, const LARGE_INTEGER *,
@@ -2959,6 +3015,7 @@ static NTSTATUS main_test(DEVICE_OBJECT *device, IRP *irp, IO_STACK_LOCATION *st
     test_critical_region(TRUE);
     test_mdl_map();
     test_mdl_section();
+    test_copy_memory();
     test_physical_memory_ranges();
     test_init_funcs();
     test_load_driver();

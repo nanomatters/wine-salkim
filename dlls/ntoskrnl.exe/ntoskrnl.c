@@ -4909,6 +4909,35 @@ PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
 }
 
 /*********************************************************************
+ *           MmCopyMemory    (NTOSKRNL.@)
+ */
+NTSTATUS WINAPI MmCopyMemory( void *target, MM_COPY_ADDRESS source, SIZE_T size, ULONG flags, SIZE_T *copied )
+{
+    ULONG_PTR addr = (ULONG_PTR)source.VirtualAddress;
+    SIZE_T done = 0, count, chunk;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!copied) return STATUS_INVALID_PARAMETER;
+    *copied = 0;
+    if (flags == MM_COPY_MEMORY_PHYSICAL) return STATUS_NOT_SUPPORTED;
+    if (flags != MM_COPY_MEMORY_VIRTUAL) return STATUS_INVALID_PARAMETER;
+    if (size && (addr + size - 1 < addr || (ULONG_PTR)target + size - 1 < (ULONG_PTR)target))
+        return STATUS_INVALID_PARAMETER;
+
+    /* A fault in NtReadVirtualMemory loses the byte count for that call. */
+    while (done < size)
+    {
+        chunk = min( size - done, PAGE_SIZE - BYTE_OFFSET(addr + done) );
+        status = NtReadVirtualMemory( NtCurrentProcess(), (void *)(addr + done),
+                                      (char *)target + done, chunk, &count );
+        if (status) break;
+        done += count;
+    }
+    *copied = done;
+    return status && done ? STATUS_PARTIAL_COPY : status;
+}
+
+/*********************************************************************
  *           MmCopyVirtualMemory    (NTOSKRNL.@)
  */
 NTSTATUS WINAPI MmCopyVirtualMemory(PEPROCESS fromprocess, void *fromaddress, PEPROCESS toprocess,
