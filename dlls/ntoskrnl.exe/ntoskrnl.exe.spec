@@ -680,6 +680,7 @@
 @ stub KeTerminateThread
 @ stdcall KeTestAlertThread(long)
 @ extern KeTickCount
+@ stdcall -fastcall KeTryToAcquireGuardedMutex(ptr)
 @ stdcall KeUnstackDetachProcess(ptr)
 @ stub KeUpdateRunTime
 @ stub KeUpdateSystemTime

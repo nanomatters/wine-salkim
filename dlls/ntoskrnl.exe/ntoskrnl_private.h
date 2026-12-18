@@ -69,6 +69,7 @@ struct _KTHREAD
     PEPROCESS process;
     CLIENT_ID id;
     unsigned int critical_region;
+    unsigned int guarded_region;
     GROUP_AFFINITY user_affinity;
     void *teb;
 };

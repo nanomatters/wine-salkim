@@ -890,6 +890,81 @@ static void WINAPI mutex_thread(void *arg)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+struct guarded_mutex_test
+{
+    KGUARDED_MUTEX mutex;
+    KEVENT acquired, release;
+    BOOLEAN disabled;
+};
+
+static void WINAPI guarded_mutex_thread(void *arg)
+{
+    struct guarded_mutex_test *test = arg;
+    NTSTATUS status;
+
+    KeAcquireGuardedMutex(&test->mutex);
+    test->disabled = KeAreAllApcsDisabled();
+    KeSetEvent(&test->acquired, IO_NO_INCREMENT, FALSE);
+    status = wait_single(&test->release, -5000 * 10000);
+    KeReleaseGuardedMutex(&test->mutex);
+    ok(!status, "Unexpected wait status %#lx.\n", status);
+    ok(!KeAreAllApcsDisabled(), "APCs still disabled after release.\n");
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static void test_guarded_mutex(void)
+{
+    BOOLEAN (FASTCALL *try_acquire)(KGUARDED_MUTEX *);
+    struct guarded_mutex_test test;
+    BOOLEAN acquired, disabled, nested, critical, normal;
+    HANDLE thread;
+    NTSTATUS status;
+
+    if (!(try_acquire = get_proc_address("KeTryToAcquireGuardedMutex")))
+    {
+        win_skip("KeTryToAcquireGuardedMutex is unavailable.\n");
+        return;
+    }
+
+    KeInitializeGuardedMutex(&test.mutex);
+    KeEnterCriticalRegion();
+    critical = KeAreAllApcsDisabled();
+    KeEnterGuardedRegion();
+    KeEnterGuardedRegion();
+    KeLeaveGuardedRegion();
+    KeAcquireGuardedMutexUnsafe(&test.mutex);
+    KeReleaseGuardedMutexUnsafe(&test.mutex);
+    nested = KeAreAllApcsDisabled();
+    KeLeaveGuardedRegion();
+    normal = KeAreApcsDisabled();
+    disabled = KeAreAllApcsDisabled();
+    KeLeaveCriticalRegion();
+    ok(!critical && nested && normal && !disabled, "Unexpected APC state %u, %u, %u, %u.\n",
+            critical, nested, normal, disabled);
+
+    KeInitializeEvent(&test.acquired, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&test.release, SynchronizationEvent, FALSE);
+    thread = create_thread(guarded_mutex_thread, &test);
+    status = wait_single(&test.acquired, -5000 * 10000);
+    if (!status)
+    {
+        acquired = try_acquire(&test.mutex);
+        disabled = KeAreAllApcsDisabled();
+        if (acquired) KeReleaseGuardedMutex(&test.mutex);
+        ok(!acquired && !disabled, "Contended acquisition returned %u, APC state %u.\n", acquired, disabled);
+    }
+    KeSetEvent(&test.release, IO_NO_INCREMENT, FALSE);
+    join_thread(thread);
+    ok(!status, "Unexpected wait status %#lx.\n", status);
+    ok(test.disabled, "APCs enabled while holding mutex.\n");
+
+    acquired = try_acquire(&test.mutex);
+    disabled = KeAreAllApcsDisabled();
+    if (acquired) KeReleaseGuardedMutex(&test.mutex);
+    ok(acquired && disabled, "Acquisition returned %u, APC state %u.\n", acquired, disabled);
+    ok(!KeAreAllApcsDisabled(), "APCs still disabled after release.\n");
+}
+
 static KEVENT remove_lock_ready;
 
 static void WINAPI remove_lock_thread(void *arg)
@@ -2532,6 +2607,7 @@ static void WINAPI main_test_task(DEVICE_OBJECT *device, void *context)
 
     test_current_thread(TRUE);
     test_critical_region(FALSE);
+    test_guarded_mutex();
     test_call_driver(device);
     test_cancel_irp(device);
     test_stack_limits();

@@ -4202,9 +4202,9 @@ void WINAPI KeLeaveCriticalRegion(void)
  */
 BOOLEAN WINAPI KeAreApcsDisabled(void)
 {
-    unsigned int critical_region = KeGetCurrentThread()->critical_region;
-    TRACE( "%u\n", critical_region );
-    return !!critical_region;
+    PKTHREAD thread = KeGetCurrentThread();
+
+    return thread->critical_region || thread->guarded_region;
 }
 
 /***********************************************************************
@@ -4212,7 +4212,7 @@ BOOLEAN WINAPI KeAreApcsDisabled(void)
  */
 BOOLEAN WINAPI KeAreAllApcsDisabled(void)
 {
-    return KeAreApcsDisabled();
+    return !!KeGetCurrentThread()->guarded_region;
 }
 
 /***********************************************************************
@@ -4990,7 +4990,7 @@ NTSTATUS WINAPI MmCopyVirtualMemory(PEPROCESS fromprocess, void *fromaddress, PE
  */
 void WINAPI KeEnterGuardedRegion(void)
 {
-    FIXME("\n");
+    KeGetCurrentThread()->guarded_region++;
 }
 
 /*********************************************************************
@@ -4998,7 +4998,7 @@ void WINAPI KeEnterGuardedRegion(void)
  */
 void WINAPI KeLeaveGuardedRegion(void)
 {
-    FIXME("\n");
+    KeGetCurrentThread()->guarded_region--;
 }
 
 static const WCHAR token_type_name[] = {'T','o','k','e','n',0};

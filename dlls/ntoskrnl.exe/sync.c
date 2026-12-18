@@ -454,8 +454,20 @@ void FASTCALL KeAcquireGuardedMutexUnsafe(PKGUARDED_MUTEX mutex)
 DEFINE_FASTCALL1_WRAPPER(KeAcquireGuardedMutex)
 void FASTCALL KeAcquireGuardedMutex(PKGUARDED_MUTEX mutex)
 {
-    /* FIXME: Enter Guarded Region */
+    KeEnterGuardedRegion();
     KeAcquireGuardedMutexUnsafe(mutex);
+}
+
+/***********************************************************************
+ *           KeTryToAcquireGuardedMutex   (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(KeTryToAcquireGuardedMutex)
+BOOLEAN FASTCALL KeTryToAcquireGuardedMutex(PKGUARDED_MUTEX mutex)
+{
+    KeEnterGuardedRegion();
+    if (InterlockedCompareExchange(&mutex->Count, 0, FM_LOCK_BIT) == FM_LOCK_BIT) return TRUE;
+    KeLeaveGuardedRegion();
+    return FALSE;
 }
 
 /***********************************************************************
@@ -474,7 +486,7 @@ DEFINE_FASTCALL1_WRAPPER(KeReleaseGuardedMutex)
 void FASTCALL KeReleaseGuardedMutex(PKGUARDED_MUTEX mutex)
 {
     KeReleaseGuardedMutexUnsafe(mutex);
-    /* FIXME: Leave Guarded Region */
+    KeLeaveGuardedRegion();
 }
 
 static void CALLBACK ke_timer_complete_proc(PTP_CALLBACK_INSTANCE instance, void *timer_, PTP_TIMER tp_timer)
