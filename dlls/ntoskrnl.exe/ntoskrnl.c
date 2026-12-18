@@ -4669,6 +4669,7 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
 /* call the driver init entry point */
 static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING *keyname )
 {
+    static UNICODE_STRING hardware_database = RTL_CONSTANT_STRING( L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\SYSTEM" );
     const WCHAR *driver_name = driver_object->DriverExtension->ServiceKeyName.Buffer;
     unsigned int i;
     NTSTATUS status;
@@ -4679,6 +4680,7 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
     if (!module)
         return STATUS_DLL_INIT_FAILED;
 
+    driver_object->HardwareDatabase = &hardware_database;
     driver_object->DriverSection = find_ldr_module( module );
     driver_object->DriverStart = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->DllBase;
     driver_object->DriverSize = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->SizeOfImage;

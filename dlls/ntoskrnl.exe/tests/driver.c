@@ -3690,12 +3690,32 @@ static void check_service_key_name(DRIVER_OBJECT *driver)
             "Unexpected service key name %.*ls.\n", (int)(name->Length / sizeof(WCHAR)), name->Buffer);
 }
 
+static void check_hardware_database(DRIVER_OBJECT *driver)
+{
+    UNICODE_STRING expected;
+    OBJECT_ATTRIBUTES attr;
+    NTSTATUS status;
+    HANDLE key;
+
+    ok(driver->HardwareDatabase && driver->HardwareDatabase->Buffer, "Missing hardware database path.\n");
+    if (!driver->HardwareDatabase || !driver->HardwareDatabase->Buffer) return;
+
+    RtlInitUnicodeString(&expected, L"\\Registry\\Machine\\Hardware\\Description\\System");
+    ok(RtlEqualUnicodeString(driver->HardwareDatabase, &expected, TRUE), "Unexpected hardware database path.\n");
+
+    InitializeObjectAttributes(&attr, driver->HardwareDatabase, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = ZwOpenKey(&key, KEY_READ, &attr);
+    ok(!status, "Failed to open hardware database, status %#lx.\n", status);
+    if (!status) ZwClose(key);
+}
+
 static VOID WINAPI driver_Unload(DRIVER_OBJECT *driver)
 {
     UNICODE_STRING linkW;
 
     DbgPrint("unloading driver\n");
     check_service_key_name(driver);
+    check_hardware_database(driver);
 
     IoFreeWorkItem(work_item);
     work_item = NULL;
@@ -3723,6 +3743,7 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, PUNICODE_STRING registry)
     RtlInitUnicodeString(&nameW, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WineTestDriver");
     ok(registry && RtlEqualUnicodeString(registry, &nameW, TRUE), "Unexpected driver registry path.\n");
     check_service_key_name(driver);
+    check_hardware_database(driver);
 
     driver_obj = driver;
 
