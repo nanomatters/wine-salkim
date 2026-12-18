@@ -1241,12 +1241,15 @@ PMDL WINAPI IoAllocateMdl( PVOID va, ULONG length, BOOLEAN secondary, BOOLEAN ch
 }
 
 
+static void release_mdl_view( MDL *mdl );
+
 /***********************************************************************
  *           IoFreeMdl  (NTOSKRNL.EXE.@)
  */
 void WINAPI IoFreeMdl(PMDL mdl)
 {
     TRACE("%p\n", mdl);
+    if (mdl && (mdl->MdlFlags & MDL_PAGES_LOCKED)) release_mdl_view( mdl );
     HeapFree(GetProcessHeap(), 0, mdl);
 }
 
@@ -3227,15 +3230,173 @@ VOID WINAPI MmLockPagableSectionByHandle(PVOID ImageSectionHandle)
     FIXME("stub %p\n", ImageSectionHandle);
 }
 
+/* Keep the section, not the original address, available for locking. */
+struct section_view
+{
+    struct list entry;
+    HANDLE section;
+    void *base;
+    SIZE_T size;
+    LARGE_INTEGER offset;
+};
+
+struct mdl_view
+{
+    struct list entry;
+    MDL *mdl;
+    void *base;
+    void *addr;
+};
+
+static SRWLOCK view_lock = SRWLOCK_INIT;
+static struct list section_views = LIST_INIT( section_views );
+static struct list mdl_views = LIST_INIT( mdl_views );
+
+static struct section_view *find_section_view( const void *addr )
+{
+    struct section_view *view;
+
+    LIST_FOR_EACH_ENTRY( view, &section_views, struct section_view, entry )
+        if ((ULONG_PTR)addr - (ULONG_PTR)view->base < view->size) return view;
+    return NULL;
+}
+
+NTSTATUS WINAPI map_section_view( HANDLE section, HANDLE process, void **base, ULONG_PTR zero_bits,
+                                  SIZE_T commit, const LARGE_INTEGER *offset, SIZE_T *size,
+                                  SECTION_INHERIT inherit, ULONG type, ULONG protect )
+{
+    struct section_view *view;
+    MEMORY_BASIC_INFORMATION info;
+    NTSTATUS status;
+
+    status = NtMapViewOfSection( section, process, base, zero_bits, commit, offset, size, inherit, type, protect );
+    if (status || (process != NtCurrentProcess() && GetProcessId( process ) != GetCurrentProcessId()))
+        return status;
+    if (protect != PAGE_READONLY && protect != PAGE_READWRITE) return status;
+    if (!VirtualQuery( *base, &info, sizeof(info) ) || info.Type != MEM_MAPPED) return status;
+
+    if (!(view = malloc( sizeof(*view) ))) status = STATUS_NO_MEMORY;
+    else status = NtDuplicateObject( NtCurrentProcess(), section, NtCurrentProcess(), &view->section,
+                                     0, 0, DUPLICATE_SAME_ACCESS );
+    if (status)
+    {
+        free( view );
+        NtUnmapViewOfSection( process, *base );
+        return status;
+    }
+
+    view->base = *base;
+    view->size = *size;
+    view->offset.QuadPart = offset ? offset->QuadPart : 0;
+    AcquireSRWLockExclusive( &view_lock );
+    list_add_head( &section_views, &view->entry );
+    ReleaseSRWLockExclusive( &view_lock );
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WINAPI unmap_section_view( HANDLE process, void *addr )
+{
+    struct section_view *view;
+    NTSTATUS status;
+
+    if (process != NtCurrentProcess() && GetProcessId( process ) != GetCurrentProcessId())
+        return NtUnmapViewOfSection( process, addr );
+
+    AcquireSRWLockExclusive( &view_lock );
+    view = find_section_view( addr );
+    status = NtUnmapViewOfSection( process, addr );
+    if (!status && view)
+    {
+        list_remove( &view->entry );
+        NtClose( view->section );
+        free( view );
+    }
+    ReleaseSRWLockExclusive( &view_lock );
+    return status;
+}
+
+/* A system mapping must survive removal of the caller's mapping, even
+ * when MmMapLockedPages is first called after that removal. */
+static NTSTATUS lock_mdl_view( MDL *mdl, LOCK_OPERATION operation )
+{
+    char *addr = (char *)mdl->StartVa + mdl->ByteOffset;
+    struct section_view *view = find_section_view( addr );
+    MEMORY_BASIC_INFORMATION info;
+    LARGE_INTEGER offset;
+    struct mdl_view *locked;
+    SYSTEM_INFO system;
+    SIZE_T delta, skip, size, pos;
+    DWORD protect = PAGE_READWRITE;
+    NTSTATUS status;
+
+    if (!view || !mdl->ByteCount) return STATUS_SUCCESS;
+    delta = (ULONG_PTR)addr - (ULONG_PTR)view->base;
+    if (mdl->ByteCount > view->size - delta) return STATUS_ACCESS_VIOLATION;
+    for (pos = 0; pos < mdl->ByteCount; pos += size)
+    {
+        if (!VirtualQuery( addr + pos, &info, sizeof(info) ) || info.State != MEM_COMMIT
+            || info.Type != MEM_MAPPED || info.AllocationBase != view->base)
+            return STATUS_ACCESS_VIOLATION;
+        if (info.Protect == PAGE_READONLY && operation == IoReadAccess) protect = PAGE_READONLY;
+        else if (info.Protect != PAGE_READWRITE) return STATUS_ACCESS_VIOLATION;
+        size = info.RegionSize - ((ULONG_PTR)(addr + pos) - (ULONG_PTR)info.BaseAddress);
+    }
+
+    if (!(locked = malloc( sizeof(*locked) ))) return STATUS_NO_MEMORY;
+    GetSystemInfo( &system );
+    skip = delta % system.dwAllocationGranularity;
+    offset.QuadPart = view->offset.QuadPart + delta - skip;
+    size = skip + mdl->ByteCount;
+    locked->base = NULL;
+    status = NtMapViewOfSection( view->section, NtCurrentProcess(), &locked->base, 0, 0, &offset,
+                                 &size, ViewUnmap, 0, protect );
+    if (status)
+    {
+        free( locked );
+        return status;
+    }
+    locked->addr = (char *)locked->base + skip;
+    locked->mdl = mdl;
+    list_add_head( &mdl_views, &locked->entry );
+    return STATUS_SUCCESS;
+}
+
+static void release_mdl_view( MDL *mdl )
+{
+    struct mdl_view *view;
+
+    AcquireSRWLockExclusive( &view_lock );
+    LIST_FOR_EACH_ENTRY( view, &mdl_views, struct mdl_view, entry )
+    {
+        if (view->mdl != mdl) continue;
+        list_remove( &view->entry );
+        NtUnmapViewOfSection( NtCurrentProcess(), view->base );
+        mdl->MappedSystemVa = NULL;
+        free( view );
+        break;
+    }
+    ReleaseSRWLockExclusive( &view_lock );
+}
+
 /***********************************************************************
  *           MmMapLockedPages   (NTOSKRNL.EXE.@)
  */
 PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
 {
+    struct mdl_view *view;
+
     TRACE( "%p %u\n", mdl, mode );
 
     mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
     mdl->MappedSystemVa = (char *)mdl->StartVa + mdl->ByteOffset;
+    AcquireSRWLockShared( &view_lock );
+    LIST_FOR_EACH_ENTRY( view, &mdl_views, struct mdl_view, entry )
+    {
+        if (view->mdl != mdl) continue;
+        mdl->MappedSystemVa = view->addr;
+        break;
+    }
+    ReleaseSRWLockShared( &view_lock );
     return mdl->MappedSystemVa;
 }
 
@@ -3287,8 +3448,15 @@ PVOID WINAPI MmPageEntireDriver(PVOID AddrInSection)
  */
 void WINAPI MmProbeAndLockPages(PMDLX MemoryDescriptorList, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Operation)
 {
+    NTSTATUS status;
+
     TRACE("(%p, %u, %u)\n", MemoryDescriptorList, AccessMode, Operation);
 
+    if (MemoryDescriptorList->MdlFlags & MDL_PAGES_LOCKED) return;
+    AcquireSRWLockExclusive( &view_lock );
+    status = lock_mdl_view( MemoryDescriptorList, Operation );
+    ReleaseSRWLockExclusive( &view_lock );
+    if (status) RtlRaiseStatus( status );
     MemoryDescriptorList->MdlFlags |= MDL_PAGES_LOCKED;
 }
 
@@ -3309,6 +3477,7 @@ void WINAPI  MmUnlockPages(PMDLX MemoryDescriptorList)
 {
     TRACE("(%p)\n", MemoryDescriptorList);
 
+    release_mdl_view( MemoryDescriptorList );
     MemoryDescriptorList->MdlFlags &= ~(MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA);
 }
 

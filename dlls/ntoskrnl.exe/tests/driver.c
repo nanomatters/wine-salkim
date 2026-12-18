@@ -281,6 +281,73 @@ static void test_queue(void)
     IoFreeIrp(irp);
 }
 
+static void test_mdl_section(void)
+{
+    NTSTATUS (WINAPI *create_section)(HANDLE *, ACCESS_MASK, const OBJECT_ATTRIBUTES *, const LARGE_INTEGER *,
+                                       ULONG, ULONG, HANDLE);
+    LARGE_INTEGER size, offset;
+    OBJECT_ATTRIBUTES attr;
+    char *view = NULL, *first, *second;
+    MDL *a = NULL, *b = NULL;
+    SIZE_T length = 0x2000;
+    NTSTATUS status;
+    HANDLE section;
+
+    create_section = get_proc_address("ZwCreateSection");
+    if (!create_section)
+    {
+        win_skip("ZwCreateSection is not available.\n");
+        return;
+    }
+    InitializeObjectAttributes(&attr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    size.QuadPart = 0x20000;
+    status = create_section(&section, SECTION_ALL_ACCESS, &attr, &size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    ok(!status, "ZwCreateSection returned %#lx.\n", status);
+    if (status) return;
+    offset.QuadPart = 0x10000;
+    status = ZwMapViewOfSection(section, NtCurrentProcess(), (void **)&view, 0, 0, &offset, &length,
+                                ViewUnmap, 0, PAGE_READWRITE);
+    ZwClose(section);
+    ok(!status, "ZwMapViewOfSection returned %#lx.\n", status);
+    if (status) return;
+
+    a = IoAllocateMdl(view + 0xfff, 4, FALSE, FALSE, NULL);
+    b = IoAllocateMdl(view + 0x1000, 2, FALSE, FALSE, NULL);
+    ok(a && b, "IoAllocateMdl failed.\n");
+    if (!a || !b) goto done;
+    view[0x1000] = 42;
+    MmProbeAndLockPages(a, KernelMode, IoModifyAccess);
+    MmProbeAndLockPages(b, KernelMode, IoModifyAccess);
+    first = MmGetSystemAddressForMdlSafe(a, NormalPagePriority);
+    ok(first && first != view + 0xfff, "Expected a separate system mapping.\n");
+    if (!first || first == view + 0xfff) goto unlock;
+    ok(first[1] == 42, "Unexpected mapped value %d.\n", first[1]);
+    first[1] = 43;
+    ok(view[0x1000] == 43, "Unexpected section value %d.\n", view[0x1000]);
+    status = ZwUnmapViewOfSection(NtCurrentProcess(), view);
+    ok(!status, "ZwUnmapViewOfSection returned %#lx.\n", status);
+    if (status) goto unlock;
+    view = NULL;
+
+    /* The second MDL was locked before the original view was unmapped. */
+    second = MmGetSystemAddressForMdlSafe(b, NormalPagePriority);
+    ok(!!second, "Failed to map the second MDL.\n");
+    if (second)
+    {
+        first[1] = 44;
+        ok(*second == 44, "Unexpected alias value %d.\n", *second);
+        MmUnlockPages(a);
+        ok(*second == 44, "Unexpected value after unlocking first MDL %d.\n", *second);
+    }
+unlock:
+    if (a->MdlFlags & MDL_PAGES_LOCKED) MmUnlockPages(a);
+    MmUnlockPages(b);
+done:
+    if (view) ZwUnmapViewOfSection(NtCurrentProcess(), view);
+    if (a) IoFreeMdl(a);
+    if (b) IoFreeMdl(b);
+}
+
 static void test_mdl_map(void)
 {
     char buffer[20] = "test buffer";
@@ -2891,6 +2958,7 @@ static NTSTATUS main_test(DEVICE_OBJECT *device, IRP *irp, IO_STACK_LOCATION *st
     test_current_thread(FALSE);
     test_critical_region(TRUE);
     test_mdl_map();
+    test_mdl_section();
     test_physical_memory_ranges();
     test_init_funcs();
     test_load_driver();
