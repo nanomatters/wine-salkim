@@ -4704,6 +4704,7 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         TRACE( "- MajorFunction[%d] = %p\n", i, driver_object->MajorFunction[i] );
 
+    if (!NT_SUCCESS(status)) FreeLibrary( module );
     return status;
 }
 

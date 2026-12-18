@@ -584,7 +584,7 @@ static void test_load_driver(void)
     UNICODE_STRING name, image_path;
     OBJECT_ATTRIBUTES attr;
     IO_STATUS_BLOCK io;
-    NTSTATUS ret;
+    NTSTATUS ret, first;
     HANDLE file;
 
     ret = PsSetLoadImageNotifyRoutine(test_load_image_notify_routine);
@@ -651,6 +651,12 @@ static void test_load_driver(void)
     ok(test_load_image_notify_count == 0, "Got unexpected test_load_image_notify_count %u.\n",
             test_load_image_notify_count);
     RtlFreeUnicodeString(&image_path);
+
+    RtlInitUnicodeString(&name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WineTestDriver3");
+    first = ZwLoadDriver(&name);
+    ok(first == STATUS_NOT_IMPLEMENTED || first == STATUS_FAILED_DRIVER_ENTRY, "First load returned %#lx.\n", first);
+    ret = ZwLoadDriver(&name);
+    ok(ret == first, "Second load returned %#lx, expected %#lx.\n", ret, first);
 }
 
 static NTSTATUS wait_single(void *obj, ULONGLONG timeout)

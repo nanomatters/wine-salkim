@@ -1409,14 +1409,9 @@ static void test_blocking_irp(void)
     CloseHandle(file);
 }
 
-static void test_driver3(struct testsign_context *ctx)
+static void test_driver3(SC_HANDLE service)
 {
-    WCHAR filename[MAX_PATH];
-    SC_HANDLE service;
     BOOL ret;
-
-    service = load_driver(ctx, filename, L"driver3.dll", L"WineTestDriver3");
-    ok(service != NULL, "driver3 failed to load\n");
 
     ret = StartServiceA(service, 0, NULL);
     ok(!ret, "driver3 should fail to start\n");
@@ -1424,10 +1419,6 @@ static void test_driver3(struct testsign_context *ctx)
        GetLastError() == ERROR_INVALID_FUNCTION ||
        GetLastError() == ERROR_PROC_NOT_FOUND /* XP */ ||
        GetLastError() == ERROR_FILE_NOT_FOUND /* Win7 */, "got %lu\n", GetLastError());
-
-    DeleteService(service);
-    CloseServiceHandle(service);
-    DeleteFileW(filename);
 }
 
 static DWORD WINAPI wsk_test_thread(void *parameter)
@@ -3403,9 +3394,9 @@ static void test_pnp_tree_driver(struct testsign_context *ctx)
 
 START_TEST(ntoskrnl)
 {
-    WCHAR filename[MAX_PATH], filename2[MAX_PATH];
+    WCHAR filename[MAX_PATH], filename2[MAX_PATH], filename3[MAX_PATH];
     struct testsign_context ctx;
-    SC_HANDLE service, service2;
+    SC_HANDLE service, service2, service3;
     BOOL ret, is_wow64;
     HANDLE mapping;
     DWORD written;
@@ -3448,6 +3439,7 @@ START_TEST(ntoskrnl)
         goto out;
     }
     service2 = load_driver(&ctx, filename2, L"driver2.dll", L"WineTestDriver2");
+    service3 = load_driver(&ctx, filename3, L"driver3.dll", L"WineTestDriver3");
 
     device = CreateFileA("\\\\.\\WineTestDriver", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
     ok(device != INVALID_HANDLE_VALUE, "failed to open device: %lu\n", GetLastError());
@@ -3480,7 +3472,14 @@ START_TEST(ntoskrnl)
 
     cat_okfile();
 
-    test_driver3(&ctx);
+    if (service3)
+    {
+        test_driver3(service3);
+        DeleteService(service3);
+        CloseServiceHandle(service3);
+        DeleteFileW(filename3);
+    }
+
     subtest("driver_netio");
     test_driver_netio(&ctx);
 

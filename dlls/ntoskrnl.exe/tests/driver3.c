@@ -29,7 +29,10 @@
 
 NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *obj, UNICODE_STRING *path)
 {
+    static unsigned int calls;
+
     DbgPrint("driver3: DriverEntry\n");
 
-    return STATUS_NOT_IMPLEMENTED;
+    /* A retry must start with a fresh driver image. */
+    return calls++ ? STATUS_ACCESS_DENIED : STATUS_NOT_IMPLEMENTED;
 }
