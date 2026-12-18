@@ -2862,7 +2862,7 @@ BOOLEAN WINAPI KeInsertQueueDpc(PRKDPC Dpc, PVOID SystemArgument1, PVOID SystemA
  */
 KAFFINITY WINAPI KeQueryActiveProcessors( void )
 {
-    DWORD_PTR affinity_mask;
+    DWORD_PTR affinity_mask = 0;
 
     GetProcessAffinityMask( GetCurrentProcess(), NULL, &affinity_mask);
     return affinity_mask;
@@ -3965,8 +3965,6 @@ ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
 {
     ULONG cur_number = NtGetCurrentProcessorNumber();
 
-    FIXME("%p semi-stub\n", process_number);
-
     if (process_number)
     {
         process_number->Group = 0;
@@ -3982,8 +3980,34 @@ ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
  */
 KAFFINITY WINAPI KeQueryGroupAffinity(USHORT group_number)
 {
-    FIXME("%u stub\n", group_number);
-    return 0;
+    /* ThreadGroupInformation in ntdll exposes a single processor group. */
+    return group_number ? 0 : KeQueryActiveProcessors();
+}
+
+static BOOL is_processor_active(USHORT group, ULONG number)
+{
+    return number < sizeof(KAFFINITY) * 8 && (KeQueryGroupAffinity(group) & ((KAFFINITY)1 << number));
+}
+
+/***********************************************************************
+ *          KeGetProcessorNumberFromIndex   (NTOSKRNL.EXE.@)
+ */
+NTSTATUS WINAPI KeGetProcessorNumberFromIndex(ULONG index, PROCESSOR_NUMBER *number)
+{
+    if (!is_processor_active(0, index)) return STATUS_INVALID_PARAMETER;
+
+    number->Group = 0;
+    number->Number = index;
+    number->Reserved = 0;
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *          KeGetProcessorIndexFromNumber   (NTOSKRNL.EXE.@)
+ */
+ULONG WINAPI KeGetProcessorIndexFromNumber(PROCESSOR_NUMBER *number)
+{
+    return is_processor_active(number->Group, number->Number) ? number->Number : INVALID_PROCESSOR_INDEX;
 }
 
 /***********************************************************************

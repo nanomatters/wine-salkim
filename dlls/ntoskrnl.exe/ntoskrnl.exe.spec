@@ -570,6 +570,8 @@
 @ stdcall KeGetCurrentProcessorNumberEx(ptr)
 @ stdcall KeGetCurrentThread()
 @ stub KeGetPreviousMode
+@ stdcall KeGetProcessorIndexFromNumber(ptr)
+@ stdcall KeGetProcessorNumberFromIndex(long ptr)
 @ stub KeGetRecommendedSharedDataAlignment
 @ stub KeI386AbiosCall
 @ stub KeI386AllocateGdtSelectors

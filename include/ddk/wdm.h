@@ -40,6 +40,8 @@
 #define ADDRESS_AND_SIZE_TO_SPAN_PAGES(va, length) \
     ((BYTE_OFFSET(va) + ((SIZE_T)(length)) + (PAGE_SIZE - 1)) >> PAGE_SHIFT)
 
+#define INVALID_PROCESSOR_INDEX ((ULONG)-1)
+
 #define LOW_PRIORITY             0
 #define LOW_REALTIME_PRIORITY   16
 #define HIGH_PRIORITY           31
@@ -1861,7 +1863,10 @@ NTSTATUS  WINAPI KeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER*);
 void      WINAPI KeEnterCriticalRegion(void);
 void      WINAPI KeGenericCallDpc(PKDEFERRED_ROUTINE,PVOID);
 ULONG     WINAPI KeGetCurrentProcessorNumber(void);
+ULONG     WINAPI KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER*);
 PKTHREAD  WINAPI KeGetCurrentThread(void);
+ULONG     WINAPI KeGetProcessorIndexFromNumber(PROCESSOR_NUMBER*);
+NTSTATUS  WINAPI KeGetProcessorNumberFromIndex(ULONG,PROCESSOR_NUMBER*);
 void      WINAPI KeInitializeDeviceQueue(KDEVICE_QUEUE*);
 void      WINAPI KeInitializeDpc(KDPC*,PKDEFERRED_ROUTINE,void*);
 void      WINAPI KeInitializeEvent(PRKEVENT,EVENT_TYPE,BOOLEAN);
@@ -1873,6 +1878,7 @@ BOOLEAN   WINAPI KeInsertDeviceQueue(KDEVICE_QUEUE*,KDEVICE_QUEUE_ENTRY*);
 void      WINAPI KeLeaveCriticalRegion(void);
 ULONG     WINAPI KeQueryActiveProcessorCountEx(USHORT);
 KAFFINITY WINAPI KeQueryActiveProcessors(void);
+KAFFINITY WINAPI KeQueryGroupAffinity(USHORT);
 void      WINAPI KeQuerySystemTime(LARGE_INTEGER*);
 void      WINAPI KeQueryTickCount(LARGE_INTEGER*);
 ULONG     WINAPI KeQueryTimeIncrement(void);

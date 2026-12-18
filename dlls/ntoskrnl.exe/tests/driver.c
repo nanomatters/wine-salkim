@@ -2562,6 +2562,51 @@ static void test_executable_pool(void)
 }
 #endif
 
+static void test_processor_numbers(void)
+{
+    NTSTATUS (WINAPI *get_number)(ULONG, PROCESSOR_NUMBER *);
+    ULONG (WINAPI *get_index)(PROCESSOR_NUMBER *);
+    ULONG (WINAPI *get_count)(USHORT);
+    KAFFINITY (WINAPI *get_mask)(USHORT);
+    PROCESSOR_NUMBER number;
+    KAFFINITY mask;
+    ULONG i, count;
+    NTSTATUS status;
+
+    get_number = get_proc_address("KeGetProcessorNumberFromIndex");
+    get_index = get_proc_address("KeGetProcessorIndexFromNumber");
+    get_count = get_proc_address("KeQueryActiveProcessorCountEx");
+    get_mask = get_proc_address("KeQueryGroupAffinity");
+    if (!get_number || !get_index || !get_count || !get_mask)
+    {
+        win_skip("Processor group functions are unavailable.\n");
+        return;
+    }
+
+    count = get_count(ALL_PROCESSOR_GROUPS);
+    for (i = 0; i < count; ++i)
+    {
+        memset(&number, 0xcc, sizeof(number));
+        status = get_number(i, &number);
+        ok(!status, "Processor %lu returned %#lx.\n", i, status);
+        if (status) continue;
+        mask = get_mask(number.Group);
+        ok(number.Number < 8 * sizeof(mask) && (mask & ((KAFFINITY)1 << number.Number)),
+                "Processor %u:%u missing from mask %#Ix.\n", number.Group, number.Number, mask);
+        ok(get_index(&number) == i, "Failed to round trip processor %lu.\n", i);
+    }
+
+    status = get_number(count, &number);
+    ok(status == STATUS_INVALID_PARAMETER, "Got status %#lx.\n", status);
+    ok(!get_mask(ALL_PROCESSOR_GROUPS), "Unexpected mask for invalid group.\n");
+    number.Group = ALL_PROCESSOR_GROUPS;
+    number.Number = number.Reserved = 0;
+    ok(get_index(&number) == INVALID_PROCESSOR_INDEX, "Invalid group accepted.\n");
+    number.Group = 0;
+    number.Number = 8 * sizeof(mask);
+    ok(get_index(&number) == INVALID_PROCESSOR_INDEX, "Invalid number accepted.\n");
+}
+
 static void test_affinity(void)
 {
     KAFFINITY (WINAPI *pKeSetSystemAffinityThreadEx)(KAFFINITY affinity);
@@ -3037,6 +3082,7 @@ static NTSTATUS main_test(DEVICE_OBJECT *device, IRP *irp, IO_STACK_LOCATION *st
 #if defined(__i386__) || defined(__x86_64__)
     test_executable_pool();
 #endif
+    test_processor_numbers();
     test_affinity();
     test_dpc();
     test_process_memory(test_input);
