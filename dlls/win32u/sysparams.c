@@ -2539,7 +2539,8 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
     {
         /* 4:3 */
         { 640,  480},
-        /* 16:9 */
+        /* Widescreen */
+        { 856,  480},
         { 960,  540},
     };
     static SIZE default_sizes[] =
@@ -2573,6 +2574,9 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
         {3840, 1600},
         /* 5:4 */
         {1280, 1024},
+        /* Keep extra 4:3 modes after common modes for PROTON_LIMIT_RESOLUTIONS. */
+        { 960,  720},
+        {1152,  864},
     };
     UINT max_width = devmode_get( maximum, DM_PELSWIDTH ), max_height = devmode_get( maximum, DM_PELSHEIGHT );
     SIZE *sizes, max_size = {.cx = max( max_width, max_height ), .cy = min( max_width, max_height )};

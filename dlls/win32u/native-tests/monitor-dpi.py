@@ -28,19 +28,19 @@ static int check_dpi(MONITOR_DPI_TYPE type, UINT expected_x, UINT expected_y)
     return 1;
 }
 
-static int check_virtual_mode(void)
+static int check_virtual_mode(DWORD width, DWORD height)
 {
     DEVMODEW mode = {.dmSize = sizeof(mode)}, current = {.dmSize = sizeof(current)};
     DWORD i;
 
     for (i = 0; EnumDisplaySettingsW(NULL, i, &mode); ++i)
     {
-        if (mode.dmPelsWidth != 2048 || mode.dmPelsHeight != 1536 || mode.dmBitsPerPel != 32)
+        if (mode.dmPelsWidth != width || mode.dmPelsHeight != height || mode.dmBitsPerPel != 32)
             continue;
         if (mode.dmFields & DM_DISPLAYFIXEDOUTPUT) return 1;
         if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN)) return 1;
         if (!EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &current) ||
-            current.dmPelsWidth != 2048 || current.dmPelsHeight != 1536 ||
+            current.dmPelsWidth != width || current.dmPelsHeight != height ||
             (current.dmFields & DM_DISPLAYFIXEDOUTPUT)) return 1;
         mode.dmFields |= DM_DISPLAYFIXEDOUTPUT;
         mode.dmDisplayFixedOutput = DMDFO_STRETCH;
@@ -53,8 +53,9 @@ static int check_virtual_mode(void)
 
 int main(int argc, char **argv)
 {
+    static const SIZE sizes[] = {{2048, 1536}, {1152, 864}, {856, 480}, {960, 720}, {2048, 1536}};
     DEVMODEW mode = {.dmSize = sizeof(mode)};
-    UINT x, y, dpi;
+    UINT x, y, dpi, i;
     int failed;
 
     if (argc != 4) return 2;
@@ -83,10 +84,13 @@ int main(int argc, char **argv)
     failed |= check_dpi(MDT_EFFECTIVE_DPI, dpi, dpi);
     failed |= check_dpi(MDT_ANGULAR_DPI, x ? x : 107, y ? y : 107);
     failed |= check_dpi(MDT_RAW_DPI, x ? x : 107, y ? y : 107);
-    if (check_virtual_mode())
+    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
     {
-        fprintf(stderr, "2048x1536 mode selection or scaling failed\n");
-        failed = 1;
+        if (check_virtual_mode(sizes[i].cx, sizes[i].cy))
+        {
+            fprintf(stderr, "%ldx%ld mode selection or scaling failed\n", sizes[i].cx, sizes[i].cy);
+            failed = 1;
+        }
     }
     ChangeDisplaySettingsW(NULL, 0);
     return failed;
