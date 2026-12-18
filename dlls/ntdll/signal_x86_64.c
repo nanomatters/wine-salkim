@@ -51,9 +51,22 @@ ALL_SYSCALLS
 /**************************************************************************
  *		__chkstk (NTDLL.@)
  *
- * Supposed to touch all the stack pages, but we shouldn't need that.
+ * Probe the caller's stack while preserving the allocation size in %rax.
  */
-__ASM_GLOBAL_FUNC( __chkstk, "ret" );
+__ASM_GLOBAL_FUNC( __chkstk,
+                   "testq %rax,%rax\n\t"
+                   "jz 3f\n\t"
+                   "leaq 8(%rsp),%r10\n\t"
+                   "movq %rax,%r11\n"
+                   "1:\tcmpq $0x1000,%r11\n\t"
+                   "jbe 2f\n\t"
+                   "subq $0x1000,%r10\n\t"
+                   "testb %al,(%r10)\n\t"
+                   "subq $0x1000,%r11\n\t"
+                   "jmp 1b\n"
+                   "2:\tsubq %r11,%r10\n\t"
+                   "testb %al,(%r10)\n\t"
+                   "3:\tret" );
 
 
 #ifdef __arm64ec_x64__

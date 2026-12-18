@@ -1561,7 +1561,7 @@
 @ stdcall ZwWriteFile(long long ptr ptr ptr ptr long ptr ptr) NtWriteFile
 @ stdcall -private ZwYieldExecution() NtYieldExecution
 @ stdcall -arch=!i386 __C_specific_handler(ptr long ptr ptr)
-@ cdecl -arch=!i386 -norelay __chkstk()
+@ cdecl -arch=!i386 -norelay __chkstk() ntdll.__chkstk
 @ cdecl -private -arch=i386 _CIcos()
 @ cdecl -private -arch=i386 _CIsin()
 @ cdecl -private -arch=i386 _CIsqrt()
@@ -1569,7 +1569,7 @@
 @ cdecl -arch=i386 -norelay -ret64 _alldiv(int64 int64)
 @ cdecl -arch=i386 -norelay _alldvrm(int64 int64)
 @ cdecl -arch=i386 -norelay -ret64 _allmul(int64 int64)
-@ cdecl -arch=i386 -norelay _alloca_probe()
+@ cdecl -arch=i386 -norelay _alloca_probe() ntdll._alloca_probe
 @ cdecl -arch=i386 -norelay -ret64 _allrem(int64 int64)
 @ cdecl -arch=i386 -norelay -ret64 _allshl(int64 long)
 @ cdecl -arch=i386 -norelay -ret64 _allshr(int64 long)
@@ -1577,7 +1577,7 @@
 @ cdecl -arch=i386 -norelay _aulldvrm(int64 int64)
 @ cdecl -arch=i386 -norelay -ret64 _aullrem(int64 int64)
 @ cdecl -arch=i386 -norelay -ret64 _aullshr(int64 long)
-@ cdecl -arch=i386 -norelay _chkstk()
+@ cdecl -arch=i386 -norelay _chkstk() ntdll._chkstk
 @ cdecl -arch=i386 _except_handler2(ptr ptr ptr ptr)
 @ cdecl -arch=i386 _except_handler3(ptr ptr ptr ptr)
 @ cdecl _finite(double)

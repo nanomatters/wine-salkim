@@ -2064,11 +2064,22 @@ static void __attribute__((naked)) arm64x_check_call(void)
 /**************************************************************************
  *		__chkstk_arm64ec (NTDLL.@)
  *
- * Supposed to touch all the stack pages, but we shouldn't need that.
+ * Probe the stack. The allocation size in x15 is measured in 16-byte units.
  */
 void __attribute__((naked)) __chkstk_arm64ec(void)
 {
-    asm( "ret" );
+    asm( "cbz x15, 3f\n\t"
+         "mov x16, sp\n\t"
+         "lsl x17, x15, #4\n"
+         "1:\tcmp x17, #0x1000\n\t"
+         "b.ls 2f\n\t"
+         "sub x16, x16, #0x1000\n\t"
+         "ldrb wzr, [x16]\n\t"
+         "sub x17, x17, #0x1000\n\t"
+         "b 1b\n"
+         "2:\tsub x16, x16, x17\n\t"
+         "ldrb wzr, [x16]\n\t"
+         "3:\tret" );
 }
 
 

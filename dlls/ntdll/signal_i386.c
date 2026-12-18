@@ -613,8 +613,18 @@ __ASM_STDCALL_FUNC( NtCurrentTeb, 0, "movl %fs:0x18,%eax\n\tret" )
  *           _chkstk   (NTDLL.@)
  */
 __ASM_GLOBAL_FUNC( _chkstk,
-                   "negl %eax\n\t"
-                   "addl %esp,%eax\n\t"
+                   "pushl %ecx\n\t"
+                   "leal 4(%esp),%ecx\n\t"
+                   "1:\tcmpl $0x1000,%eax\n\t"
+                   "jbe 2f\n\t"
+                   "subl $0x1000,%ecx\n\t"
+                   "testb %al,(%ecx)\n\t"
+                   "subl $0x1000,%eax\n\t"
+                   "jmp 1b\n"
+                   "2:\tsubl %eax,%ecx\n\t"
+                   "testb %al,(%ecx)\n\t"
+                   "movl %ecx,%eax\n\t"
+                   "popl %ecx\n\t"
                    "xchgl %esp,%eax\n\t"
                    "movl 0(%eax),%eax\n\t"  /* copy return address from old location */
                    "movl %eax,0(%esp)\n\t"
@@ -623,13 +633,7 @@ __ASM_GLOBAL_FUNC( _chkstk,
 /**************************************************************************
  *           _alloca_probe   (NTDLL.@)
  */
-__ASM_GLOBAL_FUNC( _alloca_probe,
-                   "negl %eax\n\t"
-                   "addl %esp,%eax\n\t"
-                   "xchgl %esp,%eax\n\t"
-                   "movl 0(%eax),%eax\n\t"  /* copy return address from old location */
-                   "movl %eax,0(%esp)\n\t"
-                   "ret" )
+__ASM_GLOBAL_FUNC( _alloca_probe, "jmp " __ASM_NAME("_chkstk") )
 
 
 /**********************************************************************

@@ -62,10 +62,29 @@ DEFINE_SYSCALL_HELPER32()
 /**************************************************************************
  *		__chkstk (NTDLL.@)
  *
- * Incoming r4 contains words to allocate, converting to bytes then return
+ * Probe the stack and return the allocation size in bytes in r4.
  */
-__ASM_GLOBAL_FUNC( __chkstk, "lsl r4, r4, #2\n\t"
-                             "bx lr" )
+__ASM_GLOBAL_FUNC( __chkstk,
+                   "push {r5,lr}\n\t"
+                   ".seh_save_regs {r5,lr}\n\t"
+                   ".seh_endprologue\n\t"
+                   "lsl r4, r4, #2\n\t"
+                   "cmp r4, #0\n\t"
+                   "beq 3f\n\t"
+                   "mov r5, r4\n\t"
+                   "add r12, sp, #8\n"
+                   "1:\tcmp r5, #0x1000\n\t"
+                   "bls 2f\n\t"
+                   "sub r12, r12, #0x1000\n\t"
+                   "ldrb lr, [r12]\n\t"
+                   "sub r5, r5, #0x1000\n\t"
+                   "b 1b\n"
+                   "2:\tsub r12, r12, r5\n\t"
+                   "ldrb lr, [r12]\n\t"
+                   "3:\t.seh_startepilogue\n\t"
+                   "pop {r5,pc}\n\t"
+                   ".seh_save_regs {r5,lr}\n\t"
+                   ".seh_endepilogue" )
 
 /***********************************************************************
  *		RtlCaptureContext (NTDLL.@)
