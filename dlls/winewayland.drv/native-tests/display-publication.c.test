@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wctype.h>
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "windef.h"
@@ -216,12 +217,12 @@ static BOOL NtUserGetObjectInformation(HANDLE handle, INT index, void *buffer, D
     return FALSE;
 }
 
-static int mock_wcscmp(const WCHAR *a, const WCHAR *b)
+static int mock_wcsicmp(const WCHAR *a, const WCHAR *b)
 {
-    while (*a && *a == *b) { ++a; ++b; }
-    return *a - *b;
+    while (*a && towlower(*a) == towlower(*b)) { ++a; ++b; }
+    return (int)towlower(*a) - (int)towlower(*b);
 }
-#define wcscmp mock_wcscmp
+#define wcsicmp mock_wcsicmp
 
 /* Service display branches are present in the extracted function. */
 static void clear_display_devices(void) { assert(!"unexpected service window station"); }
