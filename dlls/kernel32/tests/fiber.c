@@ -34,6 +34,7 @@ static void (WINAPI *pDeleteFiber)(LPVOID);
 static LPVOID (WINAPI *pConvertThreadToFiberEx)(LPVOID,DWORD);
 static LPVOID (WINAPI *pCreateFiberEx)(SIZE_T,SIZE_T,DWORD,LPFIBER_START_ROUTINE,LPVOID);
 static BOOL (WINAPI *pIsThreadAFiber)(void);
+static BOOL (WINAPI *pSetThreadStackGuarantee)(ULONG *);
 static DWORD (WINAPI *pFlsAlloc)(PFLS_CALLBACK_FUNCTION);
 static BOOL (WINAPI *pFlsFree)(DWORD);
 static PVOID (WINAPI *pFlsGetValue)(DWORD);
@@ -67,6 +68,7 @@ static VOID init_funcs(void)
     X(ConvertThreadToFiberEx);
     X(CreateFiberEx);
     X(IsThreadAFiber);
+    X(SetThreadStackGuarantee);
     X(FlsAlloc);
     X(FlsFree);
     X(FlsGetValue);
@@ -180,6 +182,35 @@ static void test_ConvertFiberToThread(void)
     }
 }
 
+static void WINAPI stack_guarantee_proc(void *parent)
+{
+    ULONG size = 0x20000;
+
+    ok( pSetThreadStackGuarantee(&size), "SetThreadStackGuarantee failed: %lu.\n", GetLastError() );
+    pSwitchToFiber(parent);
+    size = 0;
+    ok( pSetThreadStackGuarantee(&size), "SetThreadStackGuarantee failed: %lu.\n", GetLastError() );
+    ok( size == 0x20000, "Resumed fiber has stack guarantee %#lx.\n", size );
+    pSwitchToFiber(parent);
+}
+
+static void test_fiber_stack_guarantee(void)
+{
+    ULONG initial = 0, size = 0;
+    void *fiber;
+
+    if (!pSetThreadStackGuarantee) return;
+    ok( pSetThreadStackGuarantee(&initial), "SetThreadStackGuarantee failed: %lu.\n", GetLastError() );
+    fiber = pCreateFiber(0, stack_guarantee_proc, fibers[0]);
+    ok( !!fiber, "CreateFiber failed: %lu.\n", GetLastError() );
+    if (!fiber) return;
+    pSwitchToFiber(fiber);
+    ok( pSetThreadStackGuarantee(&size), "SetThreadStackGuarantee failed: %lu.\n", GetLastError() );
+    ok( size == initial, "Parent stack guarantee changed from %#lx to %#lx.\n", initial, size );
+    pSwitchToFiber(fiber);
+    pDeleteFiber(fiber);
+}
+
 static void test_FiberHandling(void)
 {
     fiberCount = 0;
@@ -212,6 +243,7 @@ static void test_FiberHandling(void)
     }
     else win_skip( "CreateFiberEx not present\n" );
 
+    test_fiber_stack_guarantee();
     if (pIsThreadAFiber) ok(pIsThreadAFiber(), "IsThreadAFiber reported FALSE\n");
     test_ConvertFiberToThread();
     if (pIsThreadAFiber) ok(!pIsThreadAFiber(), "IsThreadAFiber reported TRUE\n");
