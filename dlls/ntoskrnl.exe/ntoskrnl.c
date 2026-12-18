@@ -1484,7 +1484,7 @@ PIRP WINAPI IoBuildSynchronousFsdRequest(ULONG majorfunc, PDEVICE_OBJECT device,
     return irp;
 }
 
-static void build_driver_keypath( const WCHAR *name, UNICODE_STRING *keypath )
+static BOOL build_driver_keypath( const WCHAR *name, UNICODE_STRING *keypath )
 {
     static const WCHAR driverW[] = {'\\','D','r','i','v','e','r','\\',0};
     WCHAR *str;
@@ -1493,18 +1493,19 @@ static void build_driver_keypath( const WCHAR *name, UNICODE_STRING *keypath )
     if (wcsncmp( name, servicesW, lstrlenW(servicesW) ) == 0)
     {
         FIXME( "Driver name %s is malformed as the keypath\n", debugstr_w(name) );
-        RtlCreateUnicodeString( keypath, name );
-        return;
+        return RtlCreateUnicodeString( keypath, name );
     }
     if (wcsncmp( name, driverW, lstrlenW(driverW) ) == 0)
         name += lstrlenW(driverW);
     else
         FIXME( "Driver name %s does not properly begin with \\Driver\\\n", debugstr_w(name) );
 
-    str = HeapAlloc( GetProcessHeap(), 0, sizeof(servicesW) + lstrlenW(name)*sizeof(WCHAR));
+    if (!(str = HeapAlloc( GetProcessHeap(), 0, sizeof(servicesW) + lstrlenW(name) * sizeof(WCHAR) )))
+        return FALSE;
     lstrcpyW( str, servicesW );
     lstrcatW( str, name );
     RtlInitUnicodeString( keypath, str );
+    return TRUE;
 }
 
 
@@ -1561,7 +1562,11 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
     driver->driver_obj.DriverInit      = init;
     driver->driver_obj.DriverExtension = &driver->driver_extension;
     driver->driver_extension.DriverObject   = &driver->driver_obj;
-    build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->driver_extension.ServiceKeyName );
+    if (!build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->driver_extension.ServiceKeyName ))
+    {
+        free_driver_object( driver );
+        return STATUS_NO_MEMORY;
+    }
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         driver->driver_obj.MajorFunction[i] = unhandled_irp;
     list_init( &driver->root_pnp_devices );

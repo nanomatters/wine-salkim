@@ -3709,6 +3709,9 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, PUNICODE_STRING registry)
 
     DbgPrint("loading driver\n");
 
+    RtlInitUnicodeString(&nameW, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WineTestDriver");
+    ok(registry && RtlEqualUnicodeString(registry, &nameW, TRUE), "Unexpected driver registry path.\n");
+
     driver_obj = driver;
 
     /* Allow unloading of the driver */
