@@ -2548,6 +2548,7 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
         { 800,  600},
         {1024,  768},
         {1600, 1200},
+        {2048, 1536},
         /* 16:9 */
         {1280,  720},
         {1600,  900},

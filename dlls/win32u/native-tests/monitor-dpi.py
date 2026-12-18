@@ -28,6 +28,29 @@ static int check_dpi(MONITOR_DPI_TYPE type, UINT expected_x, UINT expected_y)
     return 1;
 }
 
+static int check_virtual_mode(void)
+{
+    DEVMODEW mode = {.dmSize = sizeof(mode)}, current = {.dmSize = sizeof(current)};
+    DWORD i;
+
+    for (i = 0; EnumDisplaySettingsW(NULL, i, &mode); ++i)
+    {
+        if (mode.dmPelsWidth != 2048 || mode.dmPelsHeight != 1536 || mode.dmBitsPerPel != 32)
+            continue;
+        if (mode.dmFields & DM_DISPLAYFIXEDOUTPUT) return 1;
+        if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN)) return 1;
+        if (!EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &current) ||
+            current.dmPelsWidth != 2048 || current.dmPelsHeight != 1536 ||
+            (current.dmFields & DM_DISPLAYFIXEDOUTPUT)) return 1;
+        mode.dmFields |= DM_DISPLAYFIXEDOUTPUT;
+        mode.dmDisplayFixedOutput = DMDFO_STRETCH;
+        if (ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN)) return 1;
+        return !EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &current) ||
+               !(current.dmFields & DM_DISPLAYFIXEDOUTPUT) || current.dmDisplayFixedOutput != DMDFO_STRETCH;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     DEVMODEW mode = {.dmSize = sizeof(mode)};
@@ -60,6 +83,11 @@ int main(int argc, char **argv)
     failed |= check_dpi(MDT_EFFECTIVE_DPI, dpi, dpi);
     failed |= check_dpi(MDT_ANGULAR_DPI, x ? x : 107, y ? y : 107);
     failed |= check_dpi(MDT_RAW_DPI, x ? x : 107, y ? y : 107);
+    if (check_virtual_mode())
+    {
+        fprintf(stderr, "2048x1536 mode selection or scaling failed\n");
+        failed = 1;
+    }
     ChangeDisplaySettingsW(NULL, 0);
     return failed;
 }
