@@ -1585,7 +1585,7 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
 
     status = driver->driver_obj.DriverInit( &driver->driver_obj, &registry_path );
     RtlFreeUnicodeString( &registry_path );
-    if (status)
+    if (!NT_SUCCESS(status))
     {
         IoDeleteDriver( &driver->driver_obj );
         return status;

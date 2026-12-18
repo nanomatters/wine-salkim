@@ -657,6 +657,12 @@ static void test_load_driver(void)
     ok(first == STATUS_NOT_IMPLEMENTED || first == STATUS_FAILED_DRIVER_ENTRY, "First load returned %#lx.\n", first);
     ret = ZwLoadDriver(&name);
     ok(ret == first, "Second load returned %#lx, expected %#lx.\n", ret, first);
+
+    RtlInitUnicodeString(&name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WineTestDriverInfo");
+    ret = ZwLoadDriver(&name);
+    ok(NT_SUCCESS(ret), "Loading a driver returning an informational status failed, status %#lx.\n", ret);
+    ret = ZwUnloadDriver(&name);
+    ok(!ret, "Unloading the driver failed, status %#lx.\n", ret);
 }
 
 static NTSTATUS wait_single(void *obj, ULONGLONG timeout)

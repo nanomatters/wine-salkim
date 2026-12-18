@@ -3394,9 +3394,9 @@ static void test_pnp_tree_driver(struct testsign_context *ctx)
 
 START_TEST(ntoskrnl)
 {
-    WCHAR filename[MAX_PATH], filename2[MAX_PATH], filename3[MAX_PATH];
+    WCHAR filename[MAX_PATH], filename2[MAX_PATH], filename3[MAX_PATH], info_filename[MAX_PATH];
     struct testsign_context ctx;
-    SC_HANDLE service, service2, service3;
+    SC_HANDLE service, service2, service3, info_service;
     BOOL ret, is_wow64;
     HANDLE mapping;
     DWORD written;
@@ -3440,6 +3440,7 @@ START_TEST(ntoskrnl)
     }
     service2 = load_driver(&ctx, filename2, L"driver2.dll", L"WineTestDriver2");
     service3 = load_driver(&ctx, filename3, L"driver3.dll", L"WineTestDriver3");
+    info_service = load_driver(&ctx, info_filename, L"driver2.dll", L"WineTestDriverInfo");
 
     device = CreateFileA("\\\\.\\WineTestDriver", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
     ok(device != INVALID_HANDLE_VALUE, "failed to open device: %lu\n", GetLastError());
@@ -3448,6 +3449,14 @@ START_TEST(ntoskrnl)
 
     main_test();
     todo_wine ok(modified_value == 0xdeadbeeffeedcafe, "Got unexpected value %#I64x.\n", modified_value);
+
+    if (info_service)
+    {
+        DeleteService(info_service);
+        CloseServiceHandle(info_service);
+        ret = DeleteFileW(info_filename);
+        ok(ret, "DeleteFile failed: %lu\n", GetLastError());
+    }
 
     test_overlapped();
     test_load_driver(service2);

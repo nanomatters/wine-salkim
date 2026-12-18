@@ -41,9 +41,14 @@ static void WINAPI driver_Unload(DRIVER_OBJECT *driver)
 
 NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
 {
+    UNICODE_STRING info = RTL_CONSTANT_STRING(L"WineTestDriverInfo");
+
     DbgPrint("loading driver2\n");
 
     driver->DriverUnload = driver_Unload;
+
+    if (RtlEqualUnicodeString(&driver->DriverExtension->ServiceKeyName, &info, TRUE))
+        return STATUS_OBJECT_NAME_EXISTS;
 
     return STATUS_SUCCESS;
 }
