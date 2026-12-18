@@ -1068,16 +1068,20 @@ void WINAPI RtlUserThreadStart( PRTL_THREAD_START_ROUTINE entry, void *arg )
 extern void CDECL DECLSPEC_NORETURN signal_start_thread( CONTEXT *ctx );
 __ASM_GLOBAL_FUNC( signal_start_thread,
                    "movq %rcx,%rbx\n\t"        /* context */
-                   /* clear the thread stack */
+                   /* clear only committed pages below the initial context */
                    "andq $~0xfff,%rcx\n\t"     /* round down to page size */
                    "leaq -0xf000(%rcx),%rdi\n\t"
+                   "cmpq %gs:0x10,%rdi\n\t"    /* Tib.StackLimit */
+                   "cmovbq %gs:0x10,%rdi\n\t"
+                   "cmpq %rcx,%rdi\n\t"
+                   "jae 1f\n\t"
                    "movq %rdi,%rsp\n\t"
                    "subq %rdi,%rcx\n\t"
                    "xorl %eax,%eax\n\t"
                    "shrq $3,%rcx\n\t"
                    "rep; stosq\n\t"
                    /* switch to the initial context */
-                   "leaq -32(%rbx),%rsp\n\t"
+                   "1:\tleaq -32(%rbx),%rsp\n\t"
                    "movq %rbx,%rcx\n\t"
                    "movl $1,%edx\n\t"
                    "call " __ASM_NAME("NtContinue") )

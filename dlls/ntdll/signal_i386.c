@@ -525,17 +525,21 @@ void call_thread_func( PRTL_THREAD_START_ROUTINE entry, void *arg )
 extern void CDECL DECLSPEC_NORETURN signal_start_thread( CONTEXT *ctx );
 __ASM_GLOBAL_FUNC( signal_start_thread,
                    "movl 4(%esp),%esi\n\t"   /* context */
-                   "leal -12(%esi),%edi\n\t"
-                   /* clear the thread stack */
-                   "andl $~0xfff,%edi\n\t"   /* round down to page size */
-                   "movl $0xf000,%ecx\n\t"
-                   "subl %ecx,%edi\n\t"
+                   "leal -12(%esi),%ecx\n\t"
+                   /* clear only committed pages below the initial context */
+                   "andl $~0xfff,%ecx\n\t"   /* round down to page size */
+                   "leal -0xf000(%ecx),%edi\n\t"
+                   "cmpl %fs:0x8,%edi\n\t"  /* Tib.StackLimit */
+                   "cmovbl %fs:0x8,%edi\n\t"
+                   "cmpl %ecx,%edi\n\t"
+                   "jae 1f\n\t"
                    "movl %edi,%esp\n\t"
+                   "subl %edi,%ecx\n\t"
                    "xorl %eax,%eax\n\t"
                    "shrl $2,%ecx\n\t"
                    "rep; stosl\n\t"
                    /* switch to the initial context */
-                   "leal -12(%esi),%esp\n\t"
+                   "1:\tleal -12(%esi),%esp\n\t"
                    "movl $1,4(%esp)\n\t"
                    "movl %esi,(%esp)\n\t"
                    "call " __ASM_STDCALL("NtContinue", 8) )

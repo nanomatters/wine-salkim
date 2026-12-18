@@ -1838,6 +1838,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     size_t stack_size;
     NTSTATUS status;
     XSAVE_AREA_HEADER *src_xs;
+    WOW_TEB *wow_teb;
     void *callback;
 
     status = send_debug_event( data, rec, context, TRUE );
@@ -1850,9 +1851,24 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     /* fix up instruction pointer in context for EXCEPTION_BREAKPOINT */
     if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Rip--;
 
-    rsp = is_16bit(sigcontext) ? get_wow_teb(data->teb)->SystemReserved1[0] : RSP_sig(sigcontext);
+    rsp = RSP_sig(sigcontext);
+    if (is_16bit(sigcontext) && (wow_teb = get_wow_teb( data->teb ))) rsp = wow_teb->SystemReserved1[0];
     rsp &= ~(ULONG_PTR)15;
     stack_size = rsp - ((rsp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
+    if (rsp <= stack_size)  /* no address space for the exception frame */
+    {
+        rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+        status = send_debug_event( data, rec, context, FALSE );
+        if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
+            restore_context( data, xcontext, sigcontext );
+        else
+        {
+            ERR( "Cannot dispatch exception %#x at %p with stack pointer %p\n",
+                 rec->ExceptionCode, rec->ExceptionAddress, (void *)rsp );
+            NtTerminateProcess( NtCurrentProcess(), rec->ExceptionCode );
+        }
+        return;
+    }
     stack = virtual_setup_exception( data, (void *)rsp, stack_size, rec );
     stack->rec               = *rec;
     stack->context           = *context;
@@ -1897,11 +1913,12 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG64 rsp = context ? context->Rsp : frame->rsp;
     struct apc_stack_layout *stack;
+    NTSTATUS ret;
 
     if (flags & ~SERVER_USER_APC_CALLBACK_DATA_CONTEXT) FIXME( "flags %#x are not supported.\n", flags );
 
-    rsp &= ~15;
-    stack = (struct apc_stack_layout *)rsp - 1;
+    stack = (struct apc_stack_layout *)((rsp & ~(ULONG_PTR)15) - sizeof(*stack));
+    if ((ret = virtual_prepare_stack( data, (void *)rsp, stack ))) return ret;
     if (context)
     {
         memmove( &stack->context, context, sizeof(stack->context) );
@@ -1958,10 +1975,11 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
 {
     struct syscall_frame *frame = get_syscall_frame( data );
     struct exc_stack_layout *stack;
-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
+    NTSTATUS status;
 
-    if (status) return status;
     stack = (struct exc_stack_layout *)((context->Rsp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
+    if ((status = virtual_prepare_stack( data, (void *)context->Rsp, stack ))) return status;
+    if ((status = NtSetContextThread( GetCurrentThread(), context ))) return status;
     memmove( &stack->context, context, sizeof(*context) );
 
     if ((context->ContextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE)
@@ -2147,8 +2165,10 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG64 rsp = (frame->rsp - offsetof( struct callback_stack_layout, args_data[len] )) & ~15;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)rsp;
+    NTSTATUS status;
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
+    if ((status = virtual_prepare_stack( data, (void *)frame->rsp, stack ))) return status;
 
     stack->args              = stack->args_data;
     stack->len               = len;
@@ -3446,6 +3466,7 @@ __attribute__((used)) void init_syscall_frame( LPTHREAD_START_ROUTINE entry, voi
     struct amd64_thread_data *thread_data = amd64_thread_data( data );
     CONTEXT *ctx, context = { 0 };
     I386_CONTEXT *wow_context;
+    NTSTATUS status;
     void *callback;
 
     assert( thread_data->frame_size == frame_size );
@@ -3522,7 +3543,9 @@ __attribute__((used)) void init_syscall_frame( LPTHREAD_START_ROUTINE entry, voi
         }
     }
 
-    ctx = (CONTEXT *)((ULONG_PTR)context.Rsp & ~15) - 1;
+    ctx = (CONTEXT *)((context.Rsp & ~(ULONG_PTR)15) - sizeof(*ctx));
+    if ((status = virtual_prepare_stack( data, (void *)context.Rsp, (void *)((ULONG_PTR)ctx - 8) )))
+        abort_thread( status );
     *ctx = context;
     ctx->ContextFlags = CONTEXT_FULL;
     frame->instrumentation_rip = 0;

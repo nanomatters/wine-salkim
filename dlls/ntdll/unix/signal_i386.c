@@ -1670,8 +1670,10 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG esp = context ? context->Esp : frame->esp;
     struct apc_stack_layout *stack = (struct apc_stack_layout *)esp - 1;
+    NTSTATUS ret;
 
     if (flags) FIXME( "flags %#x are not supported.\n", flags );
+    if ((ret = virtual_prepare_stack( data, (void *)esp, stack ))) return ret;
 
     if (!context)
     {
@@ -1711,10 +1713,11 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     struct syscall_frame *frame = get_syscall_frame( data );
     struct exc_stack_layout *stack;
     XSAVE_AREA_HEADER *src_xs;
-
-    if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Eip--;
+    NTSTATUS status;
 
     stack = (struct exc_stack_layout *)((frame->esp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
+    if ((status = virtual_prepare_stack( data, (void *)frame->esp, stack ))) return status;
+    if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Eip--;
     stack->rec_ptr      = &stack->rec;
     stack->context_ptr  = &stack->context;
     stack->rec          = *rec;
@@ -1864,8 +1867,10 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG esp = (frame->esp - offsetof(struct callback_stack_layout, args_data[len])) & ~3;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)esp;
+    NTSTATUS status;
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
+    if ((status = virtual_prepare_stack( data, (void *)frame->esp, stack ))) return status;
 
     stack->eip  = frame->eip;
     stack->id   = id;
@@ -2682,6 +2687,7 @@ __attribute__((used)) void init_syscall_frame( LPTHREAD_START_ROUTINE entry, voi
     struct x86_thread_data *thread_data = x86_thread_data( data );
     CONTEXT *ctx, context = { CONTEXT_ALL };
     DWORD *stack;
+    NTSTATUS status;
 
     ldt_set_fs( thread_data->fs, teb );
     thread_data->gs = get_gs();
@@ -2722,6 +2728,8 @@ __attribute__((used)) void init_syscall_frame( LPTHREAD_START_ROUTINE entry, voi
     }
 
     ctx = (CONTEXT *)((ULONG_PTR)context.Esp & ~3) - 1;
+    if ((status = virtual_prepare_stack( data, (void *)context.Esp, (DWORD *)ctx - 5 )))
+        abort_thread( status );
     *ctx = context;
     ctx->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
     memset( &frame->xstate, 0, sizeof(frame->xstate) );

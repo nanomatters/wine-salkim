@@ -1120,6 +1120,20 @@ LPVOID WINAPI DECLSPEC_HOTPATCH CreateFiberEx( SIZE_T stack_commit, SIZE_T stack
     struct fiber_data *fiber;
     INITIAL_TEB stack;
 
+    /* RtlCreateUserStack can commit the entire reservation, leaving no guard for the fiber. */
+    if (!stack_commit || !stack_reserve)
+    {
+        IMAGE_NT_HEADERS *nt = RtlImageNtHeader( NtCurrentTeb()->Peb->ImageBaseAddress );
+        if (!stack_commit) stack_commit = nt->OptionalHeader.SizeOfStackCommit;
+        if (!stack_reserve) stack_reserve = nt->OptionalHeader.SizeOfStackReserve;
+    }
+    if (stack_commit > ~(SIZE_T)0 - 0x2000)
+    {
+        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+        return NULL;
+    }
+    stack_reserve = max( stack_reserve, stack_commit + 0x2000 );
+
     if (!(fiber = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*fiber) )))
     {
         SetLastError( ERROR_NOT_ENOUGH_MEMORY );

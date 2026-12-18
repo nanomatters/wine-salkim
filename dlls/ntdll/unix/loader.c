@@ -1442,6 +1442,8 @@ static const unixlib_entry_t unix_call_funcs[] =
     steamclient_setup_trampolines,
     debugstr_pc,
     unixcall_compat_wine_nt_to_unix_file_name,
+    unixcall_commit_user_stack,
+    unixcall_prepare_user_stack,
 };
 
 
@@ -1541,6 +1543,8 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
     wow64_steamclient_setup_trampolines,
     wow64_debugstr_pc,
     wow64_compat_wine_nt_to_unix_file_name,
+    unixcall_commit_user_stack,
+    unixcall_prepare_user_stack,
 };
 
 #endif  /* _WIN64 */
@@ -2536,6 +2540,7 @@ static void hacks_init(void)
 static void start_main_thread(void)
 {
     TEB *teb = virtual_alloc_first_teb();
+    NTSTATUS status;
 
     dbg_init();
     startup_info_size = server_init_process();
@@ -2552,7 +2557,8 @@ static void start_main_thread(void)
     init_startup_info();
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
     set_load_order_app_name( main_wargv[0] );
-    init_thread_stack( teb, 0, 0, 0 );
+    if ((status = init_thread_stack( teb, 0, 0, 0 )))
+        fatal_error( "could not allocate the main thread stack, status %x\n", status );
     NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
     load_ntdll();
     load_wow64_ntdll( main_image_info.Machine );

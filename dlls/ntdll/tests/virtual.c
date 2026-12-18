@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <setjmp.h>
 #include <stdio.h>
 
 #include "ntstatus.h"
@@ -1009,6 +1010,7 @@ struct test_stack_size_thread_args
 {
     DWORD expect_committed;
     DWORD expect_reserved;
+    BOOL inherit_commit;
 };
 
 static void DECLSPEC_NOINLINE force_stack_grow(void)
@@ -1035,12 +1037,14 @@ static DWORD WINAPI test_stack_size_thread(void *ptr)
     MEMORY_BASIC_INFORMATION mbi;
     NTSTATUS status;
     SIZE_T size, guard_size;
-    DWORD committed, reserved;
+    DWORD committed, reserved, expect_grown;
     void *addr;
 
     committed = (char *)NtCurrentTeb()->Tib.StackBase - (char *)NtCurrentTeb()->Tib.StackLimit;
     reserved = (char *)NtCurrentTeb()->Tib.StackBase - (char *)NtCurrentTeb()->DeallocationStack;
-    todo_wine ok( committed == args->expect_committed || broken(committed == 0x1000), "unexpected stack committed size %lx, expected %lx\n", committed, args->expect_committed );
+    ok( committed == args->expect_committed ||
+        (args->inherit_commit && args->expect_committed == 0x2000 && committed == 0x1000) ||
+        broken(committed == 0x1000), "unexpected stack committed size %lx, expected %lx\n", committed, args->expect_committed );
     ok( reserved == args->expect_reserved, "unexpected stack reserved size %lx, expected %lx\n", reserved, args->expect_reserved );
 
     addr = (char *)NtCurrentTeb()->DeallocationStack;
@@ -1058,7 +1062,8 @@ static DWORD WINAPI test_stack_size_thread(void *ptr)
 
     committed = (char *)NtCurrentTeb()->Tib.StackBase - (char *)NtCurrentTeb()->Tib.StackLimit;
     reserved = (char *)NtCurrentTeb()->Tib.StackBase - (char *)NtCurrentTeb()->DeallocationStack;
-    todo_wine ok( committed == 0x9000, "unexpected stack committed size %lx, expected 9000\n", committed );
+    expect_grown = max( args->expect_committed, 0x9000 );
+    ok( committed == expect_grown, "unexpected stack committed size %lx, expected %lx\n", committed, expect_grown );
     ok( reserved == args->expect_reserved, "unexpected stack reserved size %lx, expected %lx\n", reserved, args->expect_reserved );
 
 
@@ -1106,6 +1111,7 @@ static DWORD WINAPI test_stack_size_thread(void *ptr)
 
 static DWORD WINAPI test_stack_growth_thread(void *ptr)
 {
+    struct test_stack_size_thread_args *args = ptr;
     MEMORY_BASIC_INFORMATION mbi;
     NTSTATUS status;
     SIZE_T size, guard_size;
@@ -1115,7 +1121,7 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
     void *tmp;
 
     test_stack_size_thread( ptr );
-    if (!is_win64) return 0;
+    if (!is_win64 || args->expect_committed > 0x9000) return 0;
 
     addr = (char *)NtCurrentTeb()->DeallocationStack;
     status = NtQueryVirtualMemory( NtCurrentProcess(), addr, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
@@ -1218,16 +1224,16 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
     size = 0x1000;
     status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE | PAGE_GUARD, &prot );
     ok( !status, "NtProtectVirtualMemory returned %08lx\n", status );
-    todo_wine ok( prot == PAGE_READWRITE, "unexpected prot %#lx, expected %#x\n", prot, PAGE_READWRITE );
+    ok( prot == PAGE_READWRITE, "unexpected prot %#lx, expected %#x\n", prot, PAGE_READWRITE );
 
     committed = (char *)NtCurrentTeb()->Tib.StackBase - (char *)NtCurrentTeb()->Tib.StackLimit;
     todo_wine ok( committed == 0x6000, "unexpected stack committed size %lx, expected 6000\n", committed );
 
     status = NtQueryVirtualMemory( NtCurrentProcess(), (char *)addr - 0x2000, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
-    todo_wine ok( mbi.RegionSize == 0x2000, "unexpected RegionSize %I64x, expected 2000\n", (UINT64)mbi.RegionSize );
+    ok( mbi.RegionSize == 0x2000, "unexpected RegionSize %I64x, expected 2000\n", (UINT64)mbi.RegionSize );
     ok( mbi.State == MEM_COMMIT, "unexpected State %#lx, expected %#x\n", mbi.State, MEM_COMMIT );
-    todo_wine ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
+    ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
 
     status = NtQueryVirtualMemory( NtCurrentProcess(), addr, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
@@ -1240,7 +1246,7 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
     todo_wine ok( mbi.RegionSize == 0x6000, "unexpected RegionSize %I64x, expected 6000\n", (UINT64)mbi.RegionSize );
     ok( mbi.State == MEM_COMMIT, "unexpected State %#lx, expected %#x\n", mbi.State, MEM_COMMIT );
-    todo_wine ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
+    ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
 
 
     /* clearing the guard pages doesn't change StackLimit back */
@@ -1251,7 +1257,7 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
     size = 0x1000;
     status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE | PAGE_GUARD, &prot );
     ok( !status, "NtProtectVirtualMemory returned %08lx\n", status );
-    todo_wine ok( prot == PAGE_READWRITE, "unexpected prot %#lx, expected %#x\n", prot, PAGE_READWRITE );
+    ok( prot == PAGE_READWRITE, "unexpected prot %#lx, expected %#x\n", prot, PAGE_READWRITE );
 
     committed = (char *)NtCurrentTeb()->Tib.StackBase - (char *)NtCurrentTeb()->Tib.StackLimit;
     todo_wine ok( committed == 0x6000, "unexpected stack committed size %lx, expected 6000\n", committed );
@@ -1275,6 +1281,96 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
 
 static DWORD WINAPI test_stack_size_dummy_thread(void *ptr)
 {
+    return 0;
+}
+
+static jmp_buf stack_jmpbuf;
+static TEB *volatile stack_test_teb;
+static EXCEPTION_RECORD stack_exception;
+
+static LONG CALLBACK stack_access_handler( EXCEPTION_POINTERS *ptrs )
+{
+    EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
+
+    if (NtCurrentTeb() != stack_test_teb ||
+        (rec->ExceptionCode != STATUS_ACCESS_VIOLATION && rec->ExceptionCode != STATUS_STACK_OVERFLOW &&
+         rec->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION))
+        return EXCEPTION_CONTINUE_SEARCH;
+    stack_test_teb = NULL;
+    stack_exception = *rec;
+    longjmp( stack_jmpbuf, 1 );
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static NTSTATUS touch_stack_pages( volatile char *top, const char *bottom, BOOL write )
+{
+    if (setjmp( stack_jmpbuf )) return stack_exception.ExceptionCode;
+    stack_test_teb = NtCurrentTeb();
+    for (;; top -= page_size)
+    {
+        if (write) *top = 0;
+        else (void)*top;
+        if (top <= bottom) break;
+    }
+    stack_test_teb = NULL;
+    return STATUS_SUCCESS;
+}
+
+static DWORD WINAPI test_stack_access_thread(void *arg)
+{
+    TEB *teb = NtCurrentTeb();
+    char *base = teb->DeallocationStack, *addr = base + page_size;
+    char *limit = teb->Tib.StackLimit;
+    MEMORY_BASIC_INFORMATION mbi;
+    NTSTATUS status;
+    unsigned int i;
+    void *handler;
+    SIZE_T size;
+    BOOL ret;
+
+    handler = RtlAddVectoredExceptionHandler( TRUE, stack_access_handler );
+    ok( !!handler, "Failed to install exception handler.\n" );
+    if (!handler) return 0;
+
+    for (i = 0; i < 2; ++i)
+    {
+        winetest_push_context( "%s", i ? "write" : "read" );
+        status = touch_stack_pages( addr, addr, i );
+        ok( status == STATUS_ACCESS_VIOLATION, "Got status %#lx.\n", status );
+        if (status == STATUS_ACCESS_VIOLATION)
+        {
+            ok( stack_exception.NumberParameters == 2, "Got %lu parameters.\n", stack_exception.NumberParameters );
+            ok( stack_exception.ExceptionInformation[0] == i, "Got access type %Ix.\n",
+                stack_exception.ExceptionInformation[0] );
+            ok( (void *)stack_exception.ExceptionInformation[1] == addr, "Got fault address %p, expected %p.\n",
+                (void *)stack_exception.ExceptionInformation[1], addr );
+        }
+        size = VirtualQuery( addr, &mbi, sizeof(mbi) );
+        ok( size == sizeof(mbi), "VirtualQuery returned %Iu.\n", size );
+        if (size) ok( mbi.State == MEM_RESERVE, "Got state %#lx.\n", mbi.State );
+        ok( teb->Tib.StackLimit == limit, "Stack limit moved from %p to %p.\n", limit, teb->Tib.StackLimit );
+        winetest_pop_context();
+    }
+
+    /* A decommitted guard no longer grows the stack. */
+    addr = limit - page_size;
+    ret = VirtualFree( addr, page_size, MEM_DECOMMIT );
+    ok( ret, "Failed to decommit guard: %lu.\n", GetLastError() );
+    if (ret)
+    {
+        status = touch_stack_pages( addr, addr, FALSE );
+        ok( status == STATUS_ACCESS_VIOLATION, "Got status %#lx.\n", status );
+        ok( teb->Tib.StackLimit == limit, "Stack limit moved from %p to %p.\n", limit, teb->Tib.StackLimit );
+        ok( VirtualAlloc( addr, page_size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD ) == addr,
+            "Failed to restore guard: %lu.\n", GetLastError() );
+    }
+
+    /* A compiler can probe one page at a time before adjusting the stack pointer. */
+    status = touch_stack_pages( (char *)teb->Tib.StackLimit - page_size, base, FALSE );
+    ok( status == STATUS_STACK_OVERFLOW, "Got status %#lx.\n", status );
+    ok( (char *)teb->Tib.StackLimit < limit, "Stack limit stayed at %p.\n", limit );
+
+    RtlRemoveVectoredExceptionHandler( handler );
     return 0;
 }
 
@@ -1335,7 +1431,7 @@ static void test_RtlCreateUserStack(void)
                 "%u: got unaligned memory %p\n", i, stack.DeallocationStack);
         ok((ULONG_PTR)stack.StackBase - (ULONG_PTR)stack.DeallocationStack == tests[i].expect_reserve,
                 "%u: got reserve %#Ix\n", i, (ULONG_PTR)stack.StackBase - (ULONG_PTR)stack.DeallocationStack);
-        todo_wine ok((ULONG_PTR)stack.StackBase - (ULONG_PTR)stack.StackLimit == tests[i].expect_commit,
+        ok((ULONG_PTR)stack.StackBase - (ULONG_PTR)stack.StackLimit == tests[i].expect_commit,
                 "%u: got commit %#Ix\n", i, (ULONG_PTR)stack.StackBase - (ULONG_PTR)stack.StackLimit);
         szret = VirtualQuery(stack.DeallocationStack, &mbi, sizeof(mbi));
         ok(szret == sizeof(mbi), "got %Iu.\n", szret);
@@ -1347,13 +1443,13 @@ static void test_RtlCreateUserStack(void)
         }
         else if (tests[i].commit + page_size <= max( tests[i].reserve, 0x100000))
         {
-            todo_wine ok(mbi.State == MEM_COMMIT, "%u: got %#lx.\n", i, mbi.State);
-            todo_wine ok(mbi.Protect == (PAGE_READWRITE | PAGE_GUARD), "%u: got %#lx.\n", i, mbi.Protect);
+            ok(mbi.State == MEM_COMMIT, "%u: got %#lx.\n", i, mbi.State);
+            ok(mbi.Protect == (PAGE_READWRITE | PAGE_GUARD), "%u: got %#lx.\n", i, mbi.Protect);
         }
         else
         {
-            todo_wine ok(mbi.State == MEM_COMMIT, "%u: got %#lx.\n", i, mbi.State);
-            todo_wine ok(mbi.Protect == PAGE_READWRITE, "%u: got %#lx.\n", i, mbi.Protect);
+            ok(mbi.State == MEM_COMMIT, "%u: got %#lx.\n", i, mbi.State);
+            ok(mbi.Protect == PAGE_READWRITE, "%u: got %#lx.\n", i, mbi.Protect);
         }
         pRtlFreeUserStack(stack.DeallocationStack);
     }
@@ -1366,15 +1462,26 @@ static void test_RtlCreateUserStack(void)
 
     args.expect_committed = 0x4000;
     args.expect_reserved = default_reserve;
+    args.inherit_commit = FALSE;
     thread = CreateThread(NULL, 0x3f00, test_stack_growth_thread, &args, 0, NULL);
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
 
     args.expect_committed = default_commit < 0x2000 ? 0x2000 : default_commit;
     args.expect_reserved = 0x400000;
+    args.inherit_commit = TRUE;
     thread = CreateThread(NULL, 0x3ff000, test_stack_growth_thread, &args, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
+
+    ret = pRtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0x100000, 0x10000,
+                                (void *)test_stack_access_thread, NULL, &thread, NULL );
+    ok( !ret, "RtlCreateUserThread returned %#lx.\n", ret );
+    if (!ret)
+    {
+        WaitForSingleObject( thread, INFINITE );
+        CloseHandle( thread );
+    }
 
     if (is_win64)
     {
@@ -1386,6 +1493,7 @@ static void test_RtlCreateUserStack(void)
 
     args.expect_committed = default_commit < 0x2000 ? 0x2000 : default_commit;
     args.expect_reserved = 0x100000;
+    args.inherit_commit = FALSE;
     for (i = 0; i < 32; i++)
     {
         ULONG mask = ~0u >> i;

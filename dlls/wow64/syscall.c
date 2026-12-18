@@ -28,7 +28,7 @@
 #include "winnt.h"
 #include "winternl.h"
 #include "rtlsupportapi.h"
-#include "wine/unixlib.h"
+#include "../ntdll/unixlib.h"
 #include "wine/asm.h"
 #include "wow64_private.h"
 #include "wine/debug.h"
@@ -93,6 +93,7 @@ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
 
 static WOW64INFO *wow64info;
 static WORD ss32_sel;
+static unixlib_handle_t *ntdll_unixlib;
 
 /* cpu backend dll functions */
 /* the function prototypes most likely differ from Windows */
@@ -193,6 +194,42 @@ static NTSTATUS get_context_return_value( void *wow_context )
 }
 
 
+/* Keep the native address width so frame preparation can detect an underflow. */
+static void *guest_stack_frame( ULONG top, SIZE_T size, ULONG_PTR align_mask )
+{
+    return (void *)(((ULONG_PTR)top - size) & ~align_mask);
+}
+
+static NTSTATUS prepare_guest_stack( ULONG top, const void *bottom )
+{
+    struct prepare_user_stack_params params = { top, (ULONG_PTR)bottom };
+    TEB32 *teb = NtCurrentTeb32();
+
+    if (top <= teb->Tib.StackBase && params.bottom <= top && params.bottom >= teb->Tib.StackLimit)
+        return STATUS_SUCCESS;
+    if (!ntdll_unixlib) return STATUS_PROCEDURE_NOT_FOUND;
+    return __wine_unix_call( *ntdll_unixlib, unix_prepare_user_stack, &params );
+}
+
+static BOOL setup_exception_record( ULONG top, void *stack, EXCEPTION_RECORD32 *dest, const EXCEPTION_RECORD32 *src )
+{
+    NTSTATUS status = prepare_guest_stack( top, stack );
+
+    if (status && status != STATUS_STACK_OVERFLOW)
+    {
+        ERR( "failed to allocate guest exception frame at %p, status %lx\n", stack, status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+        return FALSE;
+    }
+    *dest = *src;
+    if (status == STATUS_STACK_OVERFLOW)
+    {
+        dest->ExceptionCode = status;
+        dest->NumberParameters = 0;
+    }
+    return TRUE;
+}
+
 /**********************************************************************
  *           call_user_exception_dispatcher
  */
@@ -242,16 +279,16 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
             RtlGetExtendedContextLength( flags, &context_length );
 
             esp = LOWORD(ctx.SegSs) != ss32_sel ? NtCurrentTeb32()->SystemReserved1[0] : ctx.Esp;
-            stack = (struct exc_stack_layout32 *)ULongToPtr( (esp - offsetof(struct exc_stack_layout32, context) - context_length) & ~3 );
+            stack = guest_stack_frame( esp, offsetof(struct exc_stack_layout32, context) + context_length, 3 );
+            if (!setup_exception_record( esp, stack, &stack->rec, rec )) return;
             stack->rec_ptr     = PtrToUlong( &stack->rec );
             stack->context_ptr = PtrToUlong( &stack->context );
-            stack->rec         = *rec;
             stack->context     = ctx;
             RtlInitializeExtendedContext( &stack->context, flags, &context_ex );
             if (src_ex) RtlCopyExtendedContext( context_ex, WOW64_CONTEXT_XSTATE, src_ex );
 
             /* adjust Eip for breakpoints in software emulation (hardware exceptions already adjust Rip) */
-            if (rec->ExceptionCode == EXCEPTION_BREAKPOINT && (wow64info->CpuFlags & WOW64_CPUFLAGS_SOFTWARE))
+            if (stack->rec.ExceptionCode == EXCEPTION_BREAKPOINT && (wow64info->CpuFlags & WOW64_CPUFLAGS_SOFTWARE))
                 stack->context.Eip--;
 
             ctx.Esp = PtrToUlong( stack );
@@ -276,7 +313,7 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
 
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             stack = (struct stack_layout *)(ULONG_PTR)(ctx.Sp & ~3) - 1;
-            stack->rec = *rec;
+            if (!setup_exception_record( ctx.Sp, stack, &stack->rec, rec )) return;
             stack->context = ctx;
 
             ctx.R0 = PtrToUlong( &stack->rec );     /* first arg for KiUserExceptionDispatcher */
@@ -852,6 +889,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
 
     LdrGetDllHandle( NULL, 0, &str, &module );
     GET_PTR( LdrSystemDllInitBlock );
+    ntdll_unixlib = RtlFindExportedRoutineByName( module, "__wine_unixlib_handle" );
 
     module = load_64bit_module( get_cpu_dll_name() );
     GET_PTR( BTCpuGetBopCode );
@@ -914,6 +952,8 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
  */
 static void thread_init(void)
 {
+    NTSTATUS status;
+
     NtCurrentTeb32()->WOW32Reserved = PtrToUlong( pBTCpuGetBopCode() );
     NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO] = wow64info;
     if (pBTCpuThreadInit) pBTCpuThreadInit();
@@ -928,6 +968,7 @@ static void thread_init(void)
 
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             ctx_ptr = (I386_CONTEXT *)ULongToPtr( ctx.Esp ) - 1;
+            if ((status = prepare_guest_stack( ctx.Esp, (ULONG *)ctx_ptr - 5 ))) RtlRaiseStatus( status );
             *ctx_ptr = ctx;
             stack = (ULONG *)ctx_ptr;
             *(--stack) = 0;
@@ -947,6 +988,7 @@ static void thread_init(void)
 
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             ctx_ptr = (ARM_CONTEXT *)ULongToPtr( ctx.Sp & ~15 ) - 1;
+            if ((status = prepare_guest_stack( ctx.Sp, ctx_ptr ))) RtlRaiseStatus( status );
             *ctx_ptr = ctx;
 
             ctx.R0 = PtrToUlong( ctx_ptr );
@@ -1150,10 +1192,10 @@ void * WINAPI Wow64AllocateTemp( SIZE_T size )
 void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CONTEXT *context )
 {
     struct user_apc_frame frame;
+    NTSTATUS status;
 
     frame.prev_frame = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST];
     frame.context    = context;
-    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = &frame;
 
     /* cf. 32-bit call_user_apc_dispatcher */
     switch (current_machine)
@@ -1180,6 +1222,7 @@ void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CON
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
 
             stack = (struct apc_stack_layout32 *)ULongToPtr( ctx.Esp & ~3 ) - 1;
+            if ((status = prepare_guest_stack( ctx.Esp, stack ))) RtlRaiseStatus( status );
             stack->func      = arg1 >> 32;
             stack->arg1      = arg1;
             stack->arg2      = arg2;
@@ -1196,6 +1239,7 @@ void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CON
             ctx.Esp = PtrToUlong( stack );
             ctx.Eip = pLdrSystemDllInitBlock->pKiUserApcDispatcher;
             frame.wow_context = &stack->context;
+            NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = &frame;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             cpu_simulate();
         }
@@ -1213,6 +1257,7 @@ void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CON
 
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             stack = (struct apc_stack_layout *)ULongToPtr( ctx.Sp & ~15 ) - 1;
+            if ((status = prepare_guest_stack( ctx.Sp, stack ))) RtlRaiseStatus( status );
             stack->func = arg1 >> 32;
             stack->context = ctx;
             ctx.Sp = PtrToUlong( stack );
@@ -1222,6 +1267,7 @@ void WINAPI Wow64ApcRoutine( ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3, CON
             ctx.R2 = arg2;
             ctx.R3 = arg3;
             frame.wow_context = &stack->context;
+            NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = &frame;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             cpu_simulate();
         }
@@ -1273,7 +1319,8 @@ NTSTATUS WINAPI Wow64KiUserCallbackDispatcher( ULONG id, void *args, ULONG len,
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             orig_ctx = ctx;
 
-            stack = ULongToPtr( (ctx.Esp - offsetof(struct callback_stack_layout32,args_data[len])) & ~15 );
+            stack = guest_stack_frame( ctx.Esp, offsetof(struct callback_stack_layout32, args_data[len]), 15 );
+            if ((frame.status = prepare_guest_stack( ctx.Esp, stack ))) break;
             stack->eip  = ctx.Eip;
             stack->id   = id;
             stack->args = PtrToUlong( stack->args_data );
@@ -1300,7 +1347,8 @@ NTSTATUS WINAPI Wow64KiUserCallbackDispatcher( ULONG id, void *args, ULONG len,
             pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
             orig_ctx = ctx;
 
-            args_data = ULongToPtr( (ctx.Sp - len) & ~15 );
+            args_data = guest_stack_frame( ctx.Sp, len, 15 );
+            if ((frame.status = prepare_guest_stack( ctx.Sp, args_data ))) break;
             memcpy( args_data, args, len );
 
             ctx.R0 = id;

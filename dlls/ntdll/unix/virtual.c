@@ -4831,6 +4831,48 @@ NTSTATUS virtual_set_tls_information( PROCESS_TLS_INFORMATION *t )
 }
 
 
+/* The view is reserved with read/write allocation protection. */
+static NTSTATUS commit_user_stack( struct file_view *view, SIZE_T commit, void **limit )
+{
+    const char *eos = getenv( "PROTON_EAC_EOS_PROCESS" );
+    char *top = (char *)view->base + view->size;
+    char *ptr;
+
+    /* Native EOS code can skip stack probes. Keep the original bottom guard in these processes. */
+    if (eos && !strcmp( eos, "1" ) && view->size > 2 * host_page_size)
+        commit = view->size - 2 * host_page_size;
+
+    commit = ROUND_SIZE( 0, max( commit, host_page_size ), host_page_mask );
+    ptr = top - commit;
+    if (!set_vprot( view, ptr, commit, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+        return STATUS_NO_MEMORY;
+    if (commit < view->size && !set_vprot( view, ptr - host_page_size, host_page_size,
+                                          VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD ))
+        return STATUS_NO_MEMORY;
+    *limit = ptr;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS unixcall_commit_user_stack( void *args )
+{
+    struct commit_user_stack_params *params = args;
+    struct file_view *view;
+    void *base = (void *)(ULONG_PTR)params->base, *limit;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if ((view = find_view( base, 0 )) && view->base == base && view->size == params->reserve &&
+        !(view->size & host_page_mask) && view->protect == (VPROT_READ | VPROT_WRITE) &&
+        params->commit <= view->size)
+    {
+        status = commit_user_stack( view, params->commit, &limit );
+        if (!status) params->limit = (ULONG_PTR)limit;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
 /***********************************************************************
  *           virtual_alloc_thread_stack
  */
@@ -4841,46 +4883,50 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     NTSTATUS status;
     sigset_t sigset;
     SIZE_T size;
+    void *limit;
 
     if (!reserve_size) reserve_size = main_image_info.MaximumStackSize;
     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
 
     size = max( reserve_size, commit_size );
     if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
+    if (size > ~(SIZE_T)granularity_mask) return STATUS_NO_MEMORY;
     size = ROUND_SIZE( 0, size, granularity_mask );
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | (guard_page ? 0 : VPROT_COMMITTED),
                        limit_low, limit_high, 0 );
     if (status != STATUS_SUCCESS) goto done;
 
-#ifdef VALGRIND_STACK_REGISTER
-    VALGRIND_STACK_REGISTER( view->base, (char *)view->base + view->size );
-#endif
-
-    /* setup no access guard page */
     if (guard_page)
     {
-        set_page_vprot( view->base, host_page_size, 0 );
-        set_page_vprot( (char *)view->base + host_page_size, host_page_size,
-                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
-        mprotect_range( view->base, 2 * host_page_size , 0, 0 );
+        /* Keep the bottom page and guard even when the requested commit fills the stack. */
+        commit_size = min( commit_size, size - 2 * host_page_size );
+        if ((status = commit_user_stack( view, commit_size, &limit )))
+        {
+            delete_view( view );
+            goto done;
+        }
     }
     else
     {
         /* setup kernel stack no access guard page */
         set_page_vprot( view->base, kernel_stack_guard_size, VPROT_COMMITTED | VPROT_READ );
         mprotect_range( view->base, kernel_stack_guard_size, 0, 0 );
+        limit = view->base;
     }
     VIRTUAL_DEBUG_DUMP_VIEW( view );
+#ifdef VALGRIND_STACK_REGISTER
+    VALGRIND_STACK_REGISTER( view->base, (char *)view->base + view->size );
+#endif
 
     /* note: limit is lower than base since the stack grows down */
     stack->OldStackBase = 0;
     stack->OldStackLimit = 0;
     stack->DeallocationStack = view->base;
     stack->StackBase = (char *)view->base + view->size;
-    stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
+    stack->StackLimit = limit;
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
@@ -4981,7 +5027,8 @@ struct thread_stack_info
 /***********************************************************************
  *           is_inside_thread_stack
  */
-static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct thread_stack_info *stack )
+static BOOL is_inside_thread_stack( struct thread_data *data, char *ptr, BOOL stack_pointer,
+                                    struct thread_stack_info *stack )
 {
     TEB *teb;
     WOW_TEB *wow_teb;
@@ -4993,39 +5040,58 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
     stack->end   = teb->Tib.StackBase;
     stack->guaranteed = max( teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = FALSE;
-    if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
+    /* A stack pointer may point just past the end of the allocation. */
+    if (ptr >= stack->start && (ptr < stack->end || (stack_pointer && ptr == stack->end))) return TRUE;
 
     if (!(wow_teb = get_wow_teb( teb ))) return FALSE;
     stack->start = ULongToPtr( wow_teb->DeallocationStack );
     stack->limit = ULongToPtr( wow_teb->Tib.StackLimit );
     stack->end   = ULongToPtr( wow_teb->Tib.StackBase );
+    min_guaranteed = max( page_size * (is_win64 ? 1 : 2), host_page_size );
     stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = TRUE;
-    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+    return ptr >= stack->start && (ptr < stack->end || (stack_pointer && ptr == stack->end));
 }
 
 
 /***********************************************************************
  *           grow_thread_stack
  */
-static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
+static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, SIZE_T size,
+                                   struct thread_stack_info *stack_info )
 {
-    NTSTATUS ret = 0;
+    NTSTATUS ret = STATUS_SUCCESS;
+    char *guard;
 
-    set_page_vprot_bits( page, host_page_size, VPROT_COMMITTED, VPROT_GUARD );
-    mprotect_range( page, host_page_size, 0, 0 );
-    if (page >= stack_info->start + host_page_size + stack_info->guaranteed)
+    if (page >= stack_info->start + host_page_size &&
+        (SIZE_T)(page - stack_info->start - host_page_size) > stack_info->guaranteed)
     {
-        set_page_vprot_bits( page - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
-        mprotect_range( page - host_page_size, host_page_size, 0, 0 );
+        guard = page - host_page_size;
+        if (get_unix_prot( get_host_page_vprot( guard )) != PROT_NONE &&
+            mprotect_range( guard, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 )) return STATUS_NO_MEMORY;
+        if (mprotect_range( page, size, VPROT_COMMITTED, VPROT_GUARD ))
+        {
+            mprotect_range( guard, host_page_size, 0, 0 );
+            return STATUS_NO_MEMORY;
+        }
+        set_page_vprot_bits( guard, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
+        set_page_vprot_bits( page, size, VPROT_COMMITTED, VPROT_GUARD );
     }
     else  /* inside guaranteed space -> overflow exception */
     {
-        page = stack_info->start + host_page_size;
-        set_page_vprot_bits( page, stack_info->guaranteed, VPROT_COMMITTED, VPROT_GUARD );
-        mprotect_range( page, stack_info->guaranteed, 0, 0 );
+        /* A nearly fully committed stack can have its initial guard on the very first page. */
+        guard = min( page, stack_info->start + host_page_size );
+        size += page - guard;
+        if (mprotect_range( guard, size, VPROT_COMMITTED, VPROT_GUARD ))
+        {
+            mprotect_range( guard, size, 0, 0 );
+            return STATUS_NO_MEMORY;
+        }
+        set_page_vprot_bits( guard, size, VPROT_COMMITTED, VPROT_GUARD );
+        page = guard;
         ret = STATUS_STACK_OVERFLOW;
     }
+    stack_info->limit = page;
     if (stack_info->is_wow)
     {
         WOW_TEB *wow_teb = get_wow_teb( data->teb );
@@ -5033,6 +5099,42 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
     }
     else data->teb->Tib.StackLimit = page;
     return ret;
+}
+
+
+/* Unix code running on a Windows stack can allocate a frame without probing
+ * each page. Only bridge an intact reservation skipped by the active frame. */
+static NTSTATUS grow_native_stack( struct thread_data *data, void *pc, char *sp, char *addr )
+{
+    struct thread_stack_info info;
+    struct file_view *view;
+    char *page, *guard;
+    BYTE vprot;
+
+#ifdef __x86_64__
+    /* Leaf functions can use the SysV red zone below the stack pointer. */
+    if (addr < sp - 128) return STATUS_ACCESS_VIOLATION;
+#elif defined(__i386__)
+    if (addr < sp - sizeof(void *)) return STATUS_ACCESS_VIOLATION;
+#else
+    if (addr < sp) return STATUS_ACCESS_VIOLATION;
+#endif
+    if (!is_inside_thread_stack( data, sp, TRUE, &info ) || info.limit > info.end ||
+        info.limit < info.start + 2 * host_page_size || ((ULONG_PTR)info.limit & host_page_mask))
+        return STATUS_ACCESS_VIOLATION;
+    guard = info.limit - host_page_size;
+    page = ROUND_ADDR( min( sp, addr ), host_page_mask );
+    if (addr >= guard || page < info.start + host_page_size) return STATUS_ACCESS_VIOLATION;
+
+    /* ELF builtins have system views. Their host libraries have no Wine view. */
+    if ((view = find_view( pc, 0 )) && !(view->protect & VPROT_SYSTEM)) return STATUS_ACCESS_VIOLATION;
+    if (!(view = find_view( page, info.limit - page )) || view->base != info.start ||
+        get_host_page_vprot( guard ) != (VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD) ||
+        get_vprot_range_size( page, guard - page, 0xff, &vprot ) != guard - page ||
+        vprot != (VPROT_READ | VPROT_WRITE))
+        return STATUS_ACCESS_VIOLATION;
+
+    return grow_thread_stack( data, page, info.limit - page, &info );
 }
 
 
@@ -5059,17 +5161,19 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     }
 #endif
 
-    if (!is_inside_signal_stack( data, stack ) && (vprot & VPROT_GUARD))
+    if (!is_inside_signal_stack( data, stack ) && (vprot & VPROT_COMMITTED) && (vprot & VPROT_GUARD))
     {
         struct thread_stack_info stack_info;
-        if (!is_inside_thread_stack( data, page, &stack_info ))
+        if (!is_inside_thread_stack( data, addr, FALSE, &stack_info ))
         {
             set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
             mprotect_range( page, host_page_size, 0, 0 );
             ret = STATUS_GUARD_PAGE_VIOLATION;
         }
-        else ret = grow_thread_stack( data, page, &stack_info );
+        else ret = grow_thread_stack( data, page, host_page_size, &stack_info );
     }
+    else if (vprot == (VPROT_READ | VPROT_WRITE) && err != EXCEPTION_EXECUTE_FAULT)
+        ret = grow_native_stack( data, rec->ExceptionAddress, stack, addr );
     else if (err == EXCEPTION_WRITE_FAULT)
     {
         if (vprot & VPROT_WRITEWATCH)
@@ -5100,46 +5204,84 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
 
 
 /***********************************************************************
+ *           virtual_prepare_stack
+ *
+ * Grow the stack before writing a user dispatcher frame from the Unix side.
+ * STATUS_STACK_OVERFLOW means the frame fits in the committed overflow guarantee.
+ */
+NTSTATUS virtual_prepare_stack( struct thread_data *data, void *top, void *bottom )
+{
+    struct thread_stack_info info;
+    NTSTATUS status = STATUS_SUCCESS;
+    char *page, *last;
+    sigset_t sigset;
+
+    if (!bottom || (ULONG_PTR)bottom > (ULONG_PTR)top) return STATUS_BAD_STACK;
+    if (!is_inside_thread_stack( data, top, TRUE, &info )) return STATUS_SUCCESS;
+    if ((char *)bottom < info.start || info.limit < info.start || info.limit > info.end) return STATUS_BAD_STACK;
+    if ((char *)bottom >= info.limit) return STATUS_SUCCESS;
+
+    last = ROUND_ADDR( bottom, host_page_mask );
+    page = ROUND_ADDR( info.limit - 1, host_page_mask );
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (;; page -= host_page_size)
+    {
+        BYTE vprot = get_host_page_vprot( page );
+
+        if ((vprot & VPROT_COMMITTED) && (vprot & VPROT_GUARD))
+        {
+            status = grow_thread_stack( data, page, host_page_size, &info );
+            if (status && status != STATUS_STACK_OVERFLOW) break;
+            if (status == STATUS_STACK_OVERFLOW && (char *)bottom < info.limit)
+            {
+                status = STATUS_BAD_STACK;
+                break;
+            }
+            vprot = get_host_page_vprot( page );
+        }
+        if (!(get_unix_prot( vprot ) & PROT_WRITE))
+        {
+            status = STATUS_ACCESS_VIOLATION;
+            break;
+        }
+        if (page == last) break;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+NTSTATUS unixcall_prepare_user_stack( void *args )
+{
+    const struct prepare_user_stack_params *params = args;
+    return virtual_prepare_stack( get_thread_data(), (void *)(ULONG_PTR)params->top,
+                                  (void *)(ULONG_PTR)params->bottom );
+}
+
+/***********************************************************************
  *           virtual_setup_exception
  */
 void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
 {
-    char *stack = stack_ptr;
-    struct thread_stack_info stack_info;
+    char *stack = (char *)((ULONG_PTR)stack_ptr - size);
+    NTSTATUS status;
 
-    if (!is_inside_thread_stack( data, stack, &stack_info ))
+    if (is_inside_signal_stack( data, stack_ptr ))
     {
-        if (is_inside_signal_stack( data, stack ))
-        {
-            ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
-            abort_thread(1);
-        }
-        WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
-              rec->ExceptionAddress, stack, data->teb->DeallocationStack,
-              data->teb->Tib.StackLimit, data->teb->Tib.StackBase );
-        return stack - size;
-    }
-
-    stack -= size;
-
-    if (stack < stack_info.start + host_page_size)
-    {
-        /* stack overflow on last page, unrecoverable */
-        UINT diff = stack_info.start + host_page_size - stack;
-        ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
-             diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+        ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack_ptr );
         abort_thread(1);
     }
-    else if (stack < stack_info.limit)
+
+    status = virtual_prepare_stack( data, stack_ptr, stack );
+    if (status == STATUS_STACK_OVERFLOW)
     {
-        char *page = ROUND_ADDR( stack, host_page_mask );
-        mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
-        if ((get_host_page_vprot( page ) & VPROT_GUARD) && grow_thread_stack( data, page, &stack_info ))
-        {
-            rec->ExceptionCode = STATUS_STACK_OVERFLOW;
-            rec->NumberParameters = 0;
-        }
-        mutex_unlock( &virtual_mutex );
+        rec->ExceptionCode = STATUS_STACK_OVERFLOW;
+        rec->NumberParameters = 0;
+    }
+    else if (status)
+    {
+        ERR( "cannot build exception frame at %p-%p for exception at %p, status %x\n",
+             stack, stack_ptr, rec->ExceptionAddress, status );
+        abort_thread( status );
     }
 #if defined(VALGRIND_MAKE_MEM_UNDEFINED)
     VALGRIND_MAKE_MEM_UNDEFINED( stack, size );

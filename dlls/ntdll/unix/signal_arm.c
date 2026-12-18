@@ -560,11 +560,13 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG sp = context ? context->Sp : frame->sp;
     struct apc_stack_layout *stack;
+    NTSTATUS ret;
 
     if (flags) FIXME( "flags %#x are not supported.\n", flags );
 
     sp &= ~7;
     stack = (struct apc_stack_layout *)sp - 1;
+    if ((ret = virtual_prepare_stack( data, (void *)sp, stack ))) return ret;
     if (context)
     {
         memmove( &stack->context, context, sizeof(stack->context) );
@@ -606,12 +608,13 @@ void call_raise_user_exception_dispatcher( struct thread_data *data )
  */
 NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_RECORD *rec, CONTEXT *context )
 {
-    struct exc_stack_layout *stack;
+    ULONG sp = context->Sp & ~7;
+    struct exc_stack_layout *stack = (struct exc_stack_layout *)sp - 1;
     struct syscall_frame *frame = get_syscall_frame( data );
-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
+    NTSTATUS status;
 
-    if (status) return status;
-    stack = (struct exc_stack_layout *)(context->Sp & ~7) - 1;
+    if ((status = virtual_prepare_stack( data, (void *)sp, stack ))) return status;
+    if ((status = NtSetContextThread( GetCurrentThread(), context ))) return status;
     memmove( &stack->context, context, sizeof(*context) );
     memmove( &stack->rec, rec, sizeof(*rec) );
     frame->pc = (DWORD)pKiUserExceptionDispatcher;
@@ -731,8 +734,10 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG sp = (frame->sp - offsetof( struct callback_stack_layout, args_data[len] ) - 8) & ~7;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)sp;
+    NTSTATUS status;
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
+    if ((status = virtual_prepare_stack( data, (void *)frame->sp, stack ))) return status;
 
     stack->args = stack->args_data;
     stack->len  = len;
@@ -1121,6 +1126,7 @@ __attribute__((used)) void init_syscall_frame( LPTHREAD_START_ROUTINE entry, voi
     struct thread_data *data = get_thread_data();
     struct syscall_frame *frame = get_syscall_frame( data );
     CONTEXT *ctx, context = { CONTEXT_ALL };
+    NTSTATUS status;
 
     context.R0 = (DWORD)entry;
     context.R1 = (DWORD)arg;
@@ -1136,6 +1142,7 @@ __attribute__((used)) void init_syscall_frame( LPTHREAD_START_ROUTINE entry, voi
     }
 
     ctx = (CONTEXT *)((ULONG_PTR)context.Sp & ~15) - 1;
+    if ((status = virtual_prepare_stack( data, (void *)context.Sp, ctx ))) abort_thread( status );
     *ctx = context;
     ctx->ContextFlags = CONTEXT_FULL;
     signal_set_full_context( ctx );

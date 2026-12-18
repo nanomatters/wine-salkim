@@ -325,6 +325,7 @@ NTSTATUS WINAPI RtlCreateUserStack( SIZE_T commit, SIZE_T reserve, ULONG zero_bi
                                     SIZE_T commit_align, SIZE_T reserve_align, INITIAL_TEB *stack )
 {
     PROCESS_STACK_ALLOCATION_INFORMATION alloc;
+    struct commit_user_stack_params params;
     NTSTATUS status;
 
     TRACE("commit %#Ix, reserve %#Ix, zero_bits %lu, commit_align %#Ix, reserve_align %#Ix, stack %p\n",
@@ -340,36 +341,37 @@ NTSTATUS WINAPI RtlCreateUserStack( SIZE_T commit, SIZE_T reserve, ULONG zero_bi
         if (!commit) commit = nt->OptionalHeader.SizeOfStackCommit;
     }
 
+    if (reserve > ~(reserve_align - 1) || commit > ~(commit_align - 1))
+        return STATUS_NO_MEMORY;
     reserve = (reserve + reserve_align - 1) & ~(reserve_align - 1);
     commit = (commit + commit_align - 1) & ~(commit_align - 1);
 
     if (reserve < commit) reserve = commit;
     if (reserve < 0x100000) reserve = 0x100000;
+    if (reserve > ~(SIZE_T)0xffff) return STATUS_NO_MEMORY;
     reserve = (reserve + 0xffff) & ~0xffff;  /* round to 64K boundary */
 
     alloc.ReserveSize = reserve;
     alloc.ZeroBits = zero_bits;
     status = NtSetInformationProcess( GetCurrentProcess(), ProcessThreadStackAllocation,
                                       &alloc, sizeof(alloc) );
-    if (!status)
+    if (status) return status;
+
+    params.base = (ULONG_PTR)alloc.StackBase;
+    params.reserve = reserve;
+    params.commit = commit;
+    if ((status = WINE_UNIX_CALL( unix_commit_user_stack, &params )))
     {
-        void *addr;
-        SIZE_T size = page_size;
-
-        addr = (char *)alloc.StackBase + page_size;
-        NtAllocateVirtualMemory( GetCurrentProcess(), &addr, 0, &size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD );
-        addr = (char *)alloc.StackBase + 2 * page_size;
-        size = reserve - 2 * page_size;
-        NtAllocateVirtualMemory( GetCurrentProcess(), &addr, 0, &size, MEM_COMMIT, PAGE_READWRITE );
-
-        /* note: limit is lower than base since the stack grows down */
-        stack->OldStackBase = 0;
-        stack->OldStackLimit = 0;
-        stack->DeallocationStack = alloc.StackBase;
-        stack->StackBase = (char *)alloc.StackBase + reserve;
-        stack->StackLimit = (char *)alloc.StackBase + 2 * page_size;
+        RtlFreeUserStack( alloc.StackBase );
+        return status;
     }
-    return status;
+
+    stack->OldStackBase = 0;
+    stack->OldStackLimit = 0;
+    stack->DeallocationStack = alloc.StackBase;
+    stack->StackBase = (char *)alloc.StackBase + reserve;
+    stack->StackLimit = (void *)(ULONG_PTR)params.limit;
+    return STATUS_SUCCESS;
 }
 
 

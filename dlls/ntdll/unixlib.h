@@ -108,6 +108,16 @@ struct compat_wine_nt_to_unix_file_name_params
     unsigned int disposition;
 };
 
+struct commit_user_stack_params
+{
+    ULONGLONG base, reserve, commit, limit;
+};
+
+struct prepare_user_stack_params
+{
+    ULONGLONG top, bottom;
+};
+
 enum ntdll_unix_funcs
 {
     unix_load_so_dll,
@@ -124,6 +134,8 @@ enum ntdll_unix_funcs
     unix_steamclient_setup_trampolines,
     unix_debugstr_pc,
     unix_compat_wine_nt_to_unix_file_name,
+    unix_commit_user_stack,
+    unix_prepare_user_stack,
 };
 
 extern unixlib_handle_t __wine_unixlib_handle;
