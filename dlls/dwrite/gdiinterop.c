@@ -290,17 +290,22 @@ static inline DWORD blend_subpixel(BYTE r, BYTE g, BYTE b, DWORD text, const BYT
            blend_color(b, text,       alpha[2]);
 }
 
-static inline DWORD blend_pixel(BYTE r, BYTE g, BYTE b, DWORD text, BYTE alpha)
+static inline DWORD blend_pixel(DWORD dst, DWORD text, BYTE alpha)
 {
-    return blend_color(r, text >> 16, alpha) << 16 |
-           blend_color(g, text >> 8,  alpha) << 8  |
-           blend_color(b, text,       alpha);
+    return blend_color(dst >> 16, text >> 16, alpha) << 16 |
+           blend_color(dst >> 8,  text >> 8,  alpha) << 8  |
+           blend_color(dst,       text,       alpha);
 }
 
-static void blit_8(struct dib_data *dib, const BYTE *src, const RECT *rect, DWORD text_pixel)
+static void blit_8(struct rendertarget *target, const BYTE *src, const RECT *rect, DWORD text_pixel)
 {
+    BOOL grayscale = target->antialiasmode == DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE;
+    struct dib_data *dib = &target->dib;
     DWORD *dst_ptr = get_pixel_ptr_32(dib, rect->left, rect->top);
     int x, y, src_width = rect->right - rect->left;
+
+    /* Only grayscale bitmap targets use premultiplied alpha. */
+    if (grayscale) text_pixel |= 0xff000000;
 
     for (y = rect->top; y < rect->bottom; y++) {
         for (x = 0; x < src_width; x++) {
@@ -308,7 +313,13 @@ static void blit_8(struct dib_data *dib, const BYTE *src, const RECT *rect, DWOR
             if (src[x] == DWRITE_ALPHA_MAX)
                 dst_ptr[x] = text_pixel;
             else
-                dst_ptr[x] = blend_pixel(dst_ptr[x] >> 16, dst_ptr[x] >> 8, dst_ptr[x], text_pixel, src[x]);
+            {
+                DWORD pixel = blend_pixel(dst_ptr[x], text_pixel, src[x]);
+
+                if (grayscale)
+                    pixel |= (DWORD)blend_color(dst_ptr[x] >> 24, DWRITE_ALPHA_MAX, src[x]) << 24;
+                dst_ptr[x] = pixel;
+            }
         }
 
         src += src_width;
@@ -471,7 +482,7 @@ static HRESULT WINAPI rendertarget_DrawGlyphRun(IDWriteBitmapRenderTarget1 *ifac
         if (hr == S_OK) {
             /* blit to target dib */
             if (texturetype == DWRITE_TEXTURE_ALIASED_1x1)
-                blit_8(&target->dib, bitmap, &target_rect, color);
+                blit_8(target, bitmap, &target_rect, color);
             else
                 blit_subpixel_888(&target->dib, target->size.cx, bitmap, &target_rect, color);
 

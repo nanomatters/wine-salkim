@@ -1205,6 +1205,53 @@ static void test_CreateFontFromLOGFONT(void)
     ok(ref == 0, "factory is not released, %lu\n", ref);
 }
 
+static void test_grayscale_alpha(IDWriteBitmapRenderTarget1 *target, const DWRITE_GLYPH_RUN *run,
+        IDWriteRenderingParams *params)
+{
+    static const BYTE backgrounds[] = { 0, 128, 255 };
+    HDC hdc = IDWriteBitmapRenderTarget1_GetMemoryDC(target);
+    unsigned int i, j, count;
+    DIBSECTION ds;
+    DWORD *bits;
+    HRESULT hr;
+    int ret;
+
+    ret = GetObjectW(GetCurrentObject(hdc, OBJ_BITMAP), sizeof(ds), &ds);
+    ok(ret == sizeof(ds), "Unexpected bitmap size %d.\n", ret);
+    if (ret != sizeof(ds)) return;
+    bits = ds.dsBm.bmBits;
+    count = ds.dsBm.bmWidth * ds.dsBm.bmHeight;
+
+    for (i = 0; i < ARRAY_SIZE(backgrounds); ++i)
+    {
+        unsigned int solid = 0, edge = 0, empty = 0, errors = 0;
+        BYTE background = backgrounds[i];
+
+        GdiFlush();
+        for (j = 0; j < count; ++j)
+            bits[j] = (DWORD)background << 24;
+
+        hr = IDWriteBitmapRenderTarget1_DrawGlyphRun(target, 0.0f, 12.0f, DWRITE_MEASURING_MODE_NATURAL,
+                run, params, RGB(255, 255, 255), NULL);
+        ok(hr == S_OK, "Failed to draw glyphs, hr %#lx.\n", hr);
+        GdiFlush();
+
+        /* White text on black gives the glyph coverage in each color channel. */
+        for (j = 0; j < count; ++j)
+        {
+            int coverage = bits[j] & 0xff, alpha = bits[j] >> 24;
+            int expected = coverage + MulDiv(background, 255 - coverage, 255);
+
+            if (!coverage) ++empty;
+            else if (coverage == 255) ++solid;
+            else ++edge;
+            if (abs(alpha - expected) > (background == 128 ? 1 : 0)) ++errors;
+        }
+        ok(solid && edge && empty, "Got %u solid, %u edge and %u empty pixels.\n", solid, edge, empty);
+        ok(!errors, "Background alpha %u, got %u incorrect alpha values.\n", background, errors);
+    }
+}
+
 static void test_CreateBitmapRenderTarget(void)
 {
     IDWriteBitmapRenderTarget *target, *target2;
@@ -1463,8 +1510,6 @@ static void test_CreateBitmapRenderTarget(void)
 
         mode = IDWriteBitmapRenderTarget1_GetTextAntialiasMode(target1);
         ok(mode == DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, "got %d\n", mode);
-
-        IDWriteBitmapRenderTarget1_Release(target1);
     }
     else
         win_skip("IDWriteBitmapRenderTarget1 is not supported.\n");
@@ -1514,6 +1559,12 @@ static void test_CreateBitmapRenderTarget(void)
        &run, params, RGB(255, 0, 0), &box);
     ok(hr == S_OK, "Failed to draw a run, hr %#lx.\n", hr);
     ok(!IsRectEmpty(&box), "Got unexpected rectangle %s.\n", wine_dbgstr_rect(&box));
+
+    if (target1)
+    {
+        test_grayscale_alpha(target1, &run, params);
+        IDWriteBitmapRenderTarget1_Release(target1);
+    }
 
     IDWriteRenderingParams_Release(params);
 
