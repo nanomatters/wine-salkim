@@ -128,6 +128,7 @@ struct source
     UINT state_flags;
     UINT monitor_count;
     UINT mode_count;
+    BOOL virtual_modes;
     DEVMODEW current;
     DEVMODEW physical;
     DEVMODEW *modes;
@@ -855,7 +856,8 @@ static BOOL read_source_from_registry( unsigned int index, struct source *source
     if (read_source_mode( hkey, ENUM_CURRENT_SETTINGS, &source->current ))
         source->current.dmSize = sizeof(source->current);
     source->physical = source->current;
-    if (read_source_mode( hkey, WINE_ENUM_PHYSICAL_SETTINGS, &source->physical ))
+    source->virtual_modes = read_source_mode( hkey, WINE_ENUM_PHYSICAL_SETTINGS, &source->physical );
+    if (source->virtual_modes)
         source->physical.dmSize = sizeof(source->physical);
 
     /* DeviceID */
@@ -2515,7 +2517,7 @@ static UINT add_screen_size( SIZE *sizes, UINT count, SIZE size )
 
 static UINT add_virtual_mode( DEVMODEW *modes, UINT count, const DEVMODEW *mode, BOOL center )
 {
-    /* Keep the default presentation policy internal to the synthetic mode. */
+    /* A virtual mode supports explicit stretching. */
     modes[count] = *mode;
     modes[count].dmFields |= DM_DISPLAYFIXEDOUTPUT;
     modes[count].dmDisplayFixedOutput = DMDFO_STRETCH;
@@ -2896,14 +2898,20 @@ static BOOL is_monitor_primary( struct monitor *monitor )
 static void monitor_virt_to_raw_ratios( struct monitor *monitor, UINT num[2], UINT den[2] )
 {
     struct source *source = monitor->source;
+    UINT64 x, y;
+    UINT fixed_output;
     UINT aspect_num, aspect_den;
 
     num[0] = num[1] = den[0] = den[1] = 1;
     if (!source) return;
 
-    /* Explicit fixed-output modes define their transform. Adapter-default modes preserve aspect ratio. */
-    if ((source->current.dmFields & DM_DISPLAYFIXEDOUTPUT) &&
-        source->current.dmDisplayFixedOutput == DMDFO_STRETCH)
+    fixed_output = devmode_get( &source->current, DM_DISPLAYFIXEDOUTPUT );
+    if (fixed_output == DMDFO_CENTER) return;
+
+    /* Fill the output when the two scale factors differ by at most 1% (e.g. 3440x1440 on 5120x2160). */
+    x = (UINT64)source->physical.dmPelsWidth * source->current.dmPelsHeight;
+    y = (UINT64)source->physical.dmPelsHeight * source->current.dmPelsWidth;
+    if (fixed_output == DMDFO_STRETCH || max( x, y ) - min( x, y ) <= min( x, y ) / 100)
     {
         num[0] = source->physical.dmPelsWidth;
         den[0] = source->current.dmPelsWidth;
@@ -2912,12 +2920,7 @@ static void monitor_virt_to_raw_ratios( struct monitor *monitor, UINT num[2], UI
         return;
     }
 
-    if ((source->current.dmFields & DM_DISPLAYFIXEDOUTPUT) &&
-        source->current.dmDisplayFixedOutput == DMDFO_CENTER)
-        return;
-
-    if (source->physical.dmPelsWidth * source->current.dmPelsHeight <=
-        source->physical.dmPelsHeight * source->current.dmPelsWidth)
+    if (x <= y)
     {
         aspect_num = source->physical.dmPelsWidth;
         aspect_den = source->current.dmPelsWidth;
@@ -4894,13 +4897,13 @@ static void trace_devmode( const DEVMODEW *devmode )
     TRACE("\n");
 }
 
-static const DEVMODEW *find_display_mode( const DEVMODEW *modes, DEVMODEW *devmode )
+static const DEVMODEW *find_display_mode( const struct source *source, DEVMODEW *devmode )
 {
     const DEVMODEW *mode;
 
     if (is_detached_mode( devmode )) return devmode;
 
-    for (mode = modes; mode && mode->dmSize; mode = NEXT_DEVMODEW(mode))
+    for (mode = source->modes; mode && mode->dmSize; mode = NEXT_DEVMODEW(mode))
     {
         if ((mode->dmFields & DM_DISPLAYFLAGS) && (mode->dmDisplayFlags & WINE_DM_UNSUPPORTED))
             continue;
@@ -4919,7 +4922,9 @@ static const DEVMODEW *find_display_mode( const DEVMODEW *modes, DEVMODEW *devmo
             (devmode->dmDisplayFlags & DM_INTERLACED) != (mode->dmDisplayFlags & DM_INTERLACED))
             continue;
         if ((devmode->dmFields & DM_DISPLAYFIXEDOUTPUT) && (mode->dmFields & DM_DISPLAYFIXEDOUTPUT) &&
-            devmode->dmDisplayFixedOutput != mode->dmDisplayFixedOutput)
+            devmode->dmDisplayFixedOutput != mode->dmDisplayFixedOutput &&
+            !(source->virtual_modes && devmode->dmDisplayFixedOutput == DMDFO_DEFAULT &&
+              mode->dmDisplayFixedOutput == DMDFO_STRETCH))
             continue;
 
         return mode;
@@ -4972,12 +4977,20 @@ static BOOL source_get_full_mode( const struct source *source, const DEVMODEW *d
         }
     }
 
-    if ((source_mode = find_display_mode( source->modes, full_mode )) && source_mode != full_mode)
+    if ((source_mode = find_display_mode( source, full_mode )) && source_mode != full_mode)
     {
         POINTL position = full_mode->dmPosition;
+        UINT fixed_output = devmode_get( full_mode, DM_DISPLAYFIXEDOUTPUT );
+
         *full_mode = *source_mode;
         full_mode->dmFields |= DM_POSITION;
         full_mode->dmPosition = position;
+        if (source->virtual_modes && fixed_output == DMDFO_DEFAULT &&
+            devmode_get( source_mode, DM_DISPLAYFIXEDOUTPUT ) == DMDFO_STRETCH)
+        {
+            full_mode->dmFields &= ~DM_DISPLAYFIXEDOUTPUT;
+            full_mode->dmDisplayFixedOutput = DMDFO_DEFAULT;
+        }
     }
 
     return source_mode != NULL;
@@ -5475,8 +5488,7 @@ static BOOL source_enum_display_settings( const struct source *source, UINT inde
         if (!i--)
         {
             memcpy( &devmode->dmFields, &source_mode->dmFields, offsetof(DEVMODEW, dmICMMethod) - FIELD_OFFSET(DEVMODEW, dmFields) );
-            /* Stretch is Wine's default for synthetic modes, not an
-             * application-visible mode attribute. */
+            /* Enumerating a virtual mode must not request stretching. */
             if ((devmode->dmFields & DM_DISPLAYFIXEDOUTPUT) &&
                 devmode->dmDisplayFixedOutput == DMDFO_STRETCH)
                 devmode->dmFields &= ~DM_DISPLAYFIXEDOUTPUT;
