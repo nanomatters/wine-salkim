@@ -2,7 +2,7 @@
 @ stub LsaApCallPackage
 @ stub LsaApCallPackagePassthrough
 @ stub LsaApCallPackageUntrusted
-@ stub LsaApInitializePackage
+@ stdcall LsaApInitializePackage(long ptr ptr ptr ptr)
 @ stub LsaApLogonTerminated
 @ stub LsaApLogonUserEx2
 @ stub Msv1_0ExportSubAuthenticationRoutine

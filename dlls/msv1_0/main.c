@@ -98,9 +98,9 @@ static inline const char *debugstr_us( const UNICODE_STRING *str )
     return debugstr_wn( str->Buffer, str->Length / sizeof(WCHAR) );
 }
 
-static NTSTATUS NTAPI ntlm_LsaApInitializePackage( ULONG package_id, LSA_DISPATCH_TABLE *dispatch,
-                                                   LSA_STRING *database, LSA_STRING *confidentiality,
-                                                   LSA_STRING **package_name )
+NTSTATUS NTAPI LsaApInitializePackage( ULONG package_id, LSA_DISPATCH_TABLE *dispatch,
+                                       LSA_STRING *database, LSA_STRING *confidentiality,
+                                       LSA_STRING **package_name )
 {
     LSA_STRING *str;
     char *ptr;
@@ -108,9 +108,9 @@ static NTSTATUS NTAPI ntlm_LsaApInitializePackage( ULONG package_id, LSA_DISPATC
     TRACE( "%#lx, %p, %s, %s, %p\n", package_id, dispatch, debugstr_as(database), debugstr_as(confidentiality),
            package_name );
 
-    if (!(str = dispatch->AllocateLsaHeap( sizeof(*str) + sizeof("NTLM" )))) return STATUS_NO_MEMORY;
+    if (!(str = dispatch->AllocateLsaHeap( sizeof(*str) + sizeof(MSV1_0_PACKAGE_NAME) ))) return STATUS_NO_MEMORY;
     ptr = (char *)(str + 1);
-    memcpy( ptr, "NTLM", sizeof("NTLM") );
+    memcpy( ptr, MSV1_0_PACKAGE_NAME, sizeof(MSV1_0_PACKAGE_NAME) );
     RtlInitString( str, ptr );
 
     ntlm_package_id = package_id;
@@ -1207,7 +1207,7 @@ static NTSTATUS NTAPI ntlm_SpQueryContextAttributes( LSA_SEC_HANDLE handle, ULON
 
 static SECPKG_FUNCTION_TABLE ntlm_table =
 {
-    ntlm_LsaApInitializePackage,
+    LsaApInitializePackage,
     NULL, /* LsaLogonUser */
     NULL, /* CallPackage */
     NULL, /* LogonTerminated */

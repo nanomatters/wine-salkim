@@ -19,6 +19,8 @@
  */
 #include <stdio.h>
 #include <stdarg.h>
+#include <ntstatus.h>
+#define WIN32_NO_STATUS
 #include <windef.h>
 #include <winbase.h>
 #include <winnls.h>
@@ -465,6 +467,49 @@ static void test_kerberos(void)
         FreeCredentialHandle( &cred );
 }
 
+static void test_LsaLookupAuthenticationPackage(void)
+{
+    char buffer[128];
+    LSA_STRING name;
+    NTSTATUS status;
+    ULONG id, negotiate;
+    HANDLE lsa;
+
+    status = LsaConnectUntrusted(&lsa);
+    ok(!status, "LsaConnectUntrusted returned %#lx.\n", status);
+    if (status) return;
+
+    RtlInitAnsiString(&name, "Negotiate");
+    status = LsaLookupAuthenticationPackage(lsa, &name, &negotiate);
+    ok(!status, "Negotiate lookup returned %#lx.\n", status);
+    if (!status)
+    {
+        RtlInitAnsiString(&name, "nEgOtIaTe-extra");
+        name.Length = strlen("Negotiate");
+        status = LsaLookupAuthenticationPackage(lsa, &name, &id);
+        ok(!status, "Counted name lookup returned %#lx.\n", status);
+        if (!status) ok(id == negotiate, "Got package %lu, expected %lu.\n", id, negotiate);
+    }
+
+    RtlInitAnsiString(&name, MSV1_0_PACKAGE_NAME);
+    status = LsaLookupAuthenticationPackage(lsa, &name, &id);
+    ok(!status, "MSV1_0 lookup returned %#lx.\n", status);
+
+    memset(buffer, 'x', sizeof(buffer));
+    name.Buffer = buffer;
+    name.MaximumLength = sizeof(buffer);
+    name.Length = 127;
+    status = LsaLookupAuthenticationPackage(lsa, &name, &id);
+    ok(status == STATUS_NO_SUCH_PACKAGE, "Unknown package returned %#lx.\n", status);
+
+    name.Length = 128;
+    status = LsaLookupAuthenticationPackage(lsa, &name, &id);
+    ok(status == STATUS_NAME_TOO_LONG, "Long name returned %#lx.\n", status);
+
+    status = LsaDeregisterLogonProcess(lsa);
+    ok(!status, "LsaDeregisterLogonProcess returned %#lx.\n", status);
+}
+
 static void test_ticket_cache(void)
 {
     KERB_QUERY_TKT_CACHE_REQUEST req = { KerbQueryTicketCacheMessage };
@@ -504,6 +549,8 @@ static void test_ticket_cache(void)
 
 START_TEST(secur32)
 {
+    test_LsaLookupAuthenticationPackage();
+
     secdll = LoadLibraryA("secur32.dll");
 
     if (!secdll)

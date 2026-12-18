@@ -145,7 +145,7 @@ static NTSTATUS NTAPI nego_SpAcquireCredentialsHandle(
 
     if (!(cred = calloc( 1, sizeof(*cred) ))) return SEC_E_INSUFFICIENT_MEMORY;
 
-    if ((package = lsa_find_package( "Kerberos", &user )))
+    if ((package = lsa_find_package( L"Kerberos", &user )))
     {
         ret = package->SpAcquireCredentialsHandle( principal_us, credential_use, logon_id, auth_data,
                                                    get_key_fn, get_key_arg, &cred->handle_krb, expiry );
@@ -156,7 +156,7 @@ static NTSTATUS NTAPI nego_SpAcquireCredentialsHandle(
         }
     }
 
-    if ((package = lsa_find_package( "NTLM", &user )))
+    if ((package = lsa_find_package( L"NTLM", &user )))
     {
         ULONG cred_use = auth_data ? credential_use : credential_use | WINE_NO_CACHED_CREDENTIALS;
 

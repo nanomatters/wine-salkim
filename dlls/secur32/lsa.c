@@ -54,7 +54,8 @@ struct lsa_package
     struct list entry;
     ULONG package_id;
     HMODULE mod;
-    LSA_STRING *name;
+    LSA_STRING *auth_name;
+    UNICODE_STRING sspi_name;
     SECPKG_FUNCTION_TABLE *lsa_api;
     SECPKG_USER_FUNCTION_TABLE *user_api;
 };
@@ -74,22 +75,24 @@ static const char *debugstr_as(const LSA_STRING *str)
     return debugstr_an(str->Buffer, str->Length);
 }
 
-SECPKG_FUNCTION_TABLE *lsa_find_package(const char *name, SECPKG_USER_FUNCTION_TABLE **user_api)
+static struct lsa_package *find_sspi_package(const UNICODE_STRING *name)
 {
-    LSA_STRING package_name;
     struct lsa_package *package;
 
-    RtlInitString(&package_name, name);
-
     LIST_FOR_EACH_ENTRY(package, &loaded_packages, struct lsa_package, entry)
-    {
-        if (!RtlCompareString(package->name, &package_name, FALSE))
-        {
-            *user_api = package->user_api;
-            return package->lsa_api;
-        }
-    }
+        if (RtlEqualUnicodeString(&package->sspi_name, name, TRUE)) return package;
     return NULL;
+}
+
+SECPKG_FUNCTION_TABLE *lsa_find_package(const WCHAR *name, SECPKG_USER_FUNCTION_TABLE **user_api)
+{
+    struct lsa_package *package;
+    UNICODE_STRING package_name;
+
+    RtlInitUnicodeString(&package_name, name);
+    if (!(package = find_sspi_package(&package_name))) return NULL;
+    *user_api = package->user_api;
+    return package->lsa_api;
 }
 
 NTSTATUS WINAPI LsaCallAuthenticationPackage(HANDLE lsa_handle, ULONG package_id,
@@ -329,31 +332,6 @@ static SECPKG_DLL_FUNCTIONS lsa_dll_dispatch =
     lsa_RegisterCallback
 };
 
-static SECURITY_STATUS lsa_lookup_package(SEC_WCHAR *nameW, struct lsa_package **lsa_package)
-{
-    struct lsa_package *package;
-    UNICODE_STRING package_name, name;
-
-    LIST_FOR_EACH_ENTRY(package, &loaded_packages, struct lsa_package, entry)
-    {
-        if (RtlAnsiStringToUnicodeString(&package_name, package->name, TRUE))
-            return SEC_E_INSUFFICIENT_MEMORY;
-
-        RtlInitUnicodeString(&name, nameW);
-
-        if (RtlEqualUnicodeString(&package_name, &name, TRUE))
-        {
-            RtlFreeUnicodeString(&package_name);
-            *lsa_package = package;
-            return SEC_E_OK;
-        }
-
-        RtlFreeUnicodeString(&package_name);
-    }
-
-    return SEC_E_SECPKG_NOT_FOUND;
-}
-
 static SECURITY_STATUS WINAPI lsa_AcquireCredentialsHandleW(
     SEC_WCHAR *principal, SEC_WCHAR *package, ULONG credentials_use,
     LUID *logon_id, void *auth_data, SEC_GET_KEY_FN get_key_fn,
@@ -362,7 +340,7 @@ static SECURITY_STATUS WINAPI lsa_AcquireCredentialsHandleW(
     SECURITY_STATUS status;
     struct lsa_package *lsa_package;
     struct lsa_handle *lsa_handle;
-    UNICODE_STRING principal_us;
+    UNICODE_STRING principal_us, package_name;
     LSA_SEC_HANDLE lsa_credential;
 
     TRACE("%s %s %#lx %p %p %p %p %p\n", debugstr_w(principal), debugstr_w(package),
@@ -371,8 +349,8 @@ static SECURITY_STATUS WINAPI lsa_AcquireCredentialsHandleW(
     if (!credential) return SEC_E_INVALID_HANDLE;
     if (!package) return SEC_E_SECPKG_NOT_FOUND;
 
-    status = lsa_lookup_package(package, &lsa_package);
-    if (status != SEC_E_OK) return status;
+    RtlInitUnicodeString(&package_name, package);
+    if (!(lsa_package = find_sspi_package(&package_name))) return SEC_E_SECPKG_NOT_FOUND;
 
     if (!lsa_package->lsa_api || !lsa_package->lsa_api->SpAcquireCredentialsHandle)
         return SEC_E_UNSUPPORTED_FUNCTION;
@@ -967,7 +945,8 @@ static package_info *get_lsass_packages(ULONG *count)
 
 static void free_package(struct lsa_package *package)
 {
-    lsa_FreeLsaHeap(package->name);
+    lsa_FreeLsaHeap(package->auth_name);
+    RtlFreeUnicodeString(&package->sspi_name);
     if (package->mod) FreeLibrary(package->mod);
     free(package);
 }
@@ -999,7 +978,7 @@ static void load_package(SecureProvider *provider, ULONG id, const WCHAR *module
     package->lsa_api += index;
     if (!package->lsa_api->InitializePackage || !package->lsa_api->Initialize) goto failed;
     if (package->lsa_api->InitializePackage(id, &lsa_dispatch, NULL, NULL, &name) || !name) goto failed;
-    package->name = name;
+    package->auth_name = name;
     if (package->lsa_api->Initialize(id, NULL, NULL)) goto failed;
 
     if (user_init(SECPKG_INTERFACE_VERSION, &version, &package->user_api, &count) ||
@@ -1014,7 +993,7 @@ static void load_package(SecureProvider *provider, ULONG id, const WCHAR *module
         if (!package->lsa_api->GetInfo || package->lsa_api->GetInfo(&local_info)) goto failed;
         info = &local_info;
     }
-    if (!info->Name) goto failed;
+    if (!info->Name || !RtlCreateUnicodeString(&package->sspi_name, info->Name)) goto failed;
 
     list_add_tail(&loaded_packages, &package->entry);
     SECUR32_addPackages(provider, 1, NULL, info);
@@ -1108,18 +1087,27 @@ NTSTATUS WINAPI LsaLookupAuthenticationPackage(HANDLE lsa_handle,
         PLSA_STRING package_name, PULONG package_id)
 {
     struct lsa_package *package;
+    WCHAR buffer[128];
+    UNICODE_STRING name = {0, sizeof(buffer), buffer};
+    NTSTATUS status;
 
     TRACE("%p %s %p\n", lsa_handle, debugstr_as(package_name), package_id);
+
+    if (package_name->Length > 127) return STATUS_NAME_TOO_LONG;
 
     SECUR32_ensureProviders();
     LIST_FOR_EACH_ENTRY(package, &loaded_packages, struct lsa_package, entry)
     {
-        if (!RtlCompareString(package->name, package_name, FALSE))
+        if (!RtlCompareString(package->auth_name, package_name, TRUE))
         {
             *package_id = package->package_id;
             return STATUS_SUCCESS;
         }
     }
 
-    return STATUS_UNSUCCESSFUL; /* FIXME */
+    /* Keep accepting the SSPI name, e.g. NTLM for MSV1_0. */
+    if ((status = RtlAnsiStringToUnicodeString(&name, package_name, FALSE))) return status;
+    if (!(package = find_sspi_package(&name))) return STATUS_NO_SUCH_PACKAGE;
+    *package_id = package->package_id;
+    return STATUS_SUCCESS;
 }

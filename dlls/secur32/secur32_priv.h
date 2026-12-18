@@ -76,7 +76,7 @@ void SECUR32_initSchannelSP(void);
 void SECUR32_loadRegistryProviders(void);
 NTSTATUS NTAPI nego_SpLsaModeInitialize(ULONG, PULONG, PSECPKG_FUNCTION_TABLE *, PULONG);
 NTSTATUS NTAPI nego_SpUserModeInitialize(ULONG, PULONG, PSECPKG_USER_FUNCTION_TABLE *, PULONG);
-SECPKG_FUNCTION_TABLE *lsa_find_package(const char *name, SECPKG_USER_FUNCTION_TABLE **user_api);
+SECPKG_FUNCTION_TABLE *lsa_find_package(const WCHAR *name, SECPKG_USER_FUNCTION_TABLE **user_api);
 
 /* Cleanup functions for built-in providers */
 void free_auth_packages(void);
