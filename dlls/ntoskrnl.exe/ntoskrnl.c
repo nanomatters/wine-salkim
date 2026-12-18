@@ -2567,6 +2567,27 @@ NTSTATUS WINAPI PsLookupProcessByProcessId( HANDLE processid, PEPROCESS *process
 }
 
 /*********************************************************************
+ *           PsGetProcessExitStatus    (NTOSKRNL.@)
+ */
+NTSTATUS WINAPI PsGetProcessExitStatus( PEPROCESS process )
+{
+    PROCESS_BASIC_INFORMATION info;
+    NTSTATUS status;
+    HANDLE handle;
+
+    TRACE( "%p\n", process );
+
+    /* The process may have exited since create_process_object() cached its info. */
+    if ((status = ObOpenObjectByPointer( process, OBJ_KERNEL_HANDLE, NULL, PROCESS_QUERY_LIMITED_INFORMATION,
+                                          PsProcessType, KernelMode, &handle )))
+        return status;
+
+    status = NtQueryInformationProcess( handle, ProcessBasicInformation, &info, sizeof(info), NULL );
+    NtClose( handle );
+    return status ? status : info.ExitStatus;
+}
+
+/*********************************************************************
  *           PsGetProcessId    (NTOSKRNL.@)
  */
 HANDLE WINAPI PsGetProcessId(PEPROCESS process)

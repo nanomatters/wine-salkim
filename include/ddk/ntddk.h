@@ -297,6 +297,7 @@ PHYSICAL_MEMORY_RANGE * WINAPI MmGetPhysicalMemoryRanges(void);
 BOOLEAN   WINAPI MmIsAddressValid(void *);
 NTSTATUS  WINAPI PsGetContextThread(PETHREAD,CONTEXT*,KPROCESSOR_MODE);
 ULONG     WINAPI PsGetCurrentProcessSessionId(void);
+NTSTATUS  WINAPI PsGetProcessExitStatus(PEPROCESS);
 HANDLE    WINAPI PsGetProcessId(PEPROCESS);
 const char * WINAPI PsGetProcessImageFileName(PEPROCESS);
 void *    WINAPI PsGetProcessSectionBaseAddress(PEPROCESS);

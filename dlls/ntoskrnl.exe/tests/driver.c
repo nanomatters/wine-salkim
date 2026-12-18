@@ -556,6 +556,7 @@ static NTSTATUS wait_single_handle(HANDLE handle, ULONGLONG timeout)
 
 static void test_current_thread(BOOL is_system)
 {
+    NTSTATUS (WINAPI *pPsGetProcessExitStatus)(PEPROCESS);
     UNICODE_STRING image, *image_name, *expect_name;
     PROCESS_BASIC_INFORMATION info;
     char expect_file_name[15];
@@ -605,6 +606,14 @@ static void test_current_thread(BOOL is_system)
     ret = ZwQueryInformationProcess(process_handle, ProcessBasicInformation, &info, sizeof(info), NULL);
     ok(!ret, "ZwQueryInformationProcess failed: %#lx\n", ret);
     if (ret) goto done;
+
+    if ((pPsGetProcessExitStatus = get_proc_address("PsGetProcessExitStatus")))
+    {
+        ret = pPsGetProcessExitStatus(current);
+        ok(ret == info.ExitStatus, "got exit status %#lx, expected %#lx\n", ret, info.ExitStatus);
+    }
+    else
+        win_skip("PsGetProcessExitStatus is not available.\n");
 
     id = PsGetProcessInheritedFromUniqueProcessId(current);
     ok(id == (HANDLE)info.InheritedFromUniqueProcessId, "unexpected process id %p\n", id);
