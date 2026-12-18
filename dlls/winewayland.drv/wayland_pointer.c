@@ -1658,6 +1658,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
     wayland_win_data_release(data);
 
     pthread_mutex_lock(&pointer->mutex);
+    if (!pointer->wl_pointer) pointer->pending_warp = FALSE;
     if (wl_surface && pointer->pending_warp)
     {
         if (process_wayland.wp_pointer_warp_v1)
