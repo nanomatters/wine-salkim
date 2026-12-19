@@ -47,6 +47,21 @@ static void test_axis(UINT axis, UINT other, UINT message, int sign)
         assert((LONG)events[0].mouseData == sign * WHEEL_DELTA);
         count = 0;
     }
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    /* v8 sends both high-resolution detents and a continuous axis.
+     * Preserve partial steps, including reversals, exactly once. */
+    pointer_listener.axis_value120(NULL, NULL, axis, 15);
+    pointer_listener.axis_value120(NULL, NULL, axis, 30);
+    pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(6));
+    pointer_handle_frame(NULL, NULL);
+    assert(count == 1 && events[0].dwFlags == message && (LONG)events[0].mouseData == sign * 45);
+    count = 0;
+    pointer_listener.axis_value120(NULL, NULL, axis, -15);
+    pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(-2));
+    pointer_handle_frame(NULL, NULL);
+    assert(count == 1 && (LONG)events[0].mouseData == -sign * 15);
+    count = 0;
+#endif
     /* A wheel need never send axis_stop before the user switches devices. */
     pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(1));
     pointer_handle_frame(NULL, NULL);

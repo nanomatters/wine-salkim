@@ -700,6 +700,15 @@ BOOL wayland_dmabuf_get_main_device_pci_id(struct pci_id *pci_id)
  *          Registry handling
  */
 
+static uint32_t seat_version(uint32_t version)
+{
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    return min(version, WL_POINTER_AXIS_VALUE120_SINCE_VERSION);
+#else
+    return min(version, 5);
+#endif
+}
+
 static void registry_handle_global(void *data, struct wl_registry *registry,
                                    uint32_t id, const char *interface,
                                    uint32_t version)
@@ -756,7 +765,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
         }
         pthread_mutex_lock(&seat->mutex);
         seat->wl_seat = wl_registry_bind(registry, id, &wl_seat_interface,
-                                         version < 5 ? version : 5);
+                                         seat_version(version));
         seat->global_id = id;
         wl_seat_add_listener(seat->wl_seat, &seat_listener, NULL);
         pthread_mutex_unlock(&seat->mutex);

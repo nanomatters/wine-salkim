@@ -241,12 +241,25 @@ static void touch_handle_cancel(void *private, struct wl_touch *wl_touch)
         release_touch_point(point, TRUE);
 }
 
+#ifdef WL_TOUCH_SHAPE_SINCE_VERSION
+/* Seat v6 adds optional contact geometry. Win32 currently receives the point only. */
+static void touch_handle_shape(void *data, struct wl_touch *touch, int32_t id,
+                               wl_fixed_t major, wl_fixed_t minor) { }
+
+static void touch_handle_orientation(void *data, struct wl_touch *touch, int32_t id,
+                                     wl_fixed_t orientation) { }
+#endif
+
 static const struct wl_touch_listener wl_touch_listener = {
     touch_handle_down,
     touch_handle_up,
     touch_handle_motion,
     touch_handle_frame,
     touch_handle_cancel,
+#ifdef WL_TOUCH_SHAPE_SINCE_VERSION
+    touch_handle_shape,
+    touch_handle_orientation,
+#endif
 };
 
 void wayland_touch_init(struct wl_touch *wl_touch)

@@ -82,6 +82,10 @@ int main(void)
     /* Both the contacts and the serials collide if truncated to 16 bits. */
     touch_handle_down(NULL, NULL, 65535, 0, (struct wl_surface *)1, 0, 0, 0);
     touch_handle_down(NULL, NULL, 131071, 0, (struct wl_surface *)2, 65536, 0, 0);
+#ifdef WL_TOUCH_SHAPE_SINCE_VERSION
+    wl_touch_listener.shape(NULL, NULL, 0, wl_fixed_from_int(6), wl_fixed_from_int(3));
+    wl_touch_listener.orientation(NULL, NULL, 0, 0);
+#endif
     assert(count == 2 && events[0].message == WM_POINTERDOWN);
     assert(events[0].id > 1 && events[1].id > 1 && events[0].id != events[1].id);
     touch_handle_motion(NULL, NULL, 1, 0, wl_fixed_from_int(20), 0);

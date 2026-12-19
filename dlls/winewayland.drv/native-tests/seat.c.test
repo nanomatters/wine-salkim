@@ -22,8 +22,13 @@ int main(void)
 {
     struct wayland_seat *seat = &process_wayland.seat;
 
-    for (version = 3; version <= 5; ++version)
+    for (version = 3; version <= 10; ++version)
     {
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+        assert(seat_version(version) == (version < 8 ? version : 8));
+#else
+        assert(seat_version(version) == (version < 5 ? version : 5));
+#endif
         released = destroyed = 0;
         seat->wl_seat = (struct wl_seat *)1;
         seat->global_id = 17;
