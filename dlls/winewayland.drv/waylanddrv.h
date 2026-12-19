@@ -97,6 +97,7 @@ enum wayland_window_message
     WM_WAYLAND_CLIPBOARD_SELECTION,
     WM_WAYLAND_CLIPBOARD_EXPORT,
     WM_WAYLAND_OUTPUT_CHANGE,
+    WM_WAYLAND_EDIT_CONTEXT,
 };
 
 #define WAYLAND_ACTIVATION_TOKEN_MAGIC 0x54434158 /* XACT */
@@ -267,8 +268,20 @@ struct wayland_touch
     struct wl_list touch_points;
 };
 
+struct wayland_edit_context
+{
+    HWND hwnd;
+    DWORD start, end; /* UTF-16 offsets in the edit control */
+    DWORD cursor, anchor; /* UTF-8 byte offsets in text */
+    char text[4001];
+};
+
 struct wayland_text_input
 {
+    struct wayland_edit_context context;
+    DWORD hints, purpose, generation;
+    BOOL context_pending;
+    uint32_t delete_before, delete_after;
     struct zwp_text_input_v3 *zwp_text_input_v3;
     struct
     {
@@ -1160,6 +1173,7 @@ void wayland_touch_deinit(void);
  *          Wayland text input
  */
 
+void wayland_text_input_context(HWND hwnd, UINT generation, UINT lengths);
 void wayland_text_input_init(void);
 void wayland_text_input_deinit(void);
 

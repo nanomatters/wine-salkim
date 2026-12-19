@@ -1,0 +1,91 @@
+/* Exercise text-input-v3 byte offsets, the done boundary and delayed edits. */
+#include "config.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <iconv.h>
+#include "../waylanddrv.h"
+
+static UINT posted, gen, lengths;
+static BOOL post(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    assert(hwnd == (HWND)1 && msg == WM_WAYLAND_EDIT_CONTEXT);
+    ++posted;
+    gen = wp;
+    lengths = lp;
+    return TRUE;
+}
+
+#define NtUserPostMessage post
+static LRESULT unexpected(void) { abort(); }
+#define NtUserMessageCall(...) unexpected()
+#include "../wayland_text_input.c"
+
+static NTSTATUS convert(BOOL to_utf8, void *dst, DWORD capacity, DWORD *size, const void *src, DWORD len)
+{
+    char *buf = dst ? dst : malloc(len * 3 + 1), *out = buf, *in = (char *)src;
+    size_t left = len, avail = dst ? capacity : len * 3 + 1;
+    iconv_t cd = to_utf8 ? iconv_open("UTF-8", "UTF-16LE") : iconv_open("UTF-16LE", "UTF-8");
+    NTSTATUS result = iconv(cd, &in, &left, &out, &avail) == (size_t)-1;
+    *size = out - buf;
+    iconv_close(cd);
+    if (!dst) free(buf);
+    return result;
+}
+
+NTSTATUS WINAPI RtlUnicodeToUTF8N(char *s, DWORD n, DWORD *size, const WCHAR *w, DWORD count)
+{
+    return convert(TRUE, s, n, size, w, count);
+}
+NTSTATUS WINAPI RtlUTF8ToUnicodeN(WCHAR *w, DWORD n, DWORD *size, const char *s, DWORD count)
+{
+    return convert(FALSE, w, n, size, s, count);
+}
+
+int main(void)
+{
+    struct wayland_text_input input = {.mutex = PTHREAD_MUTEX_INITIALIZER, .focused_hwnd = (HWND)1,
+                                       .enabled = TRUE, .generation = 7};
+    struct wayland_edit_context ctx = {.hwnd = (HWND)2, .start = 3, .end = 4};
+    const WCHAR str[] = {'A',0xd83d,0xde01,'B',0x20ac,'C'};
+    WCHAR large[5000];
+    DWORD start, end, i;
+
+    assert(edit_context(&ctx, str, ARRAY_SIZE(str)));
+    assert(ctx.anchor == 5 && ctx.cursor == 6);
+    assert(delete_range(&ctx, 4, 3, &start, &end) && start == 1 && end == 5);
+    assert(!delete_range(&ctx, 3, 3, &start, &end));
+    assert(!delete_range(&ctx, 4, 1, &start, &end));
+    assert(!delete_range(&ctx, 6, 0, &start, &end));
+    assert(!delete_range(&ctx, 0, 5, &start, &end));
+    input.context = ctx;
+    assert(same_context(&ctx, &input.context));
+    ctx.text[1]++;
+    assert(!same_context(&ctx, &input.context));
+
+    text_input_delete_surrounding_text(&input, NULL, 4, 3);
+    assert(!posted);
+    text_input_done(&input, NULL, 1);
+    assert(posted == 1 && gen == 7 && LOWORD(lengths) == 4 && HIWORD(lengths) == 3);
+    text_input_done(&input, NULL, 1);
+    text_input_delete_surrounding_text(&input, NULL, 65540, 3);
+    text_input_done(&input, NULL, 1);
+    assert(posted == 1);
+    wayland_text_input_reset_all_state(&input);
+    assert(!input.context.hwnd && input.generation != gen);
+
+    for (i = 0; i < ARRAY_SIZE(large); ++i) large[i] = 0x65e5;
+    for (i = 0; i < ARRAY_SIZE(large); i += 29)
+    {
+        ctx.start = i;
+        ctx.end = i + 1;
+        assert(edit_context(&ctx, large, ARRAY_SIZE(large)));
+        assert(ctx.anchor % 3 == 0 && ctx.cursor == ctx.anchor + 3);
+        assert(strlen(ctx.text) <= 4000 && !(strlen(ctx.text) % 3));
+        assert(delete_range(&ctx, ctx.anchor, strlen(ctx.text) - ctx.cursor, &start, &end));
+        assert(start <= i && end <= ARRAY_SIZE(large));
+    }
+    ctx.start = 0;
+    ctx.end = 1334;
+    assert(!edit_context(&ctx, large, ARRAY_SIZE(large)));
+    return 0;
+}

@@ -2725,6 +2725,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_WAYLAND_CONFIGURE:
         wayland_configure_window(hwnd);
         return 0;
+    case WM_WAYLAND_EDIT_CONTEXT:
+        wayland_text_input_context(hwnd, wp, lp);
+        return 0;
     case WM_WAYLAND_OUTPUT_CHANGE:
         wayland_window_update_output(hwnd);
         return 0;

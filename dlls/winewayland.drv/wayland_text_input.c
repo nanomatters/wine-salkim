@@ -61,8 +61,172 @@ static WCHAR *strdupUtoW(const char *str)
     return ret;
 }
 
+/* Only inspect standard edits on their owning GUI thread. Window procedures
+ * may call back into the driver, so never send messages under a driver lock. */
+static LRESULT edit_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    return NtUserMessageCall(hwnd, msg, wp, lp, NULL, NtUserSendMessage, FALSE);
+}
+
+static HWND focused_edit(HWND toplevel)
+{
+    static const WCHAR editW[] = {'E','d','i','t',0};
+    GUITHREADINFO info = {.cbSize = sizeof(info)};
+    WCHAR class[32];
+    UNICODE_STRING name = {.Buffer = class, .MaximumLength = sizeof(class)};
+
+    if (!NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) || !info.hwndFocus ||
+        NtUserGetWindowThread(info.hwndFocus, NULL) != GetCurrentThreadId() ||
+        NtUserGetAncestor(info.hwndFocus, GA_ROOT) != toplevel ||
+        NtUserGetClassName(info.hwndFocus, FALSE, &name) != 4 ||
+        memcmp(class, editW, 4 * sizeof(WCHAR))) return NULL;
+    return info.hwndFocus;
+}
+
+static WCHAR *read_edit(HWND hwnd, DWORD *start, DWORD *end, DWORD *length)
+{
+    WCHAR *text;
+    LRESULT len;
+
+    *start = *end = 0;
+    if ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD) ||
+        edit_message(hwnd, EM_GETPASSWORDCHAR, 0, 0)) return NULL;
+    edit_message(hwnd, EM_GETSEL, (WPARAM)start, (LPARAM)end);
+    len = edit_message(hwnd, WM_GETTEXTLENGTH, 0, 0);
+    /* Do not copy entire documents on each caret move. */
+    if (len < 0 || len > 65535 || *start > *end || *end > len) return NULL;
+    if (!(text = malloc((len + 1) * sizeof(*text)))) return NULL;
+    if (edit_message(hwnd, WM_GETTEXT, len + 1, (LPARAM)text) != len)
+    {
+        free(text);
+        return NULL;
+    }
+    *length = len;
+    return text;
+}
+
+static BOOL edit_context(struct wayland_edit_context *ctx, const WCHAR *text, DWORD len)
+{
+    DWORD anchor, selected, bytes, begin, end;
+    char *utf8;
+
+    if (RtlUnicodeToUTF8N(NULL, 0, &anchor, text, ctx->start * sizeof(WCHAR)) ||
+        RtlUnicodeToUTF8N(NULL, 0, &selected, text + ctx->start, (ctx->end - ctx->start) * sizeof(WCHAR)) ||
+        selected > 4000) return FALSE;
+    if (!(utf8 = malloc(len * 3 + 1))) return FALSE;
+    if (RtlUnicodeToUTF8N(utf8, len * 3, &bytes, text, len * sizeof(WCHAR)))
+    {
+        free(utf8);
+        return FALSE;
+    }
+
+    /* Fit a complete selection and as much context as possible into the
+     * protocol's 4000-byte limit. Neither edge may split a code point. */
+    begin = anchor - min(anchor, (4000 - selected) / 2);
+    end = min(begin + 4000, bytes);
+    begin = end - min(end, 4000);
+    while (begin && (utf8[begin] & 0xc0) == 0x80) ++begin;
+    while (end < bytes && (utf8[end] & 0xc0) == 0x80) --end;
+    ctx->anchor = anchor - begin;
+    ctx->cursor = ctx->anchor + selected;
+    memcpy(ctx->text, utf8 + begin, end - begin);
+    ctx->text[end - begin] = 0;
+    free(utf8);
+    return TRUE;
+}
+
+static BOOL delete_range(const struct wayland_edit_context *ctx, UINT before, UINT after,
+                         DWORD *start, DWORD *end)
+{
+    DWORD left, right;
+
+    if (before > ctx->anchor || after > strlen(ctx->text) - ctx->cursor) return FALSE;
+    if (RtlUTF8ToUnicodeN(NULL, 0, &left, ctx->text + ctx->anchor - before, before) ||
+        RtlUTF8ToUnicodeN(NULL, 0, &right, ctx->text + ctx->cursor, after)) return FALSE;
+    *start = ctx->start - left / sizeof(WCHAR);
+    *end = ctx->end + right / sizeof(WCHAR);
+    return TRUE;
+}
+
+static BOOL same_context(const struct wayland_edit_context *a, const struct wayland_edit_context *b)
+{
+    return a->hwnd == b->hwnd && a->start == b->start && a->end == b->end &&
+           a->cursor == b->cursor && a->anchor == b->anchor && !strcmp(a->text, b->text);
+}
+
+static void queue_edit_context(struct wayland_text_input *input)
+{
+    if (!input->context_pending)
+        input->context_pending = NtUserPostMessage(input->focused_hwnd, WM_WAYLAND_EDIT_CONTEXT, 0, 0);
+}
+
+void wayland_text_input_context(HWND hwnd, UINT generation, UINT lengths)
+{
+    struct wayland_text_input *input = &process_wayland.text_input;
+    struct wayland_edit_context ctx = {0};
+    DWORD len, start, end, hints = 0, purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
+    WCHAR *text = NULL;
+    HWND edit;
+
+    pthread_mutex_lock(&input->mutex);
+    if (!input->enabled || input->focused_hwnd != hwnd) goto done;
+    if (!lengths) input->context_pending = FALSE;
+    pthread_mutex_unlock(&input->mutex);
+
+    if ((edit = focused_edit(hwnd)))
+    {
+        DWORD style = NtUserGetWindowLongW(edit, GWL_STYLE);
+        if ((style & ES_PASSWORD) || edit_message(edit, EM_GETPASSWORDCHAR, 0, 0))
+        {
+            hints = ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT | ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA;
+            purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD;
+        }
+        else if (!(style & ES_READONLY))
+        {
+            if (style & ES_NUMBER) purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_DIGITS;
+            if (style & ES_MULTILINE) hints |= ZWP_TEXT_INPUT_V3_CONTENT_HINT_MULTILINE;
+            if ((text = read_edit(edit, &ctx.start, &ctx.end, &len)) && edit_context(&ctx, text, len))
+                ctx.hwnd = edit;
+        }
+    }
+
+    pthread_mutex_lock(&input->mutex);
+    if (!input->enabled || input->focused_hwnd != hwnd) goto done;
+    if (lengths)
+    {
+        /* A delayed deletion must still refer to the same selection and
+         * surrounding text. Preserve the selection for the following commit. */
+        if (!ctx.hwnd || generation != input->generation ||
+            !same_context(&ctx, &input->context) ||
+            !delete_range(&ctx, LOWORD(lengths), HIWORD(lengths), &start, &end)) goto done;
+        ++input->generation;
+        pthread_mutex_unlock(&input->mutex);
+        text[ctx.end] = 0;
+        edit_message(edit, EM_SETSEL, start, end);
+        edit_message(edit, EM_REPLACESEL, TRUE, (LPARAM)(text + ctx.start));
+        edit_message(edit, EM_SETSEL, start, start + ctx.end - ctx.start);
+        free(text);
+        return;
+    }
+    if (same_context(&ctx, &input->context) && input->hints == hints &&
+        input->purpose == purpose) goto done;
+    if (ctx.hwnd || input->context.hwnd)
+        zwp_text_input_v3_set_surrounding_text(input->zwp_text_input_v3, ctx.text, ctx.cursor, ctx.anchor);
+    zwp_text_input_v3_set_content_type(input->zwp_text_input_v3, hints, purpose);
+    input->hints = hints;
+    input->purpose = purpose;
+    input->context = ctx;
+    ++input->generation;
+    zwp_text_input_v3_commit(input->zwp_text_input_v3);
+    wl_display_flush(process_wayland.wl_display);
+done:
+    pthread_mutex_unlock(&input->mutex);
+    free(text);
+}
+
 static void wayland_text_input_reset_pending_state(struct wayland_text_input *text_input)
 {
+    text_input->delete_before = text_input->delete_after = 0;
     free(text_input->preedit.string);
     text_input->preedit.string = NULL;
     text_input->preedit.cursor_pos = 0;
@@ -72,6 +236,10 @@ static void wayland_text_input_reset_pending_state(struct wayland_text_input *te
 
 static void wayland_text_input_reset_all_state(struct wayland_text_input *text_input)
 {
+    text_input->context = (struct wayland_edit_context){0};
+    text_input->hints = text_input->purpose = 0;
+    text_input->context_pending = FALSE;
+    ++text_input->generation;
     free(text_input->current_preedit.string);
     text_input->current_preedit.string = NULL;
     text_input->current_preedit.cursor_pos = 0;
@@ -91,6 +259,7 @@ static void wayland_text_input_ime_enable(struct wayland_text_input *text_input)
         zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3, 0, 0, 0, 0);
         zwp_text_input_v3_commit(text_input->zwp_text_input_v3);
         text_input->enabled = TRUE;
+        queue_edit_context(text_input);
     }
 }
 
@@ -158,8 +327,8 @@ static void text_input_preedit_string(void *data, struct zwp_text_input_v3 *zwp_
 
     if ((textW = strdupUtoW(text)))
     {
-        if (cursor_begin > 0) RtlUTF8ToUnicodeN(NULL, 0, &begin, text, cursor_begin);
-        if (cursor_end > 0) RtlUTF8ToUnicodeN(NULL, 0, &end, text, cursor_end);
+        if (cursor_begin > 0 && cursor_begin <= strlen(text)) RtlUTF8ToUnicodeN(NULL, 0, &begin, text, cursor_begin);
+        if (cursor_end > 0 && cursor_end <= strlen(text)) RtlUTF8ToUnicodeN(NULL, 0, &end, text, cursor_end);
     }
 
     pthread_mutex_lock(&text_input->mutex);
@@ -184,6 +353,12 @@ static void text_input_commit_string(void *data, struct zwp_text_input_v3 *zwp_t
 static void text_input_delete_surrounding_text(void *data,
         struct zwp_text_input_v3 *zwp_text_input_v3, uint32_t before_length, uint32_t after_length)
 {
+    struct wayland_text_input *input = data;
+
+    pthread_mutex_lock(&input->mutex);
+    input->delete_before = before_length;
+    input->delete_after = after_length;
+    pthread_mutex_unlock(&input->mutex);
 }
 
 static void text_input_done(void *data, struct zwp_text_input_v3 *zwp_text_input_v3,
@@ -193,6 +368,11 @@ static void text_input_done(void *data, struct zwp_text_input_v3 *zwp_text_input
     TRACE("data %p, text_input %p, serial %u.\n", data, zwp_text_input_v3, serial);
 
     pthread_mutex_lock(&text_input->mutex);
+    if (text_input->enabled && text_input->context.hwnd &&
+        (text_input->delete_before || text_input->delete_after) &&
+        text_input->delete_before <= 4000 && text_input->delete_after <= 4000)
+        NtUserPostMessage(text_input->focused_hwnd, WM_WAYLAND_EDIT_CONTEXT, text_input->generation,
+                          MAKELONG(text_input->delete_before, text_input->delete_after));
     /* Some compositors will send a done event for every commit, regardless of
      * the focus state of the text input. This behavior is arguably out of spec,
      * but otherwise harmless, so just ignore the new state in such cases.
@@ -279,6 +459,7 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
     wayland_surface_coords_from_screen(surface, data, rect.right, rect.bottom, &right, &bottom);
     SetRect(&surface_rect, round(left), round(top), round(right), round(bottom));
 
+    queue_edit_context(text_input);
     zwp_text_input_v3_set_cursor_rectangle(text_input->zwp_text_input_v3,
             surface_rect.left, surface_rect.top, surface_rect.right - surface_rect.left,
             surface_rect.bottom - surface_rect.top);
