@@ -3726,6 +3726,7 @@ static void dump_get_image_section_fd_request( const struct get_image_section_fd
     dump_uint64( ", offset=", &req->offset );
     dump_uint64( ", addr=", &req->addr );
     fprintf( stderr, ", size=%u", req->size );
+    fprintf( stderr, ", rva=%08x", req->rva );
 }
 
 static void dump_get_image_section_fd_reply( const struct get_image_section_fd_reply *req )

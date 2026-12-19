@@ -146,6 +146,7 @@ struct image_section
     struct timespec       mtime, ctime;
     off_t                 file_size;
     file_pos_t            offset;
+    unsigned int          rva;
     data_size_t           size;
     data_size_t           padding;
     int                   fd;
@@ -3269,6 +3270,11 @@ DECL_HANDLER(get_image_section_fd)
         !req->size || req->offset >= st.st_size || req->size > st.st_size - req->offset)
         goto failed;
 
+    /* The image address is fixed for the lifetime of this fd. */
+    if (req->rva && (!fd->map_addr || req->addr != fd->map_addr + req->rva ||
+                     req->rva >= fd->map_size || req->size > fd->map_size - req->rva))
+        goto failed;
+
     /* A Unix writer can change the file in place despite Windows sharing rules. */
     if ((section = fd->sections) &&
         (section->file_size != st.st_size ||
@@ -3277,7 +3283,7 @@ DECL_HANDLER(get_image_section_fd)
         free_image_sections( fd );
 
     for (section = fd->sections; section; section = section->next)
-        if (section->offset == req->offset && section->size == req->size) break;
+        if (section->offset == req->offset && section->size == req->size && section->rva == req->rva) break;
 
     if (!section)
     {
@@ -3309,6 +3315,7 @@ DECL_HANDLER(get_image_section_fd)
         section->ctime = st.st_ctim;
         section->file_size = st.st_size;
         section->offset = req->offset;
+        section->rva = req->rva;
         section->size = req->size;
         section->padding = padding;
         section->fd = tmp;

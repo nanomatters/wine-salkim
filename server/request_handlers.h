@@ -2523,6 +2523,7 @@ C_ASSERT( offsetof(struct get_image_section_fd_request, handle) == 12 );
 C_ASSERT( offsetof(struct get_image_section_fd_request, offset) == 16 );
 C_ASSERT( offsetof(struct get_image_section_fd_request, addr) == 24 );
 C_ASSERT( offsetof(struct get_image_section_fd_request, size) == 32 );
+C_ASSERT( offsetof(struct get_image_section_fd_request, rva) == 36 );
 C_ASSERT( sizeof(struct get_image_section_fd_request) == 40 );
 C_ASSERT( offsetof(struct get_image_section_fd_reply, padding) == 8 );
 C_ASSERT( sizeof(struct get_image_section_fd_reply) == 16 );

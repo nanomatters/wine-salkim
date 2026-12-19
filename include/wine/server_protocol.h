@@ -6621,7 +6621,7 @@ struct get_image_section_fd_request
     file_pos_t   offset;
     client_ptr_t addr;
     data_size_t  size;
-    char __pad_36[4];
+    unsigned int rva;
 };
 struct get_image_section_fd_reply
 {
@@ -7622,6 +7622,6 @@ union generic_reply
     struct get_image_section_fd_reply get_image_section_fd_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 962
+#define SERVER_PROTOCOL_VERSION 963
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

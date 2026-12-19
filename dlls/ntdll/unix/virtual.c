@@ -3276,20 +3276,48 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 
 
 #if defined(__linux__) && defined(F_ADD_SEALS)
+static BOOL read_image_section( int fd, off_t offset, char *ptr, size_t size )
+{
+    size_t pos = 0;
+
+    while (pos < size)
+    {
+        ssize_t n = pread( fd, ptr + pos, size - pos, offset + pos );
+        if (n == -1 && errno == EINTR) continue;
+        if (n <= 0) return FALSE;
+        pos += n;
+    }
+    return TRUE;
+}
+
+static BOOL image_section_matches( int tmp, off_t padding, size_t size, const char *relocated )
+{
+    BOOL matches;
+    void *ptr;
+
+    if (!relocated) return TRUE;
+    /* A Unix writer may have changed the file between the read and the server's stat. */
+    if ((ptr = mmap( NULL, size, PROT_READ, MAP_PRIVATE, tmp, padding )) == MAP_FAILED) return FALSE;
+    matches = !memcmp( ptr, relocated, size );
+    munmap( ptr, size );
+    return matches;
+}
+
 /* Only a sealed file is ready for mapping. A process lock is dropped on
  * close or exit, so the next loader can redo an interrupted copy. */
-static BOOL prepare_image_section( int tmp, off_t padding, int fd, off_t offset, size_t size )
+static BOOL prepare_image_section( int tmp, off_t padding, int fd, off_t offset, size_t size,
+                                   const char *relocated )
 {
     struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
     unsigned int retries = 0;
-    size_t pos = 0;
+    BOOL ready = TRUE;
     int seals;
     char *ptr;
 
     for (;;)
     {
         if ((seals = fcntl( tmp, F_GET_SEALS )) == -1) return FALSE;
-        if (seals & F_SEAL_WRITE) return TRUE;
+        if (seals & F_SEAL_WRITE) return image_section_matches( tmp, padding, size, relocated );
         if (!fcntl( tmp, F_SETLK, &lock )) break;
         /* Don't wait indefinitely under virtual_mutex for a suspended process. */
         if (errno != EAGAIN || ++retries > 100) return FALSE;
@@ -3297,7 +3325,7 @@ static BOOL prepare_image_section( int tmp, off_t padding, int fd, off_t offset,
     }
 
     if ((seals = fcntl( tmp, F_GET_SEALS )) == -1) return FALSE;
-    if (seals & F_SEAL_WRITE) return TRUE;
+    if (seals & F_SEAL_WRITE) return image_section_matches( tmp, padding, size, relocated );
 
     ptr = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, tmp, padding );
     if (ptr == MAP_FAILED) return FALSE;
@@ -3308,37 +3336,33 @@ static BOOL prepare_image_section( int tmp, off_t padding, int fd, off_t offset,
 #ifdef MADV_HUGEPAGE
     madvise( ptr, size, MADV_HUGEPAGE );
 #endif
-    while (pos < size)
-    {
-        ssize_t n = pread( fd, ptr + pos, size - pos, offset + pos );
-        if (n == -1 && errno == EINTR) continue;
-        if (n <= 0) break;
-        pos += n;
-    }
+    if (relocated) memcpy( ptr, relocated, size );
+    else ready = read_image_section( fd, offset, ptr, size );
     munmap( ptr, size );
-    return pos == size && !fcntl( tmp, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL );
+    return ready && !fcntl( tmp, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL );
 }
 #endif
 
-/* An unaligned raw offset normally costs a private copy in every process.
- * Populate one aligned file and map it privately before applying relocations. */
-static BOOL map_image_section_copy( HANDLE mapping, void *addr, int fd, off_t offset, size_t size )
+/* A nonzero RVA selects the copy fixed up at the server-assigned image base.
+ * STATUS_NOT_SUPPORTED leaves the caller's original mapping intact. */
+static NTSTATUS map_image_section_copy( HANDLE mapping, void *addr, int fd, off_t offset, size_t size, DWORD rva )
 {
 #if defined(__linux__) && defined(F_ADD_SEALS)
     obj_handle_t handle;
     data_size_t padding;
     int tmp = -1;
-    BOOL ret = FALSE;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
 
     /* Signals are already blocked. Don't wait under virtual_mutex for a
      * thread that may fault while returning a handle to the application. */
-    if (process_exiting || pthread_mutex_trylock( &fd_cache_mutex )) return FALSE;
+    if (process_exiting || pthread_mutex_trylock( &fd_cache_mutex )) return STATUS_NOT_SUPPORTED;
     SERVER_START_REQ( get_image_section_fd )
     {
         req->handle = wine_server_obj_handle( mapping );
         req->offset = offset;
         req->addr = wine_server_client_ptr( addr );
         req->size = size;
+        req->rva = rva;
         if (!server_call_unlocked( req ))
         {
             padding = reply->padding;
@@ -3348,14 +3372,28 @@ static BOOL map_image_section_copy( HANDLE mapping, void *addr, int fd, off_t of
     }
     SERVER_END_REQ;
     pthread_mutex_unlock( &fd_cache_mutex );
-    if (tmp == -1) return FALSE;
+    if (tmp == -1) return STATUS_NOT_SUPPORTED;
 
-    if (prepare_image_section( tmp, padding, fd, offset, size ))
-        ret = mmap( addr, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, tmp, padding ) != MAP_FAILED;
+    if (prepare_image_section( tmp, padding, fd, offset, size, rva ? addr : NULL ))
+    {
+        if (mmap( addr, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, tmp, padding ) != MAP_FAILED)
+            status = STATUS_SUCCESS;
+        else if (mprotect( addr, size, PROT_READ | PROT_WRITE ))
+        {
+            /* MAP_FIXED can fail after removing the old pages. Restore from
+             * the sealed copy so any fixups survive the private fallback. */
+            if (anon_mmap_tryfixed( addr, ROUND_SIZE( 0, size, host_page_mask ),
+                                    PROT_READ | PROT_WRITE, 0 ) == MAP_FAILED)
+                status = STATUS_NO_MEMORY;
+            else if (!read_image_section( tmp, padding, addr, size ))
+                status = STATUS_IN_PAGE_ERROR;
+            else status = STATUS_SUCCESS;
+        }
+    }
     close( tmp );
-    return ret;
+    return status;
 #else
-    return FALSE;
+    return STATUS_NOT_SUPPORTED;
 #endif
 }
 
@@ -3381,7 +3419,13 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     char *ptr = view->base;
     SIZE_T header_size, header_map_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
-    BOOL share_sections;
+    struct relocated_section
+    {
+        DWORD rva, offset, size;
+    } *relocated = NULL;
+    unsigned int relocated_count = 0;
+    SIZE_T previous_end;
+    BOOL share_sections, share_relocated = FALSE;
     INT_PTR delta;
 
     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
@@ -3442,15 +3486,21 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     share_sections = !removable && (image_info->image_charact & IMAGE_FILE_DLL) &&
                      align_mask == page_mask && host_page_mask == page_mask;
-    /* PE32 absolute addresses can cause copy-on-write on nearly every code page. */
+    /* PE32 fixups can dirty nearly every code page. Share the result only
+     * when the loader won't need to relocate it again at a different base. */
     if (share_sections && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
         ((image_info->map_addr && image_info->map_addr != image_info->base) ||
          wine_server_client_ptr( ptr ) != image_info->base) &&
         get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC ))
+    {
         share_sections = FALSE;
+        share_relocated = image_info->machine == IMAGE_FILE_MACHINE_I386 &&
+                          image_info->map_addr == wine_server_client_ptr( ptr );
+    }
 
     /* map all the sections */
 
+    previous_end = header_end - ptr;
     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
         static const SIZE_T sector_align = 0x1ff;
@@ -3474,6 +3524,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                            debugstr_us(nt_name), sec[i].Name, sec[i].VirtualAddress, map_size, total_size );
             goto done;
         }
+
+        /* Don't publish pages overlaid by another section. */
+        if (sec[i].VirtualAddress < previous_end) share_relocated = FALSE;
+        previous_end = end;
 
         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
@@ -3513,15 +3567,32 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (!sec[i].PointerToRawData || !file_size) continue;
 
         end = file_start + file_size;
-        /* Only replace the private read fallback. The backing file ends with
-         * the section, so the last page already has the required zero padding. */
-        if (share_sections &&
+        /* Share raw data now, or defer sharing until after PE32 fixups. */
+        if ((share_sections || share_relocated) &&
             (sec[i].Characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE)) &&
             !(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) && file_size >= 1024 * 1024 &&
             (file_start & host_page_mask) && !(sec[i].VirtualAddress & host_page_mask) &&
-            end >= file_start && end <= st.st_size &&
-            map_image_section_copy( mapping, ptr + sec[i].VirtualAddress, fd, file_start, file_size ))
-            continue;
+            end >= file_start && end <= st.st_size)
+        {
+            if (share_sections)
+            {
+                NTSTATUS ret = map_image_section_copy( mapping, ptr + sec[i].VirtualAddress, fd,
+                                                       file_start, file_size, 0 );
+                if (!ret) continue;
+                if (ret != STATUS_NOT_SUPPORTED)
+                {
+                    status = ret;
+                    goto done;
+                }
+            }
+            else
+            {
+                if (!relocated) relocated = malloc( nt->FileHeader.NumberOfSections * sizeof(*relocated) );
+                /* Leave partial pages private since a fixup can extend into the zero padding. */
+                if (relocated) relocated[relocated_count++] = (struct relocated_section)
+                        { sec[i].VirtualAddress, file_start, file_size & ~page_mask };
+            }
+        }
 
         if (sec[i].PointerToRawData >= st.st_size ||
             end > ((st.st_size + sector_align) & ~sector_align) ||
@@ -3586,6 +3657,22 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
             while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
                 rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
+
+            if (share_relocated && rel)
+            {
+                unsigned int j;
+
+                for (j = 0; j < relocated_count; ++j)
+                {
+                    NTSTATUS ret = map_image_section_copy( mapping, ptr + relocated[j].rva, fd,
+                                                           relocated[j].offset, relocated[j].size, relocated[j].rva );
+                    if (ret && ret != STATUS_NOT_SUPPORTED)
+                    {
+                        status = ret;
+                        goto done;
+                    }
+                }
+            }
         }
     }
 
@@ -3619,6 +3706,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     status = STATUS_SUCCESS;
 
 done:
+    free( relocated );
     free( sections );
     return status;
 }
