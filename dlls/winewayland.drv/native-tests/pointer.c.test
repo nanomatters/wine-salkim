@@ -60,6 +60,47 @@ static void test_axis(UINT axis, UINT other, UINT message, int sign)
     assert(!count);
 }
 
+static struct wayland_surface surface;
+static struct wayland_win_data window = {.wayland_surface = &surface};
+
+struct wayland_win_data *wayland_win_data_get(HWND hwnd) { return &window; }
+void wayland_win_data_release(struct wayland_win_data *data) { assert(data == &window); }
+void wayland_activation_set_serial(enum wayland_activation_serial_kind kind, HWND hwnd, uint32_t serial) {}
+void wayland_cancel_layer_menu_if_needed(HWND hwnd) {}
+void wayland_surface_coords_from_screen(struct wayland_surface *s, const struct wayland_win_data *data,
+                                       double x, double y, double *sx, double *sy)
+{
+    *sx = x;
+    *sy = y;
+}
+void wayland_surface_coords_to_external_input(struct wayland_surface *s, const struct wayland_win_data *data,
+                                             double x, double y, LONG *sx, LONG *sy, LONG *width, LONG *height)
+{
+    *sx = x;
+    *sy = y;
+}
+
+static void test_button(void)
+{
+    struct wayland_pointer_frame *frame = &process_wayland.pointer.frame;
+
+    wayland_pointer_reset_frame();
+    frame->flags = WAYLAND_POINTER_FRAME_ABSOLUTE;
+    frame->x = 71;
+    frame->y = 23;
+    pointer_handle_axis_discrete(NULL, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 1);
+    pointer_handle_button(NULL, NULL, 1, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(count == 2 && events[0].dwFlags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
+    assert(events[0].dx == 71 && events[0].dy == 23 && events[1].dwFlags == MOUSEEVENTF_LEFTDOWN);
+    pointer_handle_axis(NULL, NULL, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(15));
+    pointer_handle_frame(NULL, NULL);
+    assert(count == 3 && events[2].dwFlags == MOUSEEVENTF_WHEEL);
+    assert((LONG)events[2].mouseData == -WHEEL_DELTA && frame->axis == 0);
+    pointer_handle_button(NULL, NULL, 2, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+    assert(count == 4 && events[3].dwFlags == MOUSEEVENTF_LEFTUP);
+    count = 0;
+}
+
 int main(void)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
@@ -68,6 +109,7 @@ int main(void)
     pointer->focused_hwnd = (HWND)1;
     test_axis(WL_POINTER_AXIS_VERTICAL_SCROLL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, MOUSEEVENTF_WHEEL, -1);
     test_axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, WL_POINTER_AXIS_VERTICAL_SCROLL, MOUSEEVENTF_HWHEEL, 1);
+    test_button();
     pthread_mutex_destroy(&pointer->mutex);
     return 0;
 }

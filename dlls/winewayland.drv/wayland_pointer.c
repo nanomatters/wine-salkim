@@ -279,7 +279,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
 }
 
 static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor);
-static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer);
+static void pointer_flush_frame(BOOL motion_only);
 
 static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
                                  uint32_t serial, struct wl_surface *wl_surface,
@@ -313,7 +313,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
      * window first appears beneath the pointer and won't get a separate
      * motion event. */
     pointer_handle_motion_internal(sx, sy);
-    pointer_handle_frame(NULL, pointer->wl_pointer);
+    pointer_flush_frame(FALSE);
 }
 
 static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
@@ -355,6 +355,9 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
 
     InterlockedExchange(&process_wayland.input_serial, serial);
 
+    /* Win32 hit-tests the button at the last submitted cursor position.
+     * Keep any incomplete axis pairs together until wl_pointer.frame. */
+    pointer_flush_frame(TRUE);
     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
 
     if (state == WL_POINTER_BUTTON_STATE_PRESSED)
@@ -464,7 +467,7 @@ static void pointer_handle_axis(void *user_data, struct wl_pointer *wl_pointer,
     TRACE("hwnd %p scroll %.3f\n", hwnd, scroll);
 }
 
-static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
+static void pointer_flush_frame(BOOL motion_only)
 {
     struct wine_wayland_external_input_event event;
     INPUT absolute = {.type = INPUT_MOUSE}, relative = {.type = INPUT_MOUSE};
@@ -476,12 +479,17 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
     HWND hwnd;
     struct wayland_pointer *pointer = &process_wayland.pointer;
     struct wayland_pointer_frame *frame = &pointer->frame;
-
-    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
-
-    TRACE("hwnd %p\n", hwnd);
+    unsigned int flags;
 
     pthread_mutex_lock(&pointer->mutex);
+    flags = frame->flags;
+    if (motion_only) flags &= WAYLAND_POINTER_FRAME_ABSOLUTE | WAYLAND_POINTER_FRAME_RELATIVE;
+    if (!flags || !(hwnd = pointer->focused_hwnd))
+    {
+        pthread_mutex_unlock(&pointer->mutex);
+        return;
+    }
+    TRACE("hwnd %p\n", hwnd);
 
     external_input_active = pointer->external_input_active;
     if (external_input_active)
@@ -494,7 +502,7 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
         };
     }
 
-    if (frame->flags & WAYLAND_POINTER_FRAME_ABSOLUTE)
+    if (flags & WAYLAND_POINTER_FRAME_ABSOLUTE)
     {
         absolute.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
         absolute.mi.dx = frame->x;
@@ -508,7 +516,7 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
         }
     }
 
-    if (frame->flags & WAYLAND_POINTER_FRAME_RELATIVE)
+    if (flags & WAYLAND_POINTER_FRAME_RELATIVE)
     {
         relative.mi.dwFlags = MOUSEEVENTF_MOVE;
         relative.mi.dx = round(frame->dx);
@@ -534,12 +542,12 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
         }
     }
 
-    if (frame->flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL)
+    if (flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL)
     {
         wheel.mi.mouseData = frame->scroll;
         have_wheel = wheel.mi.mouseData != 0;
     }
-    else if (frame->flags & WAYLAND_POINTER_FRAME_AXIS)
+    else if (flags & WAYLAND_POINTER_FRAME_AXIS)
     {
         /* many apps cannot handle high resolution scrolling */
         wheel.mi.mouseData = (int)(frame->axis / WHEEL_DELTA) * WHEEL_DELTA;
@@ -548,12 +556,12 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
     }
     wheel.mi.dwFlags = MOUSEEVENTF_WHEEL;
 
-    if (frame->flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ)
+    if (flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ)
     {
         horizontal_wheel.mi.mouseData = frame->horz_scroll;
         have_horizontal_wheel = horizontal_wheel.mi.mouseData != 0;
     }
-    else if (frame->flags & WAYLAND_POINTER_FRAME_AXIS_HORZ)
+    else if (flags & WAYLAND_POINTER_FRAME_AXIS_HORZ)
     {
         /* many apps cannot handle high resolution scrolling */
         horizontal_wheel.mi.mouseData = (int)(frame->horz_axis / WHEEL_DELTA) * WHEEL_DELTA;
@@ -563,10 +571,10 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
     horizontal_wheel.mi.dwFlags = MOUSEEVENTF_HWHEEL;
 
     /* The discrete value describes the same movement as the paired axis event. */
-    if (frame->flags & (WAYLAND_POINTER_FRAME_AXIS_STOP | WAYLAND_POINTER_FRAME_DISCRETE_WHEEL))
+    if (flags & (WAYLAND_POINTER_FRAME_AXIS_STOP | WAYLAND_POINTER_FRAME_DISCRETE_WHEEL))
         frame->axis = 0.0;
 
-    if (frame->flags & (WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP | WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ))
+    if (flags & (WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP | WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ))
         frame->horz_axis = 0.0;
 
     if (external_input_active)
@@ -574,8 +582,8 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
         event.width = frame->external_width;
         event.height = frame->external_height;
     }
-    frame->flags = 0;
-    frame->scroll = frame->horz_scroll = 0;
+    frame->flags &= ~flags;
+    if (!motion_only) frame->scroll = frame->horz_scroll = 0;
     pthread_mutex_unlock(&pointer->mutex);
 
     consumed = external_input_active && event.flags && wayland_external_input_emit(&event);
@@ -608,6 +616,11 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
         if (!external_input_active || !wayland_external_input_emit(&event))
             NtUserSendHardwareInput(hwnd, 0, &horizontal_wheel, 0);
     }
+}
+
+static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
+{
+    pointer_flush_frame(FALSE);
 }
 
 static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer,
