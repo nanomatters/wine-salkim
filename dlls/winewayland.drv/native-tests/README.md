@@ -439,3 +439,19 @@ For native 32-bit Wine, build the Unix helper with `cc -m32`, the matching
 32-bit build headers and ntdll, and use the `i386-unix` runtime directory.
 Build the PE launcher with `i686-w64-mingw32-gcc`. For WoW64, use that 32-bit
 launcher with the 64-bit Unix helper and a separate `WINEARCH=wow64` prefix.
+
+## File drops from the desktop
+
+Build the target with either MinGW compiler in a test prefix where Z: maps
+to the Unix root. Create two files and select both in a native file manager.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -x c drag-files.c.test -o drag-files.exe -lole32 -luuid -lshell32
+touch '/tmp/test Ω#%.txt' /tmp/two.txt
+wine drag-files.exe legacy
+```
+
+Drop the files in the centre of the window in that order within five
+seconds. Repeat with `ole` for an OLE target, `reject` for a target returning
+`DROPEFFECT_NONE`, and `cancel` to move out again before releasing. Each
+run checks the file list and the number of enter, leave and drop calls.

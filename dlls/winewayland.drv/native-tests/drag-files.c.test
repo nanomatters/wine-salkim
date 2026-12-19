@@ -1,0 +1,122 @@
+/* Native Wayland file drops into a legacy window or an OLE drop target. */
+#define COBJMACROS
+#include <windows.h>
+#include <shellapi.h>
+#include <ole2.h>
+#include <assert.h>
+#include <stdio.h>
+
+static int drops, enters, leaves;
+static BOOL reject;
+
+static void check_files(HDROP files)
+{
+    WCHAR path[MAX_PATH];
+
+    assert(DragQueryFileW(files, ~0u, NULL, 0) == 2);
+    assert(DragQueryFileW(files, 0, path, MAX_PATH) && !lstrcmpiW(path, L"Z:\\tmp\\test \x03a9#%.txt"));
+    assert(DragQueryFileW(files, 1, path, MAX_PATH) && !lstrcmpiW(path, L"Z:\\tmp\\two.txt"));
+    ++drops;
+    puts("files OK");
+}
+
+static HRESULT WINAPI query(IDropTarget *iface, REFIID riid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(riid, &IID_IUnknown) && !IsEqualIID(riid, &IID_IDropTarget)) return E_NOINTERFACE;
+    *out = iface;
+    IDropTarget_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI addref(IDropTarget *iface) { return 2; }
+static ULONG WINAPI release(IDropTarget *iface) { return 1; }
+
+static HRESULT WINAPI enter(IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
+{
+    FORMATETC fmt = {CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+
+    assert(IDataObject_QueryGetData(data, &fmt) == S_OK);
+    assert(*effect == DROPEFFECT_COPY);
+    ++enters;
+    puts("enter");
+    if (reject) *effect = DROPEFFECT_NONE;
+    return S_OK;
+}
+
+static HRESULT WINAPI over(IDropTarget *iface, DWORD keys, POINTL pt, DWORD *effect)
+{
+    if (reject) *effect = DROPEFFECT_NONE;
+    return S_OK;
+}
+
+static HRESULT WINAPI leave(IDropTarget *iface)
+{
+    ++leaves;
+    puts("leave");
+    return S_OK;
+}
+
+static HRESULT WINAPI drop(IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
+{
+    FORMATETC fmt = {CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medium;
+
+    assert(*effect == DROPEFFECT_COPY && !reject);
+    assert(IDataObject_GetData(data, &fmt, &medium) == S_OK);
+    check_files(medium.hGlobal);
+    ReleaseStgMedium(&medium);
+    return S_OK;
+}
+
+static IDropTargetVtbl vtbl = {query, addref, release, enter, over, leave, drop};
+static IDropTarget target = {&vtbl};
+
+int main(int argc, char **argv)
+{
+    BOOL legacy = argc > 1 && !strcmp(argv[1], "legacy");
+    BOOL cancel = argc > 1 && !strcmp(argv[1], "cancel");
+    DWORD start;
+    HWND hwnd, child = NULL;
+    MSG msg;
+
+    setbuf(stdout, NULL);
+    reject = argc > 1 && !strcmp(argv[1], "reject");
+    assert(SUCCEEDED(OleInitialize(NULL)));
+    hwnd = CreateWindowW(L"STATIC", L"WineFiles", WS_POPUP | WS_VISIBLE,
+                         0, 0, 420, 400, NULL, NULL, NULL, NULL);
+    assert(hwnd);
+    SetClassLongPtrW(hwnd, GCLP_HCURSOR, (LONG_PTR)LoadCursorA(NULL, IDC_ARROW));
+    SetCursor(LoadCursorA(NULL, IDC_ARROW));
+    if (legacy)
+    {
+        child = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOTIFY,
+                              10, 10, 390, 370, hwnd, NULL, NULL, NULL);
+        assert(child);
+        DragAcceptFiles(child, TRUE);
+    }
+    else assert(RegisterDragDrop(hwnd, &target) == S_OK);
+    puts("ready");
+    start = GetTickCount();
+    do
+    {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            if (msg.message == WM_DROPFILES)
+            {
+                POINT pt;
+                assert(legacy && msg.hwnd == child && DragQueryPoint((HDROP)msg.wParam, &pt));
+                check_files((HDROP)msg.wParam);
+                DragFinish((HDROP)msg.wParam);
+            }
+            else DispatchMessageW(&msg);
+        }
+        Sleep(5);
+    } while (GetTickCount() - start < 5500 && !((reject || cancel) ? leaves : drops));
+    if (!legacy) RevokeDragDrop(hwnd);
+    DestroyWindow(hwnd);
+    OleUninitialize();
+    assert(drops == !(reject || cancel) && enters == !legacy && leaves == (reject || cancel));
+    puts("PASS");
+    return 0;
+}

@@ -100,6 +100,7 @@ enum wayland_window_message
     WM_WAYLAND_EDIT_CONTEXT,
     WM_WAYLAND_PRIMARY_SELECTION,
     WM_WAYLAND_PRIMARY_PASTE,
+    WM_WAYLAND_DRAG_UPDATE,
 };
 
 #define WAYLAND_ACTIVATION_TOKEN_MAGIC 0x54434158 /* XACT */
@@ -305,6 +306,7 @@ struct wayland_seat
 
 struct wayland_data_device
 {
+    struct wl_data_device *wl_data_device;
     union
     {
         struct
@@ -321,7 +323,6 @@ struct wayland_data_device
         };
         struct
         {
-            struct wl_data_device *wl_data_device;
             struct wl_data_source *wl_data_source;
             struct wl_data_offer *clipboard_wl_data_offer;
         };
@@ -1195,6 +1196,17 @@ void wayland_text_input_deinit(void);
  */
 
 void wayland_data_device_init(void);
+void wayland_core_device_init(void);
+void wayland_core_device_deinit(void);
+void wayland_destroy_drag_offer(struct wl_data_offer *offer);
+void wayland_drag_enter(struct wl_surface *surface, uint32_t serial, wl_fixed_t x, wl_fixed_t y,
+                        struct wl_data_offer *offer, const char *mime, uint32_t action);
+void wayland_drag_motion(wl_fixed_t x, wl_fixed_t y);
+void wayland_drag_action(struct wl_data_offer *offer, uint32_t action);
+void wayland_drag_leave(void);
+void wayland_drag_drop(void);
+void wayland_drag_update(HWND hwnd, UINT id);
+void wayland_drag_cancel(HWND hwnd);
 void *wayland_import_files(void *data, size_t size, size_t *ret_size);
 void *wayland_export_files(void *data, size_t size, size_t *ret_size);
 void *wayland_import_html(void *data, size_t size, size_t *ret_size);

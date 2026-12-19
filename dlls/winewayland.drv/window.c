@@ -1865,6 +1865,7 @@ void WAYLAND_DestroyWindow(HWND hwnd)
 
     TRACE("%p\n", hwnd);
 
+    wayland_drag_cancel(hwnd);
     wayland_clipboard_destroy_window(hwnd);
     if (!(data = wayland_win_data_get(hwnd))) return;
     if (data->subsurface_below_parent && (parent = wayland_win_data_get_nolock(data->subsurface_parent)) &&
@@ -2727,6 +2728,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_WAYLAND_PRIMARY_SELECTION:
         wayland_primary_update(hwnd, wp);
+        return 0;
+    case WM_WAYLAND_DRAG_UPDATE:
+        wayland_drag_update(hwnd, wp);
         return 0;
     case WM_WAYLAND_PRIMARY_PASTE:
         wayland_primary_paste(hwnd, wp);

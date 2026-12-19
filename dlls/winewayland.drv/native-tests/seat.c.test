@@ -9,6 +9,7 @@ static UINT version, released, destroyed;
 #define wl_seat_destroy(seat) (++destroyed)
 #include "../wayland.c"
 
+void wayland_core_device_deinit(void) { assert(0); }
 void wayland_primary_deinit(void) { assert(0); }
 void wayland_output_remove(struct wayland_output *output) { assert(0); }
 void wayland_pointer_init(struct wl_pointer *pointer) { assert(0); }

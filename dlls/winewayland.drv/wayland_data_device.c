@@ -50,12 +50,9 @@ struct data_device_format
 
 struct wayland_data_offer
 {
-    union
-    {
-        struct zwlr_data_control_offer_v1 *zwlr_data_control_offer_v1;
-        struct ext_data_control_offer_v1 *ext_data_control_offer_v1;
-        struct wl_data_offer *wl_data_offer;
-    };
+    struct zwlr_data_control_offer_v1 *zwlr_data_control_offer_v1;
+    struct ext_data_control_offer_v1 *ext_data_control_offer_v1;
+    struct wl_data_offer *wl_data_offer;
     struct wl_array types;
 };
 
@@ -541,12 +538,30 @@ static void data_offer_offer(void *data, struct wl_data_offer *wl_data_offer, co
     data_control_offer_offer(data, NULL, type);
 }
 
+static void data_offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
+{
+    /* We advertise COPY only and let the compositor intersect the masks. */
+}
+
+/* A compositor can select the action before wl_data_device.enter.
+ * Only the event reader touches the offer until enter or selection. */
+static struct wl_data_offer *pending_offer;
+static uint32_t pending_action;
+
+static void data_offer_action(void *data, struct wl_data_offer *offer, uint32_t action)
+{
+    if (offer == pending_offer) pending_action = action;
+    else wayland_drag_action(offer, action);
+}
+
 static const struct wl_data_offer_listener data_offer_listener =
 {
     data_offer_offer,
+    data_offer_source_actions,
+    data_offer_action,
 };
 
-static void wayland_data_offer_create(void *offer_proxy)
+static void wayland_data_offer_create(void *offer_proxy, BOOL core)
 {
     struct wayland_data_offer *data_offer;
 
@@ -557,13 +572,13 @@ static void wayland_data_offer_create(void *offer_proxy)
     }
 
     wl_array_init(&data_offer->types);
-    if (process_wayland.ext_data_control_manager_v1)
+    if (!core && process_wayland.ext_data_control_manager_v1)
     {
         data_offer->ext_data_control_offer_v1 = offer_proxy;
         ext_data_control_offer_v1_add_listener(data_offer->ext_data_control_offer_v1,
                                                &ext_data_control_offer_listener, data_offer);
     }
-    else if (process_wayland.zwlr_data_control_manager_v1)
+    else if (!core && process_wayland.zwlr_data_control_manager_v1)
     {
         data_offer->zwlr_data_control_offer_v1 = offer_proxy;
         zwlr_data_control_offer_v1_add_listener(data_offer->zwlr_data_control_offer_v1,
@@ -582,9 +597,9 @@ static void wayland_data_offer_destroy(struct wayland_data_offer *data_offer)
 {
     char **p;
 
-    if (process_wayland.ext_data_control_manager_v1)
+    if (data_offer->ext_data_control_offer_v1)
         ext_data_control_offer_v1_destroy(data_offer->ext_data_control_offer_v1);
-    else if (process_wayland.zwlr_data_control_manager_v1)
+    else if (data_offer->zwlr_data_control_offer_v1)
         zwlr_data_control_offer_v1_destroy(data_offer->zwlr_data_control_offer_v1);
     else
         wl_data_offer_destroy(data_offer->wl_data_offer);
@@ -612,12 +627,12 @@ static int wayland_data_offer_get_import_fd(struct wayland_data_offer *data_offe
         fcntl(data_pipe[1], F_SETFD, FD_CLOEXEC);
     }
 
-    if (process_wayland.ext_data_control_manager_v1)
+    if (data_offer->ext_data_control_offer_v1)
     {
         ext_data_control_offer_v1_receive(data_offer->ext_data_control_offer_v1,
                                           mime_type, data_pipe[1]);
     }
-    else if (process_wayland.zwlr_data_control_manager_v1)
+    else if (data_offer->zwlr_data_control_offer_v1)
     {
         zwlr_data_control_offer_v1_receive(data_offer->zwlr_data_control_offer_v1,
                                            mime_type, data_pipe[1]);
@@ -683,7 +698,7 @@ static void data_control_device_data_offer(
     struct zwlr_data_control_device_v1 *zwlr_data_control_device_v1,
     struct zwlr_data_control_offer_v1 *zwlr_data_control_offer_v1)
 {
-    wayland_data_offer_create(zwlr_data_control_offer_v1);
+    wayland_data_offer_create(zwlr_data_control_offer_v1, FALSE);
 }
 
 static void apply_selection(struct wayland_data_device *data_device,
@@ -792,7 +807,7 @@ static void ext_data_control_device_data_offer(
     struct ext_data_control_device_v1 *ext_data_control_device_v1,
     struct ext_data_control_offer_v1 *ext_data_control_offer_v1)
 {
-    wayland_data_offer_create(ext_data_control_offer_v1);
+    wayland_data_offer_create(ext_data_control_offer_v1, FALSE);
 }
 
 static void ext_data_control_device_selection(
@@ -885,33 +900,58 @@ static const struct wl_data_source_listener data_source_listener =
 static void data_device_data_offer(void *data, struct wl_data_device *wl_data_device,
                                    struct wl_data_offer *wl_data_offer)
 {
-    wayland_data_offer_create(wl_data_offer);
+    pending_offer = wl_data_offer;
+    pending_action = 0;
+    wayland_data_offer_create(wl_data_offer, TRUE);
 }
 
-static void data_device_enter(void *data, struct wl_data_device *wl_data_device,
-                              uint32_t serial, struct wl_surface *wl_surface,
-                              wl_fixed_t x_w, wl_fixed_t y_w,
-                              struct wl_data_offer *wl_data_offer)
+void wayland_destroy_drag_offer(struct wl_data_offer *offer)
 {
+    struct wayland_data_offer *data = wl_data_offer_get_user_data(offer);
+
+    if (data) wayland_data_offer_destroy(data);
+    else wl_data_offer_destroy(offer);
 }
 
-static void data_device_leave(void *data, struct wl_data_device *wl_data_device)
+static void data_device_enter(void *data, struct wl_data_device *device,
+                              uint32_t serial, struct wl_surface *surface,
+                              wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer)
 {
+    struct wayland_data_offer *obj = offer ? wl_data_offer_get_user_data(offer) : NULL;
+    uint32_t action = offer == pending_offer ? pending_action : 0;
+
+    pending_offer = NULL;
+    wayland_drag_enter(surface, serial, x, y, offer,
+                       obj ? find_mime_type(&obj->types, "text/uri-list") : NULL, action);
 }
 
-static void data_device_motion(void *data, struct wl_data_device *wl_data_device,
-                               uint32_t time, wl_fixed_t x_w, wl_fixed_t y_w)
+static void data_device_leave(void *data, struct wl_data_device *device)
 {
+    wayland_drag_leave();
 }
 
-static void data_device_drop(void *data, struct wl_data_device *wl_data_device)
+static void data_device_motion(void *data, struct wl_data_device *device,
+                               uint32_t time, wl_fixed_t x, wl_fixed_t y)
 {
+    wayland_drag_motion(x, y);
 }
 
-static void data_device_selection(void *data, struct wl_data_device *wl_data_device,
-                                  struct wl_data_offer *wl_data_offer)
+static void data_device_drop(void *data, struct wl_data_device *device)
 {
-    handle_selection(data, wl_data_offer ? wl_data_offer_get_user_data(wl_data_offer) : NULL);
+    wayland_drag_drop();
+}
+
+static void data_device_selection(void *data, struct wl_data_device *device, struct wl_data_offer *offer)
+{
+    pending_offer = NULL;
+    /* Data-control owns the clipboard where available. Core drag offers are
+     * independent and are always delivered to the process under the pointer. */
+    if (process_wayland.ext_data_control_manager_v1 || process_wayland.zwlr_data_control_manager_v1)
+    {
+        if (offer) wayland_destroy_drag_offer(offer);
+        return;
+    }
+    handle_selection(data, offer ? wl_data_offer_get_user_data(offer) : NULL);
 }
 
 static const struct wl_data_device_listener data_device_listener =
@@ -923,6 +963,34 @@ static const struct wl_data_device_listener data_device_listener =
     data_device_drop,
     data_device_selection,
 };
+
+void wayland_core_device_init(void)
+{
+    struct wayland_data_device *device = &process_wayland.data_device;
+
+    pthread_mutex_lock(&device->mutex);
+    device->wl_data_device = wl_data_device_manager_get_data_device(
+            process_wayland.wl_data_device_manager, process_wayland.seat.wl_seat);
+    if (device->wl_data_device)
+        wl_data_device_add_listener(device->wl_data_device, &data_device_listener, device);
+    pthread_mutex_unlock(&device->mutex);
+}
+
+void wayland_core_device_deinit(void)
+{
+    struct wayland_data_device *device = &process_wayland.data_device;
+
+    wayland_drag_cancel(NULL);
+    pthread_mutex_lock(&device->mutex);
+    if (device->wl_data_device)
+    {
+        if (wl_data_device_get_version(device->wl_data_device) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
+            wl_data_device_release(device->wl_data_device);
+        else wl_data_device_destroy(device->wl_data_device);
+        device->wl_data_device = NULL;
+    }
+    pthread_mutex_unlock(&device->mutex);
+}
 
 void wayland_data_device_init(void)
 {
@@ -960,20 +1028,6 @@ void wayland_data_device_init(void)
             zwlr_data_control_device_v1_add_listener(
                 data_device->zwlr_data_control_device_v1, &data_control_device_listener,
                 data_device);
-        }
-    }
-    else if (process_wayland.wl_data_device_manager)
-    {
-        if (data_device->wl_data_device)
-            wl_data_device_release(data_device->wl_data_device);
-        data_device->wl_data_device =
-            wl_data_device_manager_get_data_device(
-                process_wayland.wl_data_device_manager,
-                process_wayland.seat.wl_seat);
-        if (data_device->wl_data_device)
-        {
-            wl_data_device_add_listener(data_device->wl_data_device,
-                                        &data_device_listener, data_device);
         }
     }
     pthread_mutex_unlock(&data_device->mutex);

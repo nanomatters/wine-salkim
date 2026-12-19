@@ -773,10 +773,10 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
         pthread_mutex_unlock(&seat->mutex);
         if (process_wayland.zwp_text_input_manager_v3) wayland_text_input_init();
         if (process_wayland.primary_manager) wayland_primary_init();
-        /* Recreate the data device for the new seat. */
+        if (process_wayland.wl_data_device_manager) wayland_core_device_init();
+        /* Recreate the data-control device for the new seat. */
         if (process_wayland.data_device.zwlr_data_control_device_v1 ||
-            process_wayland.data_device.ext_data_control_device_v1 ||
-            process_wayland.data_device.wl_data_device)
+            process_wayland.data_device.ext_data_control_device_v1)
         {
             wayland_data_device_init();
         }
@@ -834,7 +834,9 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     else if (strcmp(interface, "wl_data_device_manager") == 0)
     {
         process_wayland.wl_data_device_manager =
-            wl_registry_bind(registry, id, &wl_data_device_manager_interface, 2);
+            wl_registry_bind(registry, id, &wl_data_device_manager_interface, min(version, 3));
+        if (process_wayland.wl_data_device_manager && process_wayland.seat.wl_seat)
+            wayland_core_device_init();
     }
     else if (strcmp(interface, "xdg_toplevel_icon_manager_v1") == 0)
     {
@@ -967,6 +969,7 @@ static void registry_handle_global_remove(void *data, struct wl_registry *regist
         TRACE("removing seat\n");
         /* A disappearing seat need not announce capability loss first. */
         wl_seat_handle_capabilities(NULL, seat->wl_seat, 0);
+        if (process_wayland.wl_data_device_manager) wayland_core_device_deinit();
         if (process_wayland.primary_manager) wayland_primary_deinit();
         if (process_wayland.text_input.zwp_text_input_v3) wayland_text_input_deinit();
         pthread_mutex_lock(&seat->mutex);

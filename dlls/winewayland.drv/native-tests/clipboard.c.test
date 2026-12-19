@@ -120,6 +120,9 @@ int main(void)
         process_wayland.zwlr_data_control_manager_v1 = backend == 2 ? (void *)2 : NULL;
         offer = calloc(1, sizeof(*offer));
         assert(offer);
+        if (backend == 1) offer->ext_data_control_offer_v1 = (void *)1;
+        else if (backend == 2) offer->zwlr_data_control_offer_v1 = (void *)1;
+        else offer->wl_data_offer = (void *)1;
         wl_array_init(&offer->types);
         data_offer_offer(offer, NULL, "text/plain;charset=iso-8859-1");
         assert(!data_device_format_for_clipboard_format(CF_UNICODETEXT, &offer->types, &mime));
