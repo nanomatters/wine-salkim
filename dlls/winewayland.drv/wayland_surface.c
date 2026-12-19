@@ -5684,6 +5684,10 @@ retry:
         BOOL host_frame = (desc.flags & HWND_DMABUF_FLAG_HOST_SURFACE) != 0;
         BOOL expect_host_frame = surface->gdi_overlay && surface->host_surface;
 
+        /* The frame list already reflects the visibility change. */
+        if (desc.flags == HWND_DMABUF_FLAG_REFRESH && desc.version == HWND_DMABUF_DESC_VERSION_V1 &&
+            fd < 0 && sync_fd < 0 && !desc.release_token) continue;
+
         TRACE_(dmabuf)("receive hwnd=%p producer=%s frame=%u\n", surface->hwnd,
                        wine_dbgstr_longlong(desc.producer_unique_id), desc.frame_seq);
         /* Placement comes from frame info; only GDI carriers encode it here. */

@@ -2497,6 +2497,21 @@ static struct region *expose_window( struct window *win, const struct rectangle 
 }
 
 
+/* A covered owner may be blocked in Present and unable to dispatch messages.
+ * Wake its frame reader when the popup hides without another frame. */
+static void hwnd_dmabuf_wake_host( struct window *win )
+{
+    static const hwnd_dmabuf_frame_desc_t refresh = { .version = HWND_DMABUF_DESC_VERSION_V1,
+                                                     .flags = HWND_DMABUF_FLAG_REFRESH };
+    struct fd *fd;
+
+    if (!win->dmabuf_channel_producer || !hwnd_dmabuf_has_foreign_owner( win )) return;
+    fd = get_obj_fd( win->dmabuf_channel_producer );
+    /* A full socket is already readable. */
+    send( get_unix_fd( fd ), &refresh, sizeof(refresh), MSG_DONTWAIT );
+    release_object( fd );
+}
+
 /* set the window and client rectangles, updating the update region if necessary */
 static void set_window_pos( struct window *win, struct window *previous,
                             unsigned int swp_flags, const struct rectangle *window_rect,
@@ -2524,7 +2539,11 @@ static void set_window_pos( struct window *win, struct window *previous,
     win->client_rect  = *client_rect;
     if (!(swp_flags & SWP_NOZORDER) && win->parent) zorder_changed |= link_window( win, previous );
     if (swp_flags & SWP_SHOWWINDOW) win->style |= WS_VISIBLE;
-    else if (swp_flags & SWP_HIDEWINDOW) win->style &= ~WS_VISIBLE;
+    else if (swp_flags & SWP_HIDEWINDOW)
+    {
+        win->style &= ~WS_VISIBLE;
+        if (visible) hwnd_dmabuf_wake_host( win );
+    }
 
     /* keep children at the same position relative to top right corner when the parent is mirrored */
     if (win->ex_style & WS_EX_LAYOUTRTL)

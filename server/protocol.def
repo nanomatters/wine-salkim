@@ -340,6 +340,8 @@ enum hwnd_dmabuf_status
 /* Request a frame-correlated presentation result from the Wayland consumer. */
 #define HWND_DMABUF_FLAG_PRESENTATION_FEEDBACK 0x00000080
 #define HWND_DMABUF_FLAG_SAMPLING_DEVICE   0x00000100
+/* Refresh the consumer's window list without submitting a buffer. */
+#define HWND_DMABUF_FLAG_REFRESH           0x00000200
 
 #define HWND_DMABUF_FRAME_OPENED          0x00000001
 #define HWND_DMABUF_FRAME_GDI_OVERLAY     0x00000002

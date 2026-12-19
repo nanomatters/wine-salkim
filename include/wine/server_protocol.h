@@ -325,6 +325,8 @@ enum hwnd_dmabuf_status
 #define HWND_DMABUF_FLAG_PRESENTATION_FEEDBACK 0x00000080
 #define HWND_DMABUF_FLAG_SAMPLING_DEVICE   0x00000100
 
+#define HWND_DMABUF_FLAG_REFRESH           0x00000200
+
 #define HWND_DMABUF_FRAME_OPENED          0x00000001
 #define HWND_DMABUF_FRAME_GDI_OVERLAY     0x00000002
 #define HWND_DMABUF_FRAME_HOST_SURFACE    0x00000004
@@ -7620,6 +7622,6 @@ union generic_reply
     struct get_image_section_fd_reply get_image_section_fd_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 961
+#define SERVER_PROTOCOL_VERSION 962
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
