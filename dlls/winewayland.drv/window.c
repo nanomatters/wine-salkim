@@ -2339,6 +2339,26 @@ static void wayland_win_data_refresh_output_targets(struct wayland_win_data *dat
         wayland_surface_reset_presentation_output(surface);
 }
 
+void wayland_window_update_idle(int fd)
+{
+    struct wayland_win_data *data;
+    EXECUTION_STATE state = ntdll_monitor_display_state(fd);
+
+    wayland_win_data_lock();
+    process_wayland.display_required = !!(state & ES_CONTINUOUS);
+    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
+    {
+        struct wayland_surface *surface = data->wayland_surface;
+
+        if (!surface || surface->role != WAYLAND_SURFACE_ROLE_TOPLEVEL) continue;
+        /* Wayland has no reset-idle request. Pulse the inhibitor for
+         * non-continuous requests without leaving an inhibitor behind. */
+        if (state == ES_DISPLAY_REQUIRED) wayland_surface_inhibit_idle(surface, TRUE);
+        wayland_surface_inhibit_idle(surface, process_wayland.display_required);
+    }
+    wayland_win_data_unlock();
+}
+
 void wayland_window_update_outputs(void)
 {
     struct wayland_win_data *data;

@@ -5246,15 +5246,58 @@ NTSTATUS WINAPI NtInitiatePowerAction( POWER_ACTION action, SYSTEM_POWER_STATE s
 }
 
 
-/******************************************************************************
+static LONG display_requests, display_pulse, display_notify_fd = -1;
+
+/* The display driver registers a process-lifetime nonblocking eventfd.
+ * Read the current state after registering, including requests made before
+ * the driver loaded. A wakeup is only a hint to resample the state. */
+EXECUTION_STATE ntdll_monitor_display_state( int fd )
+{
+    BOOL pulse;
+
+    InterlockedExchange( &display_notify_fd, fd );
+    pulse = InterlockedExchange( &display_pulse, 0 );
+    if (InterlockedCompareExchange( &display_requests, 0, 0 ))
+        return ES_CONTINUOUS | ES_DISPLAY_REQUIRED;
+    return pulse ? ES_DISPLAY_REQUIRED : 0;
+}
+
+/***********************************************************************
  *              NtSetThreadExecutionState  (NTDLL.@)
  */
 NTSTATUS WINAPI NtSetThreadExecutionState( EXECUTION_STATE new_state, EXECUTION_STATE *old_state )
 {
-    static EXECUTION_STATE current = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT;
+    struct thread_data *thread = get_thread_data();
+    EXECUTION_STATE old = thread->execution_state | ES_CONTINUOUS;
+    BOOL notify = FALSE;
+    sigset_t mask;
+    int fd;
 
-    WARN( "(0x%x, %p): stub, harmless.\n", new_state, old_state );
-    *old_state = current;
-    if (!(current & ES_CONTINUOUS) || (new_state & ES_CONTINUOUS)) current = new_state;
+    *old_state = old;
+    if (new_state & ES_CONTINUOUS)
+    {
+        if (old == new_state) return STATUS_SUCCESS;
+        /* Thread termination must observe both the flag and its count. */
+        pthread_sigmask( SIG_BLOCK, &server_block_set, &mask );
+        thread->execution_state = new_state;
+        if ((old ^ new_state) & ES_DISPLAY_REQUIRED)
+        {
+            if (new_state & ES_DISPLAY_REQUIRED) notify = InterlockedIncrement( &display_requests ) == 1;
+            else notify = !InterlockedDecrement( &display_requests );
+        }
+    }
+    else
+    {
+        if (!(new_state & ES_DISPLAY_REQUIRED)) return STATUS_SUCCESS;
+        notify = TRUE;
+    }
+
+    if (notify && (fd = InterlockedCompareExchange( &display_notify_fd, -1, -1 )) >= 0)
+    {
+        UINT64 one = 1;
+        if (!(new_state & ES_CONTINUOUS)) InterlockedExchange( &display_pulse, 1 );
+        while (write( fd, &one, sizeof(one) ) == -1 && errno == EINTR) {}
+    }
+    if (new_state & ES_CONTINUOUS) pthread_sigmask( SIG_SETMASK, &mask, NULL );
     return STATUS_SUCCESS;
 }

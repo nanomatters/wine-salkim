@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -41,6 +42,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
 char *process_name = NULL;
 static char *process_activate_token;
 static int dmabuf_epoll_fd = -1;
+static int display_state_fd = -1;
 static pthread_mutex_t reader_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t reader_cond = PTHREAD_COND_INITIALIZER;
 static HWND reader_desktop;
@@ -235,7 +237,8 @@ static int dispatch_events(void)
 {
     struct wl_display *display = process_wayland.wl_display;
     struct wl_event_queue *queue = process_wayland.wl_event_queue;
-    struct pollfd fds[2] = {{wl_display_get_fd(display), POLLIN}, {dmabuf_epoll_fd, POLLIN}};
+    struct pollfd fds[] = {{wl_display_get_fd(display), POLLIN}, {dmabuf_epoll_fd, POLLIN},
+                           {display_state_fd, POLLIN}};
     struct epoll_event events[32];
     int ret, count, i;
 
@@ -264,6 +267,12 @@ static int dispatch_events(void)
     wayland_clipboard_cleanup_thread();
     if (dispatch_pending(display, queue) < 0) return -1;
     wayland_output_recheck_hdr();
+    if (fds[2].revents & POLLIN)
+    {
+        uint64_t count;
+        if (read(display_state_fd, &count, sizeof(count)) == sizeof(count))
+            wayland_window_update_idle(display_state_fd);
+    }
     if (!(fds[1].revents & POLLIN)) return 0;
 
     count = epoll_wait(dmabuf_epoll_fd, events, ARRAY_SIZE(events), 0);
@@ -292,6 +301,9 @@ static void wayland_read_events_thread(void *arg)
     pthread_mutex_unlock(&reader_mutex);
 
     wayland_output_init_hdr_recheck();
+    if (process_wayland.idle_manager &&
+        (display_state_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) >= 0)
+        wayland_window_update_idle(display_state_fd);
     while (dispatch_events() != -1) continue;
     /* This function only returns on a fatal error, e.g., if our connection
      * to the Wayland server is lost. */

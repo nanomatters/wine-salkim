@@ -386,6 +386,8 @@ struct wayland
     struct zxdg_decoration_manager_v1 *zxdg_decoration_manager_v1;
     struct wp_color_manager_v1 *wp_color_manager_v1;
     struct xdg_activation_v1 *xdg_activation_v1;
+    struct zwp_idle_inhibit_manager_v1 *idle_manager;
+    BOOL display_required;
     struct zwp_keyboard_shortcuts_inhibit_manager_v1* zwp_keyboard_shortcuts_inhibit_manager_v1;
     struct zwlr_layer_shell_v1 *zwlr_layer_shell_v1;
     struct wayland_seat seat;
@@ -696,6 +698,7 @@ struct wayland_surface
     struct wp_viewport *configured_wp_viewport;
     int viewport_dest_width, viewport_dest_height;
     struct wp_fractional_scale_v1 *wp_fractional_scale_v1;
+    struct zwp_idle_inhibitor_v1 *idle_inhibitor;
     struct zwp_keyboard_shortcuts_inhibitor_v1* zwp_keyboard_shortcuts_inhibitor_v1;
     struct wayland_shm_buffer *small_icon_buffer;
     struct wayland_shm_buffer *big_icon_buffer;
@@ -1123,6 +1126,8 @@ void wayland_surface_dispatch_dmabuf(HWND hwnd, UINT32 serial);
 void wayland_window_init(void);
 void wayland_window_remove_output(struct wl_output *output);
 void wayland_window_update_outputs(void);
+void wayland_window_update_idle(int fd);
+void wayland_surface_inhibit_idle(struct wayland_surface *surface, BOOL inhibit);
 
 /**********************************************************************
  *          Wayland Keyboard

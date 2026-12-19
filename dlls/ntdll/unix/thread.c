@@ -1141,6 +1141,11 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
 static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
     struct thread_data *data = get_thread_data();
+    if (data->execution_state & ES_DISPLAY_REQUIRED)
+    {
+        EXECUTION_STATE old;
+        NtSetThreadExecutionState( ES_CONTINUOUS, &old );
+    }
     close( data->alert_fd );
     close( data->wait_fd[0] );
     close( data->wait_fd[1] );

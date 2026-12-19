@@ -39,6 +39,7 @@
 #define WIN32_NO_STATUS
 
 #include "waylanddrv.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "dmabuf.h"
 #include "dxgi1_2.h"
 #include "wine/debug.h"
@@ -2643,6 +2644,7 @@ BOOL wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_
     surface->xdg_toplevel = xdg_surface_get_toplevel(surface->xdg_surface);
     if (!surface->xdg_toplevel) goto err;
     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
+    wayland_surface_inhibit_idle(surface, process_wayland.display_required);
 
     if (!app_id || !*app_id || !strcmp(app_id, "0"))
         app_id = getenv("WINE_WMCLASS");
@@ -3375,6 +3377,7 @@ static BOOL wayland_surface_clear_single_role(struct wayland_surface *surface)
 
         if (surface->xdg_toplevel)
         {
+            wayland_surface_inhibit_idle(surface, FALSE);
             xdg_toplevel_destroy(surface->xdg_toplevel);
             surface->xdg_toplevel = NULL;
         }
@@ -9271,6 +9274,19 @@ void wayland_activation_apply_pending(struct wayland_win_data *data, BOOL foregr
 
     wayland_activation_apply_token(data, token, FALSE);
     free(token);
+}
+
+void wayland_surface_inhibit_idle(struct wayland_surface *surface, BOOL inhibit)
+{
+    if (!process_wayland.idle_manager || !surface->xdg_toplevel) return;
+    if (inhibit && !surface->idle_inhibitor)
+        surface->idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(
+                process_wayland.idle_manager, surface->wl_surface);
+    else if (!inhibit && surface->idle_inhibitor)
+    {
+        zwp_idle_inhibitor_v1_destroy(surface->idle_inhibitor);
+        surface->idle_inhibitor = NULL;
+    }
 }
 
 static BOOL use_inhibit(void)

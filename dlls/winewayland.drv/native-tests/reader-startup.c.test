@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/eventfd.h>
 #include <string.h>
 
 typedef long NTSTATUS;
@@ -25,7 +27,9 @@ typedef int BOOL;
 #define ERR(...) fprintf(stderr, __VA_ARGS__)
 
 struct wl_interface { const char *name; };
-static struct { void *wl_display; } process_wayland;
+static struct { void *wl_display, *idle_manager; } process_wayland;
+static int display_state_fd;
+static void wayland_window_update_idle(int fd) { abort(); }
 static const int waylanddrv_funcs;
 static int dmabuf_epoll_fd = -1;
 static pthread_mutex_t reader_mutex = PTHREAD_MUTEX_INITIALIZER;

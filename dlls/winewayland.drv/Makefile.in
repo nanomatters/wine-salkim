@@ -15,6 +15,7 @@ SOURCES = \
 	ext-data-control-v1.xml \
 	fractional-scale-v1.xml \
 	generic_output_device.c \
+	idle-inhibit-unstable-v1.xml \
 	linux-dmabuf-unstable-v1.xml \
 	linux-drm-syncobj-v1.xml \
 	keyboard-shortcuts-inhibit-unstable-v1.xml \

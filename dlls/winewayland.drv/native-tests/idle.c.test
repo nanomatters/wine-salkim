@@ -1,0 +1,71 @@
+/* Run on an idle-inhibit-v1 compositor with WAYLAND_DEBUG=client.
+ * Expect four create/destroy pairs, with no gaps during overlapping holds. */
+#include <windows.h>
+#include <assert.h>
+#include <stdio.h>
+
+static HANDLE ready, finish;
+static const EXECUTION_STATE hold = ES_DISPLAY_REQUIRED | ES_CONTINUOUS;
+
+static void pump(void)
+{
+    DWORD start = GetTickCount();
+    MSG msg;
+    do
+    {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        Sleep(5);
+    } while (GetTickCount() - start < 200);
+}
+
+static DWORD WINAPI worker(void *arg)
+{
+    assert(SetThreadExecutionState(hold) == ES_CONTINUOUS);
+    SetEvent(ready);
+    assert(WaitForSingleObject(finish, 5000) == WAIT_OBJECT_0);
+    return 0; /* Release the last request by exiting. */
+}
+
+static HWND show(void)
+{
+    HWND hwnd = CreateWindowW(L"STATIC", L"Idle test", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              10, 10, 320, 200, NULL, NULL, NULL, NULL);
+    assert(hwnd);
+    pump();
+    return hwnd;
+}
+
+int main(void)
+{
+    HANDLE thread;
+    HWND hwnd;
+
+    assert(SetThreadExecutionState(hold) == ES_CONTINUOUS);
+    hwnd = show();
+    assert(SetThreadExecutionState(hold) == hold);
+    ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    finish = CreateEventW(NULL, FALSE, FALSE, NULL);
+    thread = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    assert(thread && WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0);
+    assert(SetThreadExecutionState(ES_CONTINUOUS) == hold);
+    pump();
+    fprintf(stderr, "releasing worker\n");
+    SetEvent(finish);
+    assert(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    CloseHandle(ready);
+    CloseHandle(finish);
+    pump();
+    assert(SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_CONTINUOUS) == ES_CONTINUOUS);
+    pump();
+    assert(SetThreadExecutionState(ES_DISPLAY_REQUIRED) == (ES_SYSTEM_REQUIRED | ES_CONTINUOUS));
+    pump();
+    assert(SetThreadExecutionState(hold) == (ES_SYSTEM_REQUIRED | ES_CONTINUOUS));
+    pump();
+    DestroyWindow(hwnd);
+    hwnd = show();
+    assert(SetThreadExecutionState(ES_CONTINUOUS) == hold);
+    pump();
+    DestroyWindow(hwnd);
+    return 0;
+}

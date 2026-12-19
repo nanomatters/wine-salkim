@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include "waylanddrv.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 
 #include "wine/debug.h"
 #include "wine/hwnd_dmabuf.h"
@@ -897,6 +898,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
     {
         process_wayland.xdg_activation_v1 =
             wl_registry_bind(registry, id, &xdg_activation_v1_interface, 1);
+    }
+    else if (!strcmp(interface, "zwp_idle_inhibit_manager_v1"))
+    {
+        process_wayland.idle_manager =
+            wl_registry_bind(registry, id, &zwp_idle_inhibit_manager_v1_interface, 1);
     }
     else if (strcmp(interface, "zwp_keyboard_shortcuts_inhibit_manager_v1") == 0)
     {
