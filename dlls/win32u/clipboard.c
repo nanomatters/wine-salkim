@@ -756,7 +756,8 @@ LRESULT drag_drop_call( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, void 
         return KeUserModeCallback( NtUserDragDropLeave, 0, 0, &ret_ptr, &ret_len );
     case WINE_DRAG_DROP_DRAG:
     {
-        RECT rect = {LOWORD(wparam), HIWORD(wparam), LOWORD(wparam), HIWORD(wparam)};
+        int x = (SHORT)LOWORD(wparam), y = (SHORT)HIWORD(wparam);
+        RECT rect = {x, y, x, y};
         struct drag_drop_drag_params params =
         {
             .hwnd = hwnd,
