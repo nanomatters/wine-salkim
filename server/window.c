@@ -1440,8 +1440,20 @@ static void hwnd_dmabuf_host_client_origin( struct window *host, int *x, int *y 
     client_to_screen( host, x, y );
 }
 
+/* A rectangular client behind GDI would show through holes in an
+ * UpdateLayeredWindow bitmap or a non-rectangular window region. */
+static int hwnd_dmabuf_needs_gdi_mask( struct window *win )
+{
+    struct rectangle rect = win->window_rect;
+
+    if (win->paint_flags & PAINT_HAS_LAYERED_SURFACE) return 1;
+    if (!win->win_region) return 0;
+    offset_rect( &rect, -rect.left, -rect.top );
+    return !is_region_rect( win->win_region, &rect );
+}
+
 static void hwnd_dmabuf_frame_info_from_window( struct window *host, struct window *win,
-                                                int host_surface,
+                                                unsigned int host_flags,
                                                 hwnd_dmabuf_frame_info_t *info )
 {
     int host_x, host_y;
@@ -1462,10 +1474,13 @@ static void hwnd_dmabuf_frame_info_from_window( struct window *host, struct wind
     info->alpha = 255;
     if ((win->ex_style & WS_EX_LAYERED) && win->is_layered && (win->layered_flags & LWA_ALPHA))
         info->alpha = win->alpha & 0xff;
-    if (win->dmabuf_producer_count) info->opened |= HWND_DMABUF_FRAME_OPENED;
-    if (win->gdi_overlay_producer_count) info->opened |= HWND_DMABUF_FRAME_GDI_OVERLAY;
-    if (host_surface) info->opened |= HWND_DMABUF_FRAME_HOST_SURFACE;
-    if (win->shared->presentation_cloaked) info->opened |= HWND_DMABUF_FRAME_CLOAKED;
+    if (host_flags) info->opened = HWND_DMABUF_FRAME_HOST_SURFACE | host_flags;
+    else if (win->dmabuf_producer_count) info->opened = HWND_DMABUF_FRAME_OPENED;
+    else if (win->gdi_overlay_producer_count) info->opened = HWND_DMABUF_FRAME_GDI_OVERLAY;
+    if (win->shared->presentation_cloaked ||
+        (host_flags == HWND_DMABUF_FRAME_OPENED && win->gdi_overlay_producer_count &&
+         hwnd_dmabuf_needs_gdi_mask( win )))
+        info->opened |= HWND_DMABUF_FRAME_CLOAKED;
 }
 
 static void hwnd_dmabuf_release_server_channel( struct window *win )
@@ -1474,6 +1489,7 @@ static void hwnd_dmabuf_release_server_channel( struct window *win )
     {
         release_object( win->dmabuf_channel_producer );
         win->dmabuf_channel_producer = NULL;
+        if (win->gdi_overlay_producer_count) post_message( win->handle, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
     }
     if (win->dmabuf_channel_consumer)
     {
@@ -1521,6 +1537,25 @@ static struct window *hwnd_dmabuf_get_owner( struct window *win )
     return owner;
 }
 
+#define MAX_DMABUF_OWNER_DEPTH 32
+
+/* Match wayland_window_is_externally_hosted() for owned toplevels. */
+static int hwnd_dmabuf_has_foreign_owner( struct window *win )
+{
+    struct window *owner;
+    unsigned int depth;
+
+    if (!win->thread || !win->parent || !is_desktop_window( win->parent )) return 0;
+    owner = win;
+    for (depth = 0; depth < MAX_DMABUF_OWNER_DEPTH; depth++)
+    {
+        if (!(owner = hwnd_dmabuf_get_owner( owner )) || owner == win ||
+            !owner->thread || !is_visible( owner )) return 0;
+        if (owner->thread->process != win->thread->process) return 1;
+    }
+    return 0;
+}
+
 static int hwnd_dmabuf_owned_tree_is_ready( struct window *win )
 {
     return !(win->ex_style & WS_EX_LAYERED) || win->gdi_overlay_producer_count ||
@@ -1546,7 +1581,7 @@ static int hwnd_dmabuf_owned_tree_is_carrier( struct window *win )
 struct hwnd_dmabuf_frame_collector
 {
     struct window *root;
-    struct window *owners[32];
+    struct window *owners[MAX_DMABUF_OWNER_DEPTH];
     hwnd_dmabuf_frame_info_t *frames;
     unsigned int count;
     unsigned int capacity;
@@ -1554,7 +1589,7 @@ struct hwnd_dmabuf_frame_collector
 };
 
 static int hwnd_dmabuf_collect_frame( struct window *host, struct window *win,
-                                      int host_surface,
+                                      unsigned int host_flags,
                                       struct hwnd_dmabuf_frame_collector *collector )
 {
     if (hwnd_dmabuf_is_listed( win ) && is_visible( win ))
@@ -1573,9 +1608,9 @@ static int hwnd_dmabuf_collect_frame( struct window *host, struct window *win,
         }
         if (collector->count < collector->max_count)
         {
-            hwnd_dmabuf_frame_info_from_window( host, win, host_surface,
+            hwnd_dmabuf_frame_info_from_window( host, win, host_flags,
                                                 &collector->frames[collector->count] );
-            if (host != collector->root && !host_surface && hwnd_dmabuf_is_fully_visible( win ))
+            if (host != collector->root && !host_flags && hwnd_dmabuf_is_fully_visible( win ))
                 collector->frames[collector->count].opened |= HWND_DMABUF_FRAME_FULLY_VISIBLE;
         }
         collector->count++;
@@ -1598,16 +1633,12 @@ static struct window *hwnd_dmabuf_next_tree_window( struct window *root,
 }
 
 static int hwnd_dmabuf_collect_frame_tree( struct window *host, struct window *root,
-                                           int host_surface,
                                            struct hwnd_dmabuf_frame_collector *collector )
 {
     struct window *win;
 
     for (win = root; win; win = hwnd_dmabuf_next_tree_window( root, win ))
-    {
-        if (!hwnd_dmabuf_collect_frame( host, win, host_surface, collector )) return 0;
-        host_surface = 0;
-    }
+        if (!hwnd_dmabuf_collect_frame( host, win, 0, collector )) return 0;
     return 1;
 }
 
@@ -1650,11 +1681,15 @@ static int hwnd_dmabuf_collect_owned_frames( struct window *host, struct window 
         carrier = hwnd_dmabuf_owned_tree_is_carrier( win );
         if (carrier)
         {
-            if (!hwnd_dmabuf_collect_frame( host, win, 1, collector )) return 0;
+            /* List the GDI carrier first so the client can be placed below it. */
+            if (win->gdi_overlay_producer_count &&
+                !hwnd_dmabuf_collect_frame( host, win, HWND_DMABUF_FRAME_GDI_OVERLAY, collector )) return 0;
+            if (win->dmabuf_producer_count &&
+                !hwnd_dmabuf_collect_frame( host, win, HWND_DMABUF_FRAME_OPENED, collector )) return 0;
             for (child = get_first_child( win ); child; child = get_next_window( child ))
-                if (!hwnd_dmabuf_collect_frame_tree( win, child, 0, collector )) return 0;
+                if (!hwnd_dmabuf_collect_frame_tree( win, child, collector )) return 0;
         }
-        else if (!hwnd_dmabuf_collect_frame_tree( host, win, 0, collector )) return 0;
+        else if (!hwnd_dmabuf_collect_frame_tree( host, win, collector )) return 0;
         if (!hwnd_dmabuf_collect_owned_frames( carrier ? win : host, win, 1,
                                                depth + 1, collector ))
             return 0;
@@ -1745,6 +1780,10 @@ error:
 
 static int is_self_presenting_window( struct window *win )
 {
+    /* A pixel format outlives the swapchain. Restore the GDI client area
+     * when the hosted window no longer has a GPU channel. */
+    if (win->gdi_overlay_producer_count && hwnd_dmabuf_has_foreign_owner( win ))
+        return win->dmabuf_channel_producer && !hwnd_dmabuf_needs_gdi_mask( win );
     return window_has_self_presenting_content( win );
 }
 
@@ -3551,7 +3590,7 @@ DECL_HANDLER(hwnd_list_dmabuf_frames)
 
     collector.root = host;
     collector.max_count = get_reply_max_size() / sizeof(*collector.frames);
-    if (!hwnd_dmabuf_collect_frame_tree( host, host, 0, &collector ))
+    if (!hwnd_dmabuf_collect_frame_tree( host, host, &collector ))
     {
         free( collector.frames );
         return;
@@ -3714,7 +3753,9 @@ DECL_HANDLER(hwnd_dmabuf_get_channel)
 
     if (req->flags & HWND_DMABUF_CHANNEL_GDI_OVERLAY)
     {
-        if (win->dmabuf_producer_count || win->dmabuf_pending_count)
+        if (win->dmabuf_exclusive_count ||
+            ((win->dmabuf_producer_count || win->dmabuf_pending_count) &&
+             !hwnd_dmabuf_has_foreign_owner( win )))
         {
             reply->status = HWND_DMABUF_BUSY;
             return;
@@ -3738,13 +3779,8 @@ DECL_HANDLER(hwnd_dmabuf_get_channel)
         return;
     }
 
-    if (win->gdi_overlay_producer_count)
-    {
-        reply->status = HWND_DMABUF_BUSY;
-        return;
-    }
-
-    if (win->dmabuf_exclusive_count)
+    if (win->dmabuf_exclusive_count ||
+        (win->gdi_overlay_producer_count && !hwnd_dmabuf_has_foreign_owner( win )))
     {
         reply->status = HWND_DMABUF_BUSY;
         return;
@@ -3764,6 +3800,8 @@ DECL_HANDLER(hwnd_dmabuf_get_channel)
         return;
     }
     hwnd_dmabuf_commit_producer_open( win, 0 );
+    if (!had_channel && win->gdi_overlay_producer_count)
+        post_message( win->handle, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
     reply->status = HWND_DMABUF_OK;
 }
 

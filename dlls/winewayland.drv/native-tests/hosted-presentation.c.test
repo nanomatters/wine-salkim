@@ -1,0 +1,129 @@
+/* Present into a popup owned by a window in a different process. Its GDI
+ * controls must stay above the client regardless of which surface opens first. */
+#define COBJMACROS
+#include <windows.h>
+#include <d3d11.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void check(BOOL success, const char *what)
+{
+    if (success) return;
+    fprintf(stderr, "%s failed\n", what);
+    exit(1);
+}
+
+static void pump(DWORD ms)
+{
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    while (GetTickCount() - start < ms)
+    {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    static const float blue[] = {0, 0, 1, 1}, green[] = {0, 1, 0, 1}, cyan[] = {0, 1, 1, 1};
+    DWORD style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    HWND owner = argc > 1 ? (HWND)(UINT_PTR)strtoull(argv[1], NULL, 16) : NULL;
+    BOOL gpu_first = owner && getenv("GPU_FIRST");
+    DWORD exstyle = owner ? WS_EX_TOOLWINDOW : 0;
+    WNDCLASSA wc = {.hInstance = GetModuleHandleA(NULL), .lpfnWndProc = DefWindowProcA,
+                    .lpszClassName = "HostedPresentation", .hbrBackground = GetStockObject(WHITE_BRUSH)};
+    DXGI_SWAP_CHAIN_DESC desc = {.BufferDesc = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM},
+                                 .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                                 .BufferCount = 2, .Windowed = TRUE, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
+    STARTUPINFOA startup = {.cb = sizeof(startup)};
+    PROCESS_INFORMATION process = {0};
+    ID3D11RenderTargetView *view;
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *buffer;
+    ID3D11Device *device;
+    IDXGISwapChain *chain;
+    char path[MAX_PATH], cmd[MAX_PATH + 32];
+    DWORD start, len, result = 0;
+    HWND hwnd;
+    RECT rect;
+
+    check(RegisterClassA(&wc), "RegisterClass");
+    SetRect(&rect, 60, 60, 700, 540);
+    if (argc > 1) check(owner && GetWindowRect(owner, &rect), "owner rectangle");
+    if (owner && !gpu_first) exstyle |= WS_EX_LAYERED;
+    hwnd = CreateWindowExA(exstyle, wc.lpszClassName, "Hosted presentation", style,
+                           rect.left, rect.top, 640, 480, owner, NULL, wc.hInstance, NULL);
+    check(hwnd && GetWindow(hwnd, GW_OWNER) == owner, "window ownership");
+    if (owner)
+    {
+        if (!gpu_first) check(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA), "layered popup");
+        check(!!CreateWindowA("Static", "", WS_CHILD | WS_VISIBLE | SS_WHITERECT,
+                              40, 40, 120, 80, hwnd, NULL, wc.hInstance, NULL), "GDI control");
+    }
+    if (!gpu_first)
+    {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        pump(200);
+    }
+
+    desc.OutputWindow = hwnd;
+    check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+                    NULL, 0, D3D11_SDK_VERSION, &desc, &chain, &device, NULL, &context)), "swapchain");
+    check(SUCCEEDED(IDXGISwapChain_GetBuffer(chain, 0, &IID_ID3D11Texture2D, (void **)&buffer)), "buffer");
+    check(SUCCEEDED(ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &view)), "view");
+
+    if (gpu_first)
+    {
+        ID3D11DeviceContext_ClearRenderTargetView(context, view, green);
+        check(SUCCEEDED(IDXGISwapChain_Present(chain, 1, 0)), "hidden present");
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        pump(200);
+    }
+
+    start = GetTickCount();
+    do
+    {
+        /* Change colour after the old surface's import cache expires. */
+        const float *color = GetTickCount() - start < 1500 ? green : cyan;
+        ID3D11DeviceContext_ClearRenderTargetView(context, view, owner ? color : blue);
+        check(SUCCEEDED(IDXGISwapChain_Present(chain, 1, 0)), "Present");
+        if (!owner && !process.hProcess)
+        {
+            len = GetModuleFileNameA(NULL, path, sizeof(path));
+            check(len && len < sizeof(path), "executable path");
+            snprintf(cmd, sizeof(cmd), "\"%s\" %p", path, hwnd);
+            check(CreateProcessA(path, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process),
+                  "start popup");
+            CloseHandle(process.hThread);
+        }
+        pump(30);
+        check(GetTickCount() - start < 30000, "popup timeout");
+    } while (owner ? GetTickCount() - start < 2200 : WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT);
+
+    ID3D11RenderTargetView_Release(view);
+    ID3D11Texture2D_Release(buffer);
+    IDXGISwapChain_Release(chain);
+    ID3D11DeviceContext_Release(context);
+    ID3D11Device_Release(device);
+    if (owner)
+    {
+        InvalidateRect(hwnd, NULL, TRUE);
+        UpdateWindow(hwnd);
+        pump(400);
+    }
+    else
+    {
+        check(GetExitCodeProcess(process.hProcess, &result), "popup result");
+        CloseHandle(process.hProcess);
+    }
+    DestroyWindow(hwnd);
+    return result;
+}

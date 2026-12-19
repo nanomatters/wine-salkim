@@ -101,6 +101,34 @@ and reparents it into the covering window. The green view should appear
 above the red cover after the raise and again after reparenting. Expect
 zero swaps taking 900 ms or longer in each case.
 
+## Hosted GDI and Direct3D presentation
+
+Run on an unobstructed Wayland desktop with DXVK and presentation feedback.
+The blue owner starts a second process. Its popup should turn green, then
+cyan, with a white GDI control. It should return to white before it closes.
+Run once with GDI painting a layered popup first and once with DXGI
+presenting before an ordinary popup is shown. DXGI can report success even
+when no frames reach the owner, so check both channels and verify that
+presentation continues past the import cache timeout.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -x c hosted-presentation.c.test -x none \
+    -o /tmp/hosted-presentation.exe -ld3d11 -ldxguid -lgdi32 -luser32
+for option in "" GPU_FIRST=1; do
+    log="/tmp/hosted-presentation-${option:-gdi}.log"
+    env -u DISPLAY -u GPU_FIRST $option WINE_GRAPHICS_DRIVER=wayland \
+        WINEDEBUG=-all,+timestamp,+waylanddrv,+dmabuf DXVK_LOG_PATH=none \
+        wine /tmp/hosted-presentation.exe 2>"$log" || exit 1
+    awk -F: '
+        /claimed gdi overlay socket/ { gdi = 1 }
+        /claimed dmabuf socket/ { gpu = 1 }
+        /feedback-return .*discarded=0 error=0/ { if (!first) first = $1; last = $1 }
+        /Got VK_ERROR_OUT_OF_DATE_KHR/ { rejected++ }
+        END { exit !(gdi && gpu && last - first > 1.5 && !rejected) }
+    ' "$log" || exit 1
+done
+```
+
 ## Owned popup placement and teardown
 
 Run on an unobstructed Wayland desktop at 100% scale. The probe checks focus

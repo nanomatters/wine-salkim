@@ -4215,12 +4215,16 @@ static struct wayland_hwnd_dmabuf_surface *wayland_hwnd_dmabuf_surface_get(
 static struct wayland_hwnd_dmabuf_surface *wayland_hwnd_dmabuf_host_surface_get(
         struct wayland_surface *parent, HWND hwnd)
 {
-    struct wayland_hwnd_dmabuf_surface *surface;
+    struct wayland_hwnd_dmabuf_surface *surface, *host = NULL;
 
+    /* Descendants belong to the GDI carrier above the GPU client. */
     wl_list_for_each(surface, &parent->hwnd_dmabuf_surfaces, link)
-        if (surface->hwnd == hwnd && surface->host_surface && surface->seen)
-            return surface;
-    return NULL;
+    {
+        if (surface->hwnd != hwnd || !surface->host_surface || !surface->seen) continue;
+        if (surface->gdi_overlay) return surface;
+        host = surface;
+    }
+    return host;
 }
 
 static BOOL wayland_hwnd_dmabuf_container_is_valid(
@@ -4702,7 +4706,15 @@ static void wayland_hwnd_dmabuf_surface_apply_geometry(struct wayland_hwnd_dmabu
     wayland_hwnd_dmabuf_surface_clear_slices(surface);
     wl_subsurface_set_position(surface->wl_subsurface, geometry->x, geometry->y);
     if (surface->host_surface)
+    {
+        struct wayland_hwnd_dmabuf_surface *overlay;
+
         wl_subsurface_place_above(surface->wl_subsurface, sibling);
+        if (!surface->gdi_overlay &&
+            (overlay = wayland_hwnd_dmabuf_surface_get(surface->parent, surface->hwnd,
+                                                       TRUE, TRUE, surface->container)) && overlay->seen)
+            wl_subsurface_place_above(overlay->wl_subsurface, surface->wl_surface);
+    }
     else
         wl_subsurface_place_below(surface->wl_subsurface, sibling);
     wp_viewport_set_source(surface->wp_viewport,
@@ -6484,9 +6496,12 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
                                                   &attached_frame);
         assert(!attached_frame || !dmabuf_surface->current_committed);
         if (attached_frame) any_new = TRUE;
+        /* GDI can apply opacity in software. On hosts without an alpha
+         * modifier, hide the GPU surface too when the window fades out. */
         if (wayland_hwnd_dmabuf_surface_set_suppressed(
                 dmabuf_surface,
                 (frames[i].opened & HWND_DMABUF_FRAME_CLOAKED) ||
+                (host_surface && !gdi_overlay && !frames[i].alpha && !process_wayland.wp_alpha_modifier_v1) ||
                 wayland_hwnd_dmabuf_container_composites_children(container)))
             any_new = TRUE;
         if (dmabuf_surface->suppressed) continue;
@@ -6593,6 +6608,16 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
             break;
         }
         if (!stale) break;
+        /* A change of host can replace a surface without changing the
+         * producer channel. Don't suspend the new consumer on eviction. */
+        wl_list_for_each(dmabuf_surface, &surface->hwnd_dmabuf_surfaces, link)
+            if (dmabuf_surface->seen && dmabuf_surface->hwnd == stale->hwnd &&
+                dmabuf_surface->gdi_overlay == stale->gdi_overlay &&
+                dmabuf_surface->consumer_state == WAYLAND_HWNDDMABUF_CONSUMER_ACTIVE)
+            {
+                stale->consumer_state = WAYLAND_HWNDDMABUF_CONSUMER_SUSPENDED;
+                break;
+            }
         wayland_hwnd_dmabuf_surface_destroy(stale);
         any_new = TRUE;
     }
