@@ -3433,6 +3433,7 @@ static BOOL wayland_surface_clear_single_role(struct wayland_surface *surface)
 
     surface->ensured_contents = WAYLAND_SURFACE_NOT_ENSURED;
     SetRect(&surface->geometry, 0, 0, 0, 0);
+    surface->geometry_applied = FALSE;
 
     wl_display_flush(process_wayland.wl_display);
     return TRUE;
@@ -3570,13 +3571,21 @@ static void wayland_surface_unset_viewport_source(struct wayland_surface *surfac
     wayland_surface_mark_pending_commit(surface);
 }
 
-void wayland_surface_attach_shm(struct wayland_surface *surface,
+void wayland_surface_commit_shm(struct wayland_surface *surface,
                                 struct wayland_shm_buffer *shm_buffer,
                                 HRGN surface_damage_region)
 {
     wayland_surface_clear_carrier(surface);
     wayland_surface_attach_shm_buffer(surface, shm_buffer, surface_damage_region,
                                       &surface->window.shm_source);
+    wayland_surface_commit(surface);
+
+    /* xdg-shell clamps geometry to the surface tree at commit time. Only
+     * reuse a rectangle known to fit the buffer we just committed. */
+    surface->geometry_applied = wayland_surface_is_toplevel(surface) &&
+                                !surface->geometry.left && !surface->geometry.top &&
+                                surface->geometry.right == surface->viewport_dest_width &&
+                                surface->geometry.bottom == surface->viewport_dest_height;
 }
 
 static void wayland_shm_buffer_clone_release(void *data, struct wl_buffer *buffer)
@@ -3883,9 +3892,13 @@ static void wayland_surface_reconfigure_geometry(struct wayland_surface *surface
 
     if (width > 0 && height > 0)
     {
-        xdg_surface_set_window_geometry(surface->xdg_surface, origin.x, origin.y, width, height);
-        wayland_surface_mark_pending_commit(surface);
-        surface->geometry = rect;
+        if (!surface->geometry_applied || surface->direct_client || !EqualRect(&rect, &surface->geometry))
+        {
+            xdg_surface_set_window_geometry(surface->xdg_surface, origin.x, origin.y, width, height);
+            wayland_surface_mark_pending_commit(surface);
+            surface->geometry = rect;
+            surface->geometry_applied = FALSE;
+        }
         /* min/max size are toplevel-only. xdg_popup aliases xdg_toplevel in the union. */
         if (!wayland_surface_is_toplevel(surface)) return;
 
@@ -5798,9 +5811,8 @@ static BOOL wayland_surface_replace_direct_dmabuf_with_shm(struct wayland_surfac
     wayland_hwnd_dmabuf_surface_reset_color(direct);
     wayland_hwnd_dmabuf_destroy_syncobj_surface(&surface->direct_dmabuf_syncobj_surface);
     wl_surface_set_opaque_region(surface->wl_surface, NULL);
-    wayland_surface_attach_shm(surface, data->window_contents,
+    wayland_surface_commit_shm(surface, data->window_contents,
                                data->window_contents->damage_region);
-    wayland_surface_commit(surface);
     wayland_hwnd_dmabuf_surface_destroy(direct);
     return TRUE;
 }
@@ -7543,8 +7555,7 @@ static void wayland_surface_restore_gdi_shm_contents(struct wayland_surface *sur
         return;
     }
     wl_surface_set_opaque_region(surface->wl_surface, NULL);
-    wayland_surface_attach_shm(surface, clone, clone->damage_region);
-    wayland_surface_commit(surface);
+    wayland_surface_commit_shm(surface, clone, clone->damage_region);
     wayland_shm_buffer_unref(clone);
 }
 

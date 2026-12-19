@@ -769,6 +769,7 @@ struct wayland_surface
     BOOL occlusion_clipped;
     struct wayland_window_config window, comitted;
     RECT geometry;
+    BOOL geometry_applied;
     int content_width, content_height;
     UINT32 alpha_multiplier;
     HCURSOR hcursor;
@@ -860,7 +861,7 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
                                 const struct wayland_layer_config *layer);
 BOOL wayland_surface_clear_role(struct wayland_surface *surface);
 BOOL wayland_surface_unmap(struct wayland_surface *surface);
-void wayland_surface_attach_shm(struct wayland_surface *surface,
+void wayland_surface_commit_shm(struct wayland_surface *surface,
                                 struct wayland_shm_buffer *shm_buffer,
                                 HRGN surface_damage_region);
 BOOL wayland_surface_reconfigure(struct wayland_surface *surface);

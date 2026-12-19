@@ -3470,8 +3470,7 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
                 if (shm_buffer)
                 {
                     wayland_surface_prepare_direct_dmabuf_shm_commit(wayland_surface);
-                    wayland_surface_attach_shm(wayland_surface, shm_buffer, damage_region);
-                    wayland_surface_commit(wayland_surface);
+                    wayland_surface_commit_shm(wayland_surface, shm_buffer, damage_region);
                     wayland_surface_finish_direct_dmabuf_shm_commit(wayland_surface);
                     wayland_surface->ensured_contents = WAYLAND_SURFACE_ENSURED_FLUSH;
                     wayland_surface_update_hwnd_dmabufs(wayland_surface);

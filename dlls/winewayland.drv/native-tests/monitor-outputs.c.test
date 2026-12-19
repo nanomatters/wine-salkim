@@ -15,6 +15,7 @@ typedef unsigned int UINT, DWORD;
 typedef int INT;
 typedef uint64_t UINT64;
 typedef void *HWND;
+typedef void *HRGN;
 typedef struct { int left, top, right, bottom; } RECT;
 typedef struct { int x, y; } POINT;
 typedef struct { int cx, cy; } SIZE;
@@ -140,6 +141,9 @@ struct wayland_surface
     unsigned int serial, parent_serial;
     POINT subsurface_position;
     RECT geometry;
+    BOOL geometry_applied;
+    int viewport_dest_width, viewport_dest_height;
+    void *direct_client;
     BOOL resizing;
     struct wayland_window_config window, comitted;
     struct wayland_surface_config current, processing, queued, pending;
@@ -187,6 +191,7 @@ static struct wayland_surface surface, backdrop_surface;
 static struct wayland_win_data window, backdrop;
 static HWND preceding_sibling;
 static RECT protocol_geometry;
+static unsigned int geometry_requests, limit_updates;
 static SIZE layer_size;
 static POINT layer_margin;
 static POINT protocol_backdrop_position;
@@ -456,8 +461,17 @@ static void xdg_surface_ack_configure(void *value, unsigned int serial)
 static void xdg_surface_set_window_geometry(void *value, int x, int y, int width, int height)
 {
     assert(value == surface.xdg_surface && width > 0 && height > 0);
+    ++geometry_requests;
     SetRect(&protocol_geometry, x, y, x + width, y + height);
 }
+struct wayland_shm_buffer { int unused; };
+static void wayland_surface_clear_carrier(struct wayland_surface *value) { assert(value == &surface); }
+static void wayland_surface_attach_shm_buffer(struct wayland_surface *value, struct wayland_shm_buffer *buffer,
+                                              HRGN damage, const RECT *source)
+{
+    assert(value == &surface && buffer && !damage && source == &surface.window.shm_source);
+}
+static void wayland_surface_commit(struct wayland_surface *value) { assert(value == &surface); }
 static void wl_subsurface_set_position(void *value, int x, int y)
 {
     assert(value == backdrop_surface.wl_subsurface);
@@ -466,6 +480,7 @@ static void wl_subsurface_set_position(void *value, int x, int y)
 static void wayland_surface_apply_toplevel_size_limits(struct wayland_surface *value, int width, int height)
 {
     assert(value == &surface && width > 0 && height > 0);
+    ++limit_updates;
 }
 static void wayland_win_data_refresh_fullscreen(struct wayland_win_data *data)
 {
@@ -2473,6 +2488,44 @@ static void test_notification_capture(void)
     cleanup();
 }
 
+static void test_shm_geometry(void)
+{
+    struct wayland_shm_buffer buffer;
+    RECT rect = {10, 20, 650, 500};
+    unsigned int i;
+
+    init();
+    surface.xdg_surface = &proxy;
+    surface.xdg_toplevel = &surface;
+    geometry_requests = limit_updates = 0;
+    /* A commit over a smaller surface can clamp the requested geometry. */
+    surface.viewport_dest_width = 320;
+    surface.viewport_dest_height = 480;
+    wayland_surface_reconfigure_geometry(&surface, rect);
+    wayland_surface_commit_shm(&surface, &buffer, NULL);
+    surface.viewport_dest_width = 640;
+    wayland_surface_reconfigure_geometry(&surface, rect);
+    assert(geometry_requests == 2);
+    wayland_surface_commit_shm(&surface, &buffer, NULL);
+    for (i = 0; i < 1000; ++i)
+    {
+        wayland_surface_reconfigure_geometry(&surface, rect);
+        wayland_surface_commit_shm(&surface, &buffer, NULL);
+    }
+    assert(geometry_requests == 2 && limit_updates == 1002);
+
+    /* A resize still needs geometry, even if it is undone before painting. */
+    rect.right++;
+    wayland_surface_reconfigure_geometry(&surface, rect);
+    rect.right--;
+    wayland_surface_reconfigure_geometry(&surface, rect);
+    assert(geometry_requests == 4);
+    wayland_surface_commit_shm(&surface, &buffer, NULL);
+    surface.direct_client = &client;
+    wayland_surface_reconfigure_geometry(&surface, rect);
+    assert(geometry_requests == 5);
+}
+
 static void test_toplevel_parent(void)
 {
     struct wayland_surface child = {.role = WAYLAND_SURFACE_ROLE_TOPLEVEL, .xdg_toplevel = &proxy};
@@ -2508,6 +2561,7 @@ static void test_toplevel_parent(void)
 int main(void)
 {
     test_toplevel_parent();
+    test_shm_geometry();
     test_notification_capture();
     test_notification_placement();
     test_backdrop_stacking();
