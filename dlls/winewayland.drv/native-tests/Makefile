@@ -77,7 +77,7 @@ timing-check:
 	    --cflags '$(CFLAGS)'
 
 # Exercise the driver's actual Wayland callbacks with generated protocol headers.
-callback_tests := touch pointer
+callback_tests := touch pointer seat
 .PHONY: callback-check $(addsuffix -check,$(callback_tests))
 callback-check: $(addsuffix -check,$(callback_tests))
 $(addsuffix -check,$(callback_tests)): %-check:

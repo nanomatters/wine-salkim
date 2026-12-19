@@ -942,10 +942,14 @@ static void registry_handle_global_remove(void *data, struct wl_registry *regist
     if (seat->wl_seat && seat->global_id == id)
     {
         TRACE("removing seat\n");
-        if (process_wayland.pointer.wl_pointer) wayland_pointer_deinit();
+        /* A disappearing seat need not announce capability loss first. */
+        wl_seat_handle_capabilities(NULL, seat->wl_seat, 0);
         if (process_wayland.text_input.zwp_text_input_v3) wayland_text_input_deinit();
         pthread_mutex_lock(&seat->mutex);
-        wl_seat_release(seat->wl_seat);
+        if (wl_seat_get_version(seat->wl_seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
+            wl_seat_release(seat->wl_seat);
+        else
+            wl_seat_destroy(seat->wl_seat);
         seat->wl_seat = NULL;
         seat->global_id = 0;
         pthread_mutex_unlock(&seat->mutex);

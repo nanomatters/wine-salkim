@@ -1,0 +1,43 @@
+/* Removing a seat need not be preceded by a capabilities event. */
+#include "config.h"
+#include "../waylanddrv.h"
+#include <assert.h>
+
+static UINT version, released, destroyed;
+#define wl_seat_get_version(seat) version
+#define wl_seat_release(seat) (++released)
+#define wl_seat_destroy(seat) (++destroyed)
+#include "../wayland.c"
+
+void wayland_output_remove(struct wayland_output *output) { assert(0); }
+void wayland_pointer_init(struct wl_pointer *pointer) { assert(0); }
+void wayland_keyboard_init(struct wl_keyboard *keyboard) { assert(0); }
+void wayland_touch_init(struct wl_touch *touch) { assert(0); }
+void wayland_pointer_deinit(void) { process_wayland.pointer.wl_pointer = NULL; }
+void wayland_keyboard_deinit(void) { process_wayland.keyboard.wl_keyboard = NULL; }
+void wayland_touch_deinit(void) { process_wayland.touch.wl_touch = NULL; }
+void wayland_text_input_deinit(void) { process_wayland.text_input.zwp_text_input_v3 = NULL; }
+
+int main(void)
+{
+    struct wayland_seat *seat = &process_wayland.seat;
+
+    for (version = 3; version <= 5; ++version)
+    {
+        released = destroyed = 0;
+        seat->wl_seat = (struct wl_seat *)1;
+        seat->global_id = 17;
+        process_wayland.pointer.wl_pointer = (struct wl_pointer *)2;
+        process_wayland.keyboard.wl_keyboard = (struct wl_keyboard *)3;
+        process_wayland.touch.wl_touch = (struct wl_touch *)4;
+        process_wayland.text_input.zwp_text_input_v3 = (struct zwp_text_input_v3 *)5;
+        registry_handle_global_remove(NULL, NULL, 18);
+        assert(seat->wl_seat && process_wayland.keyboard.wl_keyboard && process_wayland.touch.wl_touch);
+        registry_handle_global_remove(NULL, NULL, 17);
+        assert(!seat->wl_seat && !seat->global_id && !process_wayland.pointer.wl_pointer);
+        assert(!process_wayland.keyboard.wl_keyboard && !process_wayland.touch.wl_touch);
+        assert(!process_wayland.text_input.zwp_text_input_v3);
+        assert(released == (version >= 5) && destroyed == (version < 5));
+    }
+    return 0;
+}

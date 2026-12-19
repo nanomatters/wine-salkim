@@ -1331,14 +1331,14 @@ void wayland_keyboard_init(struct wl_keyboard *wl_keyboard)
 void wayland_keyboard_deinit(void)
 {
     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
-    BOOL focused;
+    HWND hwnd;
 
     pthread_mutex_lock(&keyboard->mutex);
-    focused = keyboard->focused_hwnd != NULL;
+    hwnd = keyboard->focused_hwnd;
     keyboard->focused_hwnd = NULL;
     if (keyboard->wl_keyboard)
     {
-        wl_keyboard_destroy(keyboard->wl_keyboard);
+        wl_keyboard_release(keyboard->wl_keyboard);
         keyboard->wl_keyboard = NULL;
     }
     if (keyboard->xkb_context)
@@ -1353,7 +1353,12 @@ void wayland_keyboard_deinit(void)
     }
     pthread_mutex_unlock(&keyboard->mutex);
     wayland_keyboard_clear_layout();
-    if (focused) wayland_external_input_set_keyboard_focus(FALSE);
+    if (hwnd)
+    {
+        wayland_activation_clear_serial(WAYLAND_ACTIVATION_SERIAL_KEYBOARD_FOCUS, hwnd);
+        wayland_external_input_set_keyboard_focus(FALSE);
+    }
+    release_all_keys(hwnd);
 
     if (rxkb_context)
     {

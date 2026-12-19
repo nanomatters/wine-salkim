@@ -443,7 +443,21 @@ static void assert_keyboard_mutex_unlocked(void)
     assert(!pthread_mutex_trylock(&process_wayland.keyboard.mutex));
     pthread_mutex_unlock(&process_wayland.keyboard.mutex);
 }
-static void wl_keyboard_destroy(struct wl_keyboard *keyboard)
+enum { WAYLAND_ACTIVATION_SERIAL_KEYBOARD_FOCUS };
+static unsigned int serials_cleared, keys_released;
+static void wayland_activation_clear_serial(UINT kind, HWND hwnd)
+{
+    assert_keyboard_mutex_unlocked();
+    assert(kind == WAYLAND_ACTIVATION_SERIAL_KEYBOARD_FOCUS && hwnd == (HWND)0x234);
+    serials_cleared++;
+}
+static void release_all_keys(HWND hwnd)
+{
+    assert_keyboard_mutex_unlocked();
+    assert(hwnd == (keys_released ? NULL : (HWND)0x234));
+    keys_released++;
+}
+static void wl_keyboard_release(struct wl_keyboard *keyboard)
 {
     assert(keyboard == &wl_keyboard);
     keyboard_destroyed++;
@@ -846,11 +860,13 @@ static void test_keyboard_seat_lifecycle(void)
     assert(!processes[0].client_default && !processes[0].default_layout);
     assert(keyboard_destroyed == 1 && context_released == 1 && state_released == 1);
     assert(rules_released == 1 && focus_released == 1);
+    assert(serials_cleared == 1 && keys_released == 1);
     calls = server_calls;
     wayland_keyboard_deinit();
     assert(server_calls == calls);
     assert(keyboard_destroyed == 1 && context_released == 1 && state_released == 1);
     assert(rules_released == 1 && focus_released == 1);
+    assert(serials_cleared == 1 && keys_released == 2);
     check_deinit_lock = FALSE;
 
     /* A new keyboard's map may number its groups differently. It must wait

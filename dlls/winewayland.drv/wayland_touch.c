@@ -125,32 +125,29 @@ static struct wayland_touch_point *find_touch_point(int32_t id)
     return NULL;
 }
 
-static void touch_handle_up(void *private, struct wl_touch *wl_touch,
-		                    uint32_t serial, uint32_t time, int32_t id)
+static void release_touch_point(struct wayland_touch_point *point, BOOL canceled)
 {
-    struct wayland_touch_point *point = NULL;
     INPUT input = {0};
 
-    InterlockedExchange(&process_wayland.input_serial, serial);
-
-    if (!(point = find_touch_point(id)))
-    {
-        ERR("Invalid or stale id=%d\n", id);
-        return;
-    }
-
     wl_list_remove(&point->link);
-
     input.type = INPUT_HARDWARE;
     input.hi.uMsg = WM_POINTERUP;
-    input.hi.wParamL = id;
-    input.hi.wParamH = POINTER_MESSAGE_FLAG_INRANGE |
-                       POINTER_MESSAGE_FLAG_INCONTACT;
+    input.hi.wParamL = point->id;
+    if (canceled) input.hi.wParamH = POINTER_MESSAGE_FLAG_CANCELED;
 
-    TRACE("hwnd=%p id=%d\n", point->focused_hwnd, id);
-
+    TRACE("hwnd=%p id=%d canceled=%d\n", point->focused_hwnd, point->id, canceled);
     NtUserSendHardwareInput(point->focused_hwnd, 0, &input, point->xy);
     free(point);
+}
+
+static void touch_handle_up(void *private, struct wl_touch *wl_touch,
+                            uint32_t serial, uint32_t time, int32_t id)
+{
+    struct wayland_touch_point *point;
+
+    InterlockedExchange(&process_wayland.input_serial, serial);
+    if ((point = find_touch_point(id))) release_touch_point(point, FALSE);
+    else ERR("Invalid or stale id=%d\n", id);
 }
 
 static void touch_handle_motion(void *private, struct wl_touch *wl_touch,
@@ -215,23 +212,9 @@ static void touch_handle_cancel(void *private, struct wl_touch *wl_touch)
 {
     struct wayland_touch *touch = &process_wayland.touch;
     struct wayland_touch_point *point, *next;
-    INPUT input = {0};
-
-    TRACE("\n");
-
-    input.type = INPUT_HARDWARE;
-    input.hi.uMsg = WM_POINTERUP;
-    input.hi.wParamH = POINTER_MESSAGE_FLAG_INRANGE |
-                       POINTER_MESSAGE_FLAG_INCONTACT;
 
     wl_list_for_each_safe(point, next, &touch->touch_points, link)
-    {
-        input.hi.wParamL = point->id;
-
-        NtUserSendHardwareInput(point->focused_hwnd, 0, &input, point->xy);
-        wl_list_remove(&point->link);
-        free(point);
-    }
+        release_touch_point(point, TRUE);
 }
 
 static const struct wl_touch_listener wl_touch_listener = {
@@ -253,14 +236,9 @@ void wayland_touch_init(struct wl_touch *wl_touch)
 
 void wayland_touch_deinit(void)
 {
-    struct wayland_touch_point *point, *next;
     struct wayland_touch *touch = &process_wayland.touch;
 
+    touch_handle_cancel(NULL, touch->wl_touch);
     wl_touch_release(touch->wl_touch);
     touch->wl_touch = NULL;
-    wl_list_for_each_safe(point, next, &touch->touch_points, link)
-    {
-        wl_list_remove(&point->link);
-        free(point);
-    }
 }
