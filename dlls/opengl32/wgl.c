@@ -310,12 +310,16 @@ INT WINAPI wglChoosePixelFormat(HDC hdc, const PIXELFORMATDESCRIPTOR* ppfd)
         }
         if (ppfd->dwFlags & PFD_DEPTH_DONTCARE)
         {
-            if (format.cDepthBits < best.cDepthBits)
-                goto found;
-            continue;
+            if (format.cDepthBits < best.cDepthBits) goto found;
         }
+        else if (!ppfd->cDepthBits && format.cDepthBits > best.cDepthBits)
+            goto found;
 
-        if (!ppfd->cDepthBits && format.cDepthBits > best.cDepthBits)
+        /* A generic 32-bit request can match both RGBA8 and RGB10_A2.
+         * Prefer the conventional layout when the other criteria tie. */
+        if (ppfd->cColorBits == 32 && !ppfd->cAlphaBits && !ppfd->cRedBits &&
+            !ppfd->cGreenBits && !ppfd->cBlueBits && format.cDepthBits == best.cDepthBits &&
+            best.cColorBits == 32 && best.cAlphaBits == 2 && format.cAlphaBits == 8)
             goto found;
 
         continue;
