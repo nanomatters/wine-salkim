@@ -185,11 +185,47 @@ static void test_same_name_replacement(void)
     assert(list_empty(&probe.nodes));
 }
 
+static void test_virtual_endpoint(void)
+{
+    struct pw_phys_device *dev;
+    unsigned int i;
+    const struct { const char *enabled; UINT channels; BOOL active; } cases[] =
+    {
+        {"0", 2, FALSE}, {"1", 2, TRUE}, {"1", 6, FALSE}, {"1", 8, FALSE}, {"1", 0, FALSE},
+    };
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        UINT channels = cases[i].channels;
+
+        setenv("WINE_PIPEWIRE_VIRTUAL_SURROUND", cases[i].enabled, 1);
+        if (channels)
+            assert(add_device(&g_render_devices, "sink", "Sink", Speakers, 44100, channels,
+                              get_channel_mask(channels), 100000, 30000));
+        assert(add_default_device(&g_render_devices, Speakers, "sink", 44100, 100000, 30000));
+        assert(add_default_device(&g_capture_devices, Microphone, "", 44100, 100000, 30000));
+        assert(!find_endpoint(&g_capture_devices, surround_device));
+        assert(is_surround_device(surround_device) == cases[i].active);
+        dev = LIST_ENTRY(list_head(&g_render_devices), struct pw_phys_device, entry);
+        if (cases[i].active)
+        {
+            assert(!strcmp(dev->pw_name, surround_device) && dev->form == Headphones);
+            assert(dev->channel_mask == KSAUDIO_SPEAKER_7POINT1_SURROUND);
+            assert(find_endpoint(&g_render_devices, "")->channel_mask == KSAUDIO_SPEAKER_STEREO);
+            assert(find_endpoint(&g_render_devices, "sink")->channel_mask == KSAUDIO_SPEAKER_STEREO);
+        }
+        else assert(!dev->pw_name[0]);
+        free_device_lists();
+    }
+    unsetenv("WINE_PIPEWIRE_VIRTUAL_SURROUND");
+}
+
 int main(void)
 {
     test_classes();
     test_duplex_format_identity_lifetime();
     test_same_name_replacement();
+    test_virtual_endpoint();
     puts("PipeWire endpoint tests passed");
     return 0;
 }

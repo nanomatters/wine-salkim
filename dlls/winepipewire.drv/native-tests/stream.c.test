@@ -587,7 +587,58 @@ static void run_render_cycle(struct pipewire_stream *stream, UINT64 frames, BYTE
     on_stream_process(stream);
     pw_thread_loop_unlock(pw_loop_global);
     process_buffer = NULL;
-    assert(chunk.size == pw_buffer.size * stream->frame_size && chunk.size <= maxsize);
+    assert((UINT32)chunk.stride == (stream->surround ? 2 * sizeof(float) : stream->frame_size));
+    assert(chunk.size == pw_buffer.size * chunk.stride && chunk.size <= maxsize);
+}
+
+static void test_virtual_render(void)
+{
+    struct pipewire_stream stream = {0};
+    struct reset_params reset = {.stream = (UINT_PTR)&stream};
+    float input[4][8] = {{0}}, expected[320], output[322];
+    unsigned int i, calls = allocation_calls;
+
+    pw_loop_global = (void *)1;
+    stream.pw = (void *)2;
+    stream.dataflow = eRender;
+    stream.info = (struct spa_audio_info_raw){.format = SPA_AUDIO_FORMAT_F32_LE, .rate = 48000, .channels = 8,
+        .position = {SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_LFE,
+                     SPA_AUDIO_CHANNEL_RL, SPA_AUDIO_CHANNEL_RR, SPA_AUDIO_CHANNEL_SL, SPA_AUDIO_CHANNEL_SR}};
+    assert((stream.surround = surround_create(&stream.info)));
+    stream.frame_size = sizeof(input[0]);
+    stream.real_bufsize_bytes = sizeof(input);
+    stream.local_buffer = (BYTE *)input;
+    stream.vol[6] = 0.5f;
+    input[0][6] = 0.5f;
+    surround_process(stream.surround, NULL, expected, 1);
+    surround_process(stream.surround, (BYTE *)input[0], expected + 2, 1);
+    surround_process(stream.surround, NULL, expected + 4, 158);
+    surround_reset(stream.surround);
+
+    input[0][6] = input[0][7] = 1.0f;
+    stream.started = TRUE;
+    stream.pa_offs_bytes = 3 * stream.frame_size;
+    stream.pa_held_bytes = 2 * stream.frame_size;
+    output[320] = output[321] = 42.0f;
+    run_render_cycle(&stream, 1, (BYTE *)output, sizeof(output));
+    assert(!stream.pa_offs_bytes && stream.pa_held_bytes == stream.frame_size);
+    run_render_cycle(&stream, UINT64_MAX, (BYTE *)(output + 2), 318 * sizeof(float));
+    assert(stream.pa_offs_bytes == stream.frame_size && !stream.pa_held_bytes);
+    assert(stream.render_request_bytes == 159 * stream.frame_size && stream.underrun_count == 1);
+    assert(!memcmp(output, expected, sizeof(expected)));
+    assert(output[320] == 42.0f && output[321] == 42.0f);
+    assert(input[0][6] == 1.0f && input[0][7] == 1.0f && allocation_calls == calls);
+
+    stream.pa_offs_bytes = 0;
+    stream.pa_held_bytes = stream.frame_size;
+    run_render_cycle(&stream, 1, (BYTE *)output, sizeof(output));
+    stream.started = FALSE;
+    pipewire_reset(&reset);
+    assert(reset.result == S_OK);
+    stream.started = TRUE;
+    run_render_cycle(&stream, 160, (BYTE *)output, sizeof(output));
+    for (i = 0; i < 320; ++i) assert(!output[i]);
+    free(stream.surround);
 }
 
 static void init_render_stream(struct pipewire_stream *stream)
@@ -751,6 +802,7 @@ int main(int argc, char **argv)
     assert(argc <= 2);
     if (argc == 1 || !strcmp(argv[1], "format")) test_format_support();
     if (argc == 1 || !strcmp(argv[1], "rate")) test_sample_rate();
+    if (argc == 1 || !strcmp(argv[1], "virtual")) test_virtual_render();
     if (argc == 1 || !strcmp(argv[1], "clock")) test_clock_frequency();
     if (argc == 1 || !strcmp(argv[1], "packet")) test_next_packet();
     if (argc == 1 || !strcmp(argv[1], "alignment")) test_packet_alignment();

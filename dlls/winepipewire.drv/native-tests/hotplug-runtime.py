@@ -44,7 +44,8 @@ server_dir = work / 'server'
 server_dir.mkdir(mode=0o700, exist_ok=True)
 env = os.environ.copy()
 for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'WINELOADER', 'WINEDLLPATH', 'WINESERVER',
-            'PIPEWIRE_CORE', 'PIPEWIRE_REMOTE', 'PIPEWIRE_RUNTIME_DIR', 'WINEARCH'):
+            'PIPEWIRE_CORE', 'PIPEWIRE_REMOTE', 'PIPEWIRE_RUNTIME_DIR', 'WINEARCH',
+            'WINE_PIPEWIRE_VIRTUAL_SURROUND'):
     env.pop(key, None)
 env.update(PIPEWIRE_RUNTIME_DIR=str(server_dir), XDG_RUNTIME_DIR=str(server_dir),
            PIPEWIRE_REMOTE='pipewire-0', WINEPREFIX=str(work / 'prefix'),
@@ -80,9 +81,10 @@ def default(name):
             json.dumps({'name': name}), 'Spa:String:JSON')
 
 
-def start_probe(*arguments):
+def start_probe(*arguments, virtual=False):
+    child_env = dict(env, WINE_PIPEWIRE_VIRTUAL_SURROUND='1') if virtual else env
     child = subprocess.Popen([str(wine), str(args.app / 'hotplug.exe'), *arguments],
-                             cwd=args.app, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             cwd=args.app, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=wine_log, text=True, bufsize=1)
     children.append(child)
     if not arguments:
@@ -254,11 +256,23 @@ try:
            str(args.runtime / 'lib/wine/i386-unix/winepipewire.so') in maps, 'Wrong Unix backend'
     before = snapshot(2, 1)
     assert request('speakers') == 'SPEAKERS 3 0'
+    # A second client can opt in without changing the normal default's mask.
+    headphones = start_probe(virtual=True)
+    assert request('snapshot', headphones).split()[1:3] == ['3', '1']
+    assert request('speakers', headphones) == 'SPEAKERS 63f 0'
+    assert request('dsound', headphones) == 'DSOUND 8'
+    assert request('speakers') == 'SPEAKERS 3 0'
+    assert request('quit', headphones) == 'DONE 0'
+    wait_probe(headphones)
     surround = add_node('hotplug.surround', 'Surround', positions='FL FR FC LFE RL RR SL SR')
     default('hotplug.surround')
     changed = snapshot(3, 1, before, {4: 3})
     assert request('speakers') == 'SPEAKERS 63f 1'
     assert request('dsound') == 'DSOUND 8'  # 7.1 home theater
+    headphones = start_probe(virtual=True)
+    assert request('snapshot', headphones).split()[1:3] == ['3', '1']  # no virtual sink on 7.1
+    assert request('quit', headphones) == 'DONE 0'
+    wait_probe(headphones)
     for mask, config in (('ff', 7), ('60f', 9), ('3f', 6), ('33', 3), ('4', 2)):
         assert request('speakers 0x' + mask) == f'SPEAKERS {mask} 1'
         assert request('dsound') == f'DSOUND {config}'

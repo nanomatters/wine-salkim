@@ -81,6 +81,7 @@
 #include "../mmdevapi/unixlib.h"
 
 #include "mult.h"
+#include "surround.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(pipewire);
 
@@ -110,6 +111,7 @@ struct pipewire_stream
     struct pw_stream *pw;
     struct spa_hook stream_listener;
     struct spa_audio_info_raw info;
+    struct surround *surround;
     UINT32 frame_size;
     BOOL pcm_24_in_32; /* Windows stores the valid bits at the high end of S32. */
     UINT32 rate_connected; /* negotiated stream rate; SPA_PROP_rate is absolute vs this */
@@ -1443,6 +1445,8 @@ static BOOL probe_roundtrip(struct probe *p)
 /* Synthetic default endpoint (empty pw_name -> session manager
  * default routing).  When the default node is known, mirror its format so
  * the default endpoint advertises the real speaker layout. */
+static const char surround_device[] = "winepipewire:virtual-surround";
+
 static BOOL add_default_device(struct list *list, EndpointFormFactor form, const char *match,
                                uint32_t rate, REFERENCE_TIME def_period, REFERENCE_TIME min_period)
 {
@@ -1480,6 +1484,24 @@ static BOOL add_default_device(struct list *list, EndpointFormFactor form, const
         def->channel_mask = def->fmt.dwChannelMask;
     }
     list_add_head(list, &def->entry);
+
+    /* A separate endpoint keeps the stereo alias, its saved speaker mask and
+     * all named hardware devices unchanged for other clients in this prefix. */
+    if (form == Speakers && def_src && def_src->channel_mask == KSAUDIO_SPEAKER_STEREO)
+    {
+        const char *enabled = getenv("WINE_PIPEWIRE_VIRTUAL_SURROUND");
+
+        if (enabled && !strcmp(enabled, "1"))
+        {
+            dev = add_device(list, surround_device, "PipeWire Headphones (Virtual 7.1)", Headphones,
+                             48000, 8, KSAUDIO_SPEAKER_7POINT1_SURROUND, def_period, min_period);
+            if (dev)
+            {
+                list_remove(&dev->entry);
+                list_add_head(list, &dev->entry);
+            }
+        }
+    }
     return TRUE;
 }
 
@@ -2054,6 +2076,19 @@ static struct pw_phys_device *find_device(EDataFlow flow, const char *name)
     return NULL;
 }
 
+static BOOL is_surround_device(const char *name)
+{
+    struct pw_phys_device *dev;
+    BOOL result;
+
+    if (!name || strcmp(name, surround_device)) return FALSE;
+    pthread_mutex_lock(&device_cache_mutex);
+    dev = find_device(eRender, name);
+    result = dev && dev->form == Headphones;
+    pthread_mutex_unlock(&device_cache_mutex);
+    return result;
+}
+
 static BOOL stream_endpoint_present(const struct pipewire_stream *stream)
 {
     struct pw_phys_device *device;
@@ -2403,7 +2438,9 @@ static NTSTATUS pipewire_is_format_supported(void *args)
     if (pipewire_is_exiting(&params->result)) return STATUS_SUCCESS;
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
         params->result = AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
-    else if (FAILED(pipewire_info_from_waveformat(&stream, params->fmt_in)))
+    else if (FAILED(pipewire_info_from_waveformat(&stream, params->fmt_in)) ||
+             (params->flow == eRender && stream.info.channels > 2 && is_surround_device(params->device) &&
+              !surround_supported(&stream.info)))
         params->result = S_FALSE; /* mmdevapi supplies the device mix format. */
     else
         params->result = S_OK;
@@ -2583,6 +2620,29 @@ static void on_stream_param_changed(void *data, uint32_t id, const struct spa_po
         stream->initial_mute_set = FALSE;
 }
 
+static void render_surround(struct pipewire_stream *stream, float *output, UINT32 bytes, UINT32 frames)
+{
+    /* The WASAPI ring and both readers stay in the application format.
+     * Apply each channel's volume before folding it into the two ears. */
+    UINT32 input[32 * SURROUND_MAX_CHANNELS];
+    SIZE_T offset = stream->pa_offs_bytes;
+
+    while (bytes)
+    {
+        UINT32 size = min(bytes, 32 * stream->frame_size);
+        UINT32 count = size / stream->frame_size;
+
+        copy_from_ring((BYTE *)input, stream->local_buffer, stream->real_bufsize_bytes, offset, size);
+        apply_volume(stream, (BYTE *)input, size);
+        surround_process(stream->surround, (BYTE *)input, output, count);
+        output += 2 * count;
+        frames -= count;
+        offset = ((UINT64)offset + size) % stream->real_bufsize_bytes;
+        bytes -= size;
+    }
+    if (frames) surround_process(stream->surround, NULL, output, frames);
+}
+
 static void on_stream_process(void *data)
 {
     struct pipewire_stream *stream = data;
@@ -2603,11 +2663,12 @@ static void on_stream_process(void *data)
 
     if (stream->dataflow == eRender)
     {
-        UINT32 maxsize = d->maxsize;
+        UINT32 stride = stream->surround ? 2 * sizeof(float) : stream->frame_size;
+        UINT32 capacity = min(d->maxsize / stride, UINT32_MAX / stream->frame_size);
         UINT32 req_frames, need_bytes, n;
 
-        if (!b->requested || b->requested > maxsize / stream->frame_size)
-            req_frames = maxsize / stream->frame_size;
+        if (!b->requested || b->requested > capacity)
+            req_frames = capacity;
         else
             req_frames = (UINT32)b->requested;
         need_bytes = req_frames * stream->frame_size;
@@ -2616,23 +2677,28 @@ static void on_stream_process(void *data)
         if (stream->started)
         {
             n = min(need_bytes, __atomic_load_n(&stream->pa_held_bytes, __ATOMIC_ACQUIRE));
-            copy_from_ring(d->data, stream->local_buffer, stream->real_bufsize_bytes,
-                           stream->pa_offs_bytes, n);
-            apply_volume(stream, d->data, n);
-            if (n < need_bytes)
+            if (stream->surround)
+                render_surround(stream, d->data, n, req_frames);
+            else
             {
-                silence_buffer(stream->info.format, (BYTE *)d->data + n, need_bytes - n);
-                stream->underrun_count++;
+                copy_from_ring(d->data, stream->local_buffer, stream->real_bufsize_bytes,
+                               stream->pa_offs_bytes, n);
+                apply_volume(stream, d->data, n);
+                if (n < need_bytes)
+                    silence_buffer(stream->info.format, (BYTE *)d->data + n, need_bytes - n);
             }
+            if (n < need_bytes) stream->underrun_count++;
             stream->pa_offs_bytes = ((UINT64)stream->pa_offs_bytes + n) % stream->real_bufsize_bytes;
             __atomic_sub_fetch(&stream->pa_held_bytes, n, __ATOMIC_RELEASE);
         }
+        else if (stream->surround)
+            memset(d->data, 0, req_frames * stride);
         else
             silence_buffer(stream->info.format, d->data, need_bytes);
 
         d->chunk->offset = 0;
-        d->chunk->stride = stream->frame_size;
-        d->chunk->size = need_bytes;
+        d->chunk->stride = stride;
+        d->chunk->size = req_frames * stride;
         b->size = req_frames;
     }
     else /* eCapture */
@@ -2731,6 +2797,10 @@ static BOOL device_is_sink(const char *device)
 static HRESULT pipewire_stream_connect(struct pipewire_stream *stream, const char *device,
                                        const WCHAR *appname)
 {
+    const struct spa_audio_info_raw stereo = {
+        .format = SPA_AUDIO_FORMAT_F32_LE, .rate = stream->info.rate, .channels = 2,
+        .position = {SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR},
+    };
     struct pw_properties *props;
     uint8_t buffer[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
@@ -2779,7 +2849,7 @@ static HRESULT pipewire_stream_connect(struct pipewire_stream *stream, const cha
 
     pw_stream_add_listener(stream->pw, &stream->stream_listener, &stream_events, stream);
 
-    params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &stream->info);
+    params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, stream->surround ? &stereo : &stream->info);
     if (!params[0])
     {
         WARN("spa_format_audio_raw_build overflowed for stream %p.\n", stream);
@@ -2950,7 +3020,16 @@ static NTSTATUS pipewire_create_stream(void *args)
         goto exit;
     }
 
-    hr = pipewire_stream_connect(stream, params->device, params->name);
+    if (params->flow == eRender && is_surround_device(stream->device))
+    {
+        if (stream->info.channels > 2)
+        {
+            if (!surround_supported(&stream->info)) { hr = AUDCLNT_E_UNSUPPORTED_FORMAT; goto exit; }
+            if (!(stream->surround = surround_create(&stream->info))) { hr = E_OUTOFMEMORY; goto exit; }
+        }
+        hr = pipewire_stream_connect(stream, NULL, params->name);
+    }
+    else hr = pipewire_stream_connect(stream, params->device, params->name);
     if (FAILED(hr))
         goto exit;
     /* Connecting can release the loop lock. Catch a removal which was already
@@ -3027,6 +3106,7 @@ exit:
             size = 0;
             NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->capture_ring, &size, MEM_RELEASE);
         }
+        free(stream->surround);
         free(stream->device);
         free(stream);
     }
@@ -3111,6 +3191,7 @@ static NTSTATUS pipewire_release_stream(void *args)
         size = 0;
         NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->capture_ring, &size, MEM_RELEASE);
     }
+    free(stream->surround);
     free(stream->device);
     free(stream);
     params->result = S_OK;
@@ -3472,6 +3553,7 @@ static NTSTATUS pipewire_reset(void *args)
         stream->held_bytes = 0;
         stream->render_request_bytes = stream->last_render_request_bytes = 0;
         stream->failed_render_capacity = 0;
+        if (stream->surround) surround_reset(stream->surround);
         __atomic_store_n(&stream->pa_held_bytes, 0, __ATOMIC_RELEASE);
     }
     else
@@ -4156,7 +4238,7 @@ static NTSTATUS pipewire_get_loopback_capture_device(void *args)
     /* Resolve the render device string to a concrete sink node name; an
      * empty string means the session-manager default sink.  create_stream
      * then sets PW_KEY_STREAM_CAPTURE_SINK for that name. */
-    if (device && device[0])
+    if (device && device[0] && !is_surround_device(device))
     {
         if (!device_is_sink(device))
         {

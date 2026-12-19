@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../surround.h"
+
+static const struct spa_audio_info_raw layout =
+{
+    .rate = 48000, .format = SPA_AUDIO_FORMAT_F32_LE, .channels = 8,
+    .position = {SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC,
+                 SPA_AUDIO_CHANNEL_LFE, SPA_AUDIO_CHANNEL_RL, SPA_AUDIO_CHANNEL_RR,
+                 SPA_AUDIO_CHANNEL_SL, SPA_AUDIO_CHANNEL_SR},
+};
+
+static void check_direction(unsigned int rate)
+{
+    struct spa_audio_info_raw info = layout;
+    float input[8] = {0}, response[8][600][2];
+    unsigned int ch, i, ear, peak[2];
+    struct surround *s;
+
+    info.rate = rate;
+    assert((s = surround_create(&info)));
+    for (ch = 0; ch < 8; ++ch)
+    {
+        input[ch] = 1;
+        surround_process(s, (uint8_t *)input, response[ch][0], 1);
+        input[ch] = 0;
+        surround_process(s, NULL, response[ch][1], 599);
+        for (ear = 0; ear < 2; ear++)
+        {
+            peak[ear] = 0;
+            for (i = 0; i < 600; ++i)
+            {
+                assert(isfinite(response[ch][i][ear]) && fabsf(response[ch][i][ear]) <= 1);
+                if (fabsf(response[ch][i][ear]) > fabsf(response[ch][peak[ear]][ear])) peak[ear] = i;
+                if (ch == 2 || ch == 3) assert(response[ch][i][0] == response[ch][i][1]);
+                else if (ch & 1) assert(response[ch][i][ear] == response[ch - 1][i][1 - ear]);
+            }
+            assert(response[ch][peak[ear]][ear] && !response[ch][599][ear]);
+        }
+        if (ch == 2 || ch == 3) continue;
+        assert(peak[ch & 1] < peak[1 - (ch & 1)]);
+    }
+    assert(memcmp(response[0], response[4], sizeof(response[0])));
+    assert(memcmp(response[4], response[6], sizeof(response[0])));
+    free(s);
+}
+
+static void check_samples(void)
+{
+    static const enum spa_audio_format formats[] = {SPA_AUDIO_FORMAT_F32_LE, SPA_AUDIO_FORMAT_S16_LE,
+        SPA_AUDIO_FORMAT_S24_LE, SPA_AUDIO_FORMAT_S32_LE, SPA_AUDIO_FORMAT_U8};
+    static const unsigned int sizes[] = {4, 2, 3, 4, 1};
+    struct spa_audio_info_raw info = layout;
+    float reference[280], output[280];
+    unsigned int i, j;
+    uint8_t input[33];
+
+    for (i = 0; i < sizeof(formats) / sizeof(*formats); ++i)
+    {
+        struct surround *s;
+
+        info.format = formats[i];
+        assert((s = surround_create(&info)));
+        memset(input, formats[i] == SPA_AUDIO_FORMAT_U8 ? 128 : 0, sizeof(input));
+        /* One unaligned sample at half scale on side right. */
+        input[8 * sizes[i]] = !i ? 0x3f : (formats[i] == SPA_AUDIO_FORMAT_U8 ? 192 : 64);
+        surround_process(s, input + 1, output, 1);
+        surround_process(s, NULL, output + 2, 139);
+        if (!i) memcpy(reference, output, sizeof(reference));
+        assert(!memcmp(reference, output, sizeof(output)));
+        surround_process(s, input + 1, output, 1);
+        surround_reset(s);
+        surround_process(s, NULL, output, 140);
+        for (j = 0; j < 280; ++j) assert(!output[j]);
+        free(s);
+    }
+}
+
+int main(void)
+{
+    struct spa_audio_info_raw info = layout;
+    const float bad[8] = {NAN, INFINITY, -INFINITY};
+    float out[280];
+    struct surround *s;
+    unsigned int i;
+
+    check_direction(44100);
+    check_direction(48000);
+    check_direction(96000);
+    check_direction(192000);
+    check_samples();
+
+    assert((s = surround_create(&info)));
+    surround_process(s, (const uint8_t *)bad, out, 1);
+    surround_process(s, NULL, out + 2, 139);
+    for (i = 0; i < 280; ++i) assert(!out[i]);
+    free(s);
+    info.channels = 12;
+    info.position[8] = SPA_AUDIO_CHANNEL_TFL;
+    info.position[9] = SPA_AUDIO_CHANNEL_TFR;
+    info.position[10] = SPA_AUDIO_CHANNEL_TRL;
+    info.position[11] = SPA_AUDIO_CHANNEL_TRR;
+    assert(surround_supported(&info));
+    info.rate = 0;
+    assert(!surround_create(&info));
+    info = layout;
+    info.channels = 2;
+    assert(!surround_create(&info));
+    info.channels = SURROUND_MAX_CHANNELS + 1;
+    assert(!surround_create(&info));
+    info = layout;
+    info.position[7] = SPA_AUDIO_CHANNEL_UNKNOWN;
+    assert(!surround_create(&info));
+    puts("PipeWire binaural filter checks passed.");
+    return 0;
+}

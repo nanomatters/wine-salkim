@@ -17,6 +17,16 @@ source tree. `CC` and `CFLAGS` can select another compiler or sanitizers.
 Fixtures use `.c.test` names and are compiled explicitly as C, so Wine's
 makefile generator cannot add them to the driver's production sources.
 
+Virtual surround coverage
+-------------------------
+
+`surround.c.test` checks left and right impulse timing, symmetry, sample
+formats, reset and the filter tail at rates from 44.1 to 192 kHz. The stream
+tests exercise channel volumes, ring wrap and stereo output buffer sizes.
+The hotplug integration test opens two clients in the same prefix. Only the
+client that opted in should see a virtual default on a stereo sink. A real
+7.1 default should give both clients the same set of endpoints.
+
 Hotplug coverage
 ----------------
 

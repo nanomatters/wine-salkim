@@ -12,14 +12,15 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fshort-wchar -ffunctio
 LDFLAGS += -Wl,--gc-sections
 LDLIBS += $(shell $(PKG_CONFIG) --libs libpipewire-0.3)
 LDLIBS += $(shell $(PKG_CONFIG) --libs libudev 2>/dev/null)
-TESTS = identity plugins lifecycle stream timestamps probe names endpoints routing controls sync loopback formats format_probe startup shutdown hotplug
+LDLIBS += -lm
+TESTS = identity plugins lifecycle stream timestamps probe names endpoints routing controls sync loopback formats format_probe startup shutdown hotplug surround
 
 .PHONY: all check
 all: $(addprefix $(BUILD_DIR)/,$(TESTS))
 
-$(BUILD_DIR)/%: %.c.test test.h ../pipewire.c ../mult.h ../../../dlls/mmdevapi/unixlib.h
+$(BUILD_DIR)/%: %.c.test test.h ../pipewire.c ../mult.h ../surround.c ../surround.h ../kemar.h ../../../dlls/mmdevapi/unixlib.h
 	mkdir -p $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -x c $< -x none $(LDFLAGS) $(LDLIBS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -x c $< ../surround.c -x none $(LDFLAGS) $(LDLIBS) -o $@
 
 check: all
 	@set -e; for test in $(TESTS); do $(BUILD_DIR)/$$test; done
