@@ -43,7 +43,8 @@ def main():
             "wayland_client_surface_update_fullscreen_target",
             "map_point_to_surface", "wayland_surface_coords_from_window", "wayland_surface_update_layer_config",
             "set_subsurface_position", "wayland_surface_get_surface_size",
-            "wayland_surface_get_rect_in_monitor", "wayland_surface_reconfigure_geometry",
+            "wayland_surface_get_rect_in_monitor", "wayland_surface_update_toplevel_parent",
+            "wayland_surface_reconfigure_geometry",
             "wayland_surface_config_is_compatible", "wayland_surface_reconfigure_xdg")),
         ("window.c", (
             "WAYLAND_WindowPosChanging", "is_notification_popup",

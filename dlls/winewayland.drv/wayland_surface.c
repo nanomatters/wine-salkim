@@ -2633,6 +2633,7 @@ BOOL wayland_surface_make_toplevel(struct wayland_surface *surface, BOOL server_
 
     if (!wayland_surface_clear_role(surface)) return FALSE;
     surface->role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
+    surface->parent_set = FALSE;
 
     surface->xdg_surface =
         xdg_wm_base_get_xdg_surface(process_wayland.xdg_wm_base, surface->wl_surface);
@@ -3694,23 +3695,27 @@ static void wayland_surface_get_rect_in_monitor(struct wayland_surface *surface,
 
 void wayland_surface_update_toplevel_parent(struct wayland_surface *surface)
 {
-    struct wayland_win_data *owner_data;
+    struct wayland_win_data *owner_data = NULL;
     struct wayland_surface *owner_surface = NULL;
 
     if (!wayland_surface_is_toplevel(surface)) return;
+    if (!surface->owner_hwnd && !surface->parent_set) return;
 
     TRACE("hwnd=%p owner=%p\n", surface->hwnd, surface->owner_hwnd);
 
-    if ((owner_data = wayland_win_data_get(surface->owner_hwnd)))
+    if (surface->owner_hwnd && (owner_data = wayland_win_data_get(surface->owner_hwnd)))
     {
-        if (!(owner_surface = owner_data->wayland_surface) ||
-            !wayland_surface_is_toplevel(owner_surface))
-            owner_surface = NULL;
-
-        wayland_win_data_release(owner_data);
+        if (owner_data->wayland_surface && wayland_surface_is_toplevel(owner_data->wayland_surface))
+            owner_surface = owner_data->wayland_surface;
     }
 
-    xdg_toplevel_set_parent(surface->xdg_toplevel, owner_surface ? owner_surface->xdg_toplevel : NULL);
+    /* A mapped owner may have acquired a new role since the last update. */
+    if (owner_surface || surface->parent_set)
+    {
+        xdg_toplevel_set_parent(surface->xdg_toplevel, owner_surface ? owner_surface->xdg_toplevel : NULL);
+        surface->parent_set = !!owner_surface;
+    }
+    if (owner_data) wayland_win_data_release(owner_data);
 }
 
 static BOOL wayland_surface_config_is_managed(const struct wayland_surface_config *config)

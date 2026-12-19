@@ -714,6 +714,7 @@ struct wayland_surface
             /* Last fullscreen preference sent to the compositor, not placement. */
             const struct wl_output *requested_output;
             BOOL fullscreen_requested;
+            BOOL parent_set;
             HWND owner_hwnd;
         };
         struct
