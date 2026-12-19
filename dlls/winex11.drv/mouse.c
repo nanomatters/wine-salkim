@@ -755,7 +755,8 @@ static Cursor create_xcursor_cursor( HDC hdc, const ICONINFOEXW *iinfo, HANDLE i
 
     /* Retrieve the number of frames to render */
     if (!NtUserGetCursorFrameInfo(icon, 0, &delay_jiffies, &nFrames)) return 0;
-    if (!(imgs = calloc( 1, sizeof(XcursorImage*) * nFrames ))) return 0;
+    if (nFrames == ~0u) nFrames = 1; /* one-step animation */
+    if (!(imgs = calloc( nFrames, sizeof(*imgs) ))) return 0;
 
     /* Allocate all of the resources necessary to obtain a cursor frame */
     if (!(info = malloc( FIELD_OFFSET( BITMAPINFO, bmiColors[256] )))) goto cleanup;

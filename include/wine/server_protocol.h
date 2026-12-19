@@ -984,6 +984,12 @@ struct rawinput_device
     user_handle_t  target;
 };
 
+struct cursor_step
+{
+    user_handle_t frame;
+    unsigned int  delay;
+};
+
 struct cursor_pos
 {
     int x;
@@ -6567,7 +6573,9 @@ struct set_cursor_data_request
 {
     struct request_header __header;
     user_handle_t handle;
+    unsigned int num_steps;
     /* VARARG(data,bytes); */
+    char __pad_20[4];
 };
 struct set_cursor_data_reply
 {
@@ -6578,13 +6586,17 @@ struct get_cursor_data_request
 {
     struct request_header __header;
     user_handle_t handle;
+    unsigned int step;
+    char __pad_20[4];
 };
 struct get_cursor_data_reply
 {
     struct reply_header __header;
     data_size_t total;
+    unsigned int num_steps;
+    user_handle_t frame;
+    unsigned int delay;
     /* VARARG(data,bytes); */
-    char __pad_12[4];
 };
 
 
@@ -7608,6 +7620,6 @@ union generic_reply
     struct get_image_section_fd_reply get_image_section_fd_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 960
+#define SERVER_PROTOCOL_VERSION 961
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

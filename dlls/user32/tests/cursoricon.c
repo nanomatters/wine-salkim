@@ -300,6 +300,7 @@ static HWND parent = 0;
 
 #define PROC_INIT (WM_USER+1)
 
+static HCURSOR (WINAPI *pGetCursorFrameInfo)(HCURSOR hCursor, DWORD unk1, DWORD istep, DWORD *rate, DWORD *steps);
 static BOOL (WINAPI *pGetCursorInfo)(CURSORINFO *);
 static BOOL (WINAPI *pGetIconInfoExA)(HICON,ICONINFOEXA *);
 static BOOL (WINAPI *pGetIconInfoExW)(HICON,ICONINFOEXW *);
@@ -351,6 +352,62 @@ static void check_shared_cursor( HCURSOR cursor, unsigned int type )
     }
     DeleteObject( info.hbmColor );
     DeleteObject( info.hbmMask );
+}
+
+static HCURSOR create_animated_cursor( unsigned int steps )
+{
+    riff_cursor3_seq_t ani = empty_anicursor3_seq;
+    unsigned int i;
+
+    ani.header.header.num_frames = 2;
+    ani.header.header.num_steps = steps;
+    ani.seq.order[0] = 1; /* display 1, 0, 1 with different rates */
+    for (i = 0; i < 2; ++i)
+    {
+        ani.frames[i].data.icon_info.idType = 2;
+        ani.frames[i].data.icon_info.idEntries[0].xHotspot = 3 + i;
+        ani.frames[i].data.icon_info.idEntries[0].yHotspot = 5 + i;
+        memset( ani.frames[i].data.bmi_data.data, i ? 0x55 : 0x33, sizeof(ani.frames[i].data.bmi_data.data) );
+    }
+    return CreateIconFromResource( (BYTE *)&ani, sizeof(ani), FALSE, 0x00030000 );
+}
+
+static HCURSOR check_animated_cursor( HCURSOR cursor, unsigned int count )
+{
+    HCURSOR frame, first = NULL;
+    DWORD rate, steps, pixel;
+    unsigned int i;
+    ICONINFO info;
+    BOOL ret;
+
+    for (i = 0; i < count; ++i)
+    {
+        DWORD expected = count == 1 ? empty_anicursor3_seq.header.header.display_rate : empty_anicursor3_seq.rates.rate[i];
+
+        frame = pGetCursorFrameInfo( cursor, 0, i, &rate, &steps );
+        ok( frame && frame != cursor, "Step %u returned frame %p for cursor %p.\n", i, frame, cursor );
+        if (!frame) continue;
+        ok( steps == count || (count == 1 && steps == ~0u), "Got %lu steps.\n", steps );
+        ok( rate == expected, "Step %u has rate %#lx, expected %#lx.\n", i, rate, expected );
+        if (!i) first = frame;
+        else ok( (frame == first) == (i == 2), "Unexpected frame %p for step %u.\n", frame, i );
+        ret = GetIconInfo( frame, &info );
+        ok( ret, "GetIconInfo failed for step %u, error %lu.\n", i, GetLastError() );
+        if (!ret) continue;
+        ok( info.xHotspot == (i == 1 ? 3 : 4) && info.yHotspot == (i == 1 ? 5 : 6),
+            "Step %u has hotspot %lu,%lu.\n", i, info.xHotspot, info.yHotspot );
+        pixel = 0;
+        GetBitmapBits( info.hbmColor, sizeof(pixel), &pixel );
+        ok( (pixel & 0xffffff) == (i == 1 ? 0x333333 : 0x555555), "Step %u has pixel %#lx.\n", i, pixel );
+        DeleteObject( info.hbmColor );
+        DeleteObject( info.hbmMask );
+    }
+
+    rate = steps = 0xdead;
+    frame = pGetCursorFrameInfo( cursor, 0, count, &rate, &steps );
+    ok( !frame && rate == 0xdead && steps == 0xdead, "Unexpected frame %p, rate %lu, steps %lu.\n",
+        frame, rate, steps );
+    return first;
 }
 
 static LRESULT CALLBACK callback_child(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -413,6 +470,8 @@ static LRESULT CALLBACK callback_child(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             SetCursor( cursor );
             return (LRESULT)cursor;
         }
+        case WM_USER+5:
+            return (LRESULT)check_animated_cursor( (HCURSOR)lParam, wParam );
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -589,6 +648,25 @@ static void test_child_process(void)
                 DestroyCursor( cursor );
                 SendMessageA( child, WM_USER+3, 0, (LPARAM)cursor );
             }
+        }
+    }
+
+    if (pGetCursorFrameInfo && display_bpp == 32)
+    {
+        unsigned int count;
+        HCURSOR frame;
+
+        for (count = 1; count <= 3; count += 2)
+        {
+            cursor = create_animated_cursor( count );
+            ok( !!cursor, "Failed to create animated cursor, error %lu.\n", GetLastError() );
+            if (!cursor) continue;
+            previous = SetCursor( cursor );
+            frame = (HCURSOR)SendMessageA( child, WM_USER+5, count, (LPARAM)cursor );
+            SetCursor( previous );
+            ok( DestroyCursor( cursor ), "Failed to destroy animated cursor.\n" );
+            SendMessageA( child, WM_USER+3, 0, (LPARAM)cursor );
+            if (frame) SendMessageA( child, WM_USER+3, 0, (LPARAM)frame );
         }
     }
 
@@ -1911,7 +1989,6 @@ cleanup:
     return ret;
 }
 
-static HCURSOR (WINAPI *pGetCursorFrameInfo)(HCURSOR hCursor, DWORD unk1, DWORD istep, DWORD *rate, DWORD *steps);
 static void test_GetCursorFrameInfo(void)
 {
     DWORD frame_identifier[] = { 0x10Ad, 0xc001, 0x1c05 };
@@ -2146,17 +2223,12 @@ static void test_GetCursorFrameInfo(void)
     ok(ret, "DestroyCursor() failed (error = %ld).\n", GetLastError());
 
     /* The same image can have different durations in the sequence. */
-    empty_anicursor3_seq.header.header.num_frames = 2;
-    empty_anicursor3_seq.seq.order[0] = 1;
-    h1 = CreateIconFromResource((PBYTE)&empty_anicursor3_seq, sizeof(empty_anicursor3_seq), FALSE, 0x00030000);
-    ok(!!h1, "Failed to create cursor, error %lu.\n", GetLastError());
+    h1 = create_animated_cursor( 3 );
+    ok( !!h1, "Failed to create cursor, error %lu.\n", GetLastError() );
     if (h1)
     {
-        h2 = pGetCursorFrameInfo(h1, 0, 0, &rate, &steps);
-        ok(!!h2 && steps == 3 && rate == 0xc0de, "Got %p, %lu steps, rate %#lx.\n", h2, steps, rate);
-        ok(pGetCursorFrameInfo(h1, 0, 2, &rate, &steps) == h2, "Expected the first frame again.\n");
-        ok(steps == 3 && rate == 0xbabe, "Got %lu steps, rate %#lx.\n", steps, rate);
-        DestroyCursor(h1);
+        check_animated_cursor( h1, 3 );
+        DestroyCursor( h1 );
     }
 
     free(hotspot);

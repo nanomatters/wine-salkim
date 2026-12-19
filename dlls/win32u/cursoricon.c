@@ -37,12 +37,6 @@
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 WINE_DECLARE_DEBUG_CHANNEL(icon);
 
-struct cursoricon_step
-{
-    HICON frame;
-    UINT delay; /* in 1/60 s units */
-};
-
 struct cursoricon_object
 {
     HICON                   handle;     /* cursor full handle */
@@ -54,7 +48,7 @@ struct cursoricon_object
     BOOL                    is_shared;  /* whether this object is shared */
     BOOL                    is_icon;    /* whether icon or cursor */
     BOOL                    is_ani;     /* whether this object is a static cursor or an animated cursor */
-    BOOL                    data_shared; /* first-frame snapshot published to the server */
+    BOOL                    data_shared; /* cursor snapshot published to the server */
     union
     {
         struct cursoricon_frame  frame; /* frame-specific icon data */
@@ -62,14 +56,14 @@ struct cursoricon_object
         {
             UINT  num_frames;           /* number of frames in the icon/cursor */
             UINT  num_steps;            /* number of sequence steps in the icon/cursor */
-            struct cursoricon_step *steps;
+            struct cursor_step *steps;
         } ani;
     };
 };
 
 static struct list icon_cache = LIST_INIT( icon_cache );
 
-static void share_cursor_data( HCURSOR cursor );
+static BOOL share_cursor_data( HCURSOR cursor );
 
 static struct cursoricon_object *get_icon_ptr( HICON handle )
 {
@@ -182,7 +176,7 @@ static struct cursoricon_object *get_icon_frame_ptr( HICON handle, UINT step )
         release_user_handle_ptr( obj );
         return NULL;
     }
-    ret = get_icon_ptr( obj->ani.steps[step].frame );
+    ret = get_icon_ptr( wine_server_ptr_handle( obj->ani.steps[step].frame ) );
     release_user_handle_ptr( obj );
     return ret;
 }
@@ -211,16 +205,16 @@ static BOOL free_icon_handle( HICON handle )
         {
             for (i = 0; i < obj->ani.num_steps; i++)
             {
-                HICON hFrame = obj->ani.steps[i].frame;
+                user_handle_t frame = obj->ani.steps[i].frame;
 
-                if (hFrame)
+                if (frame)
                 {
                     UINT j;
 
-                    free_icon_handle( hFrame );
+                    free_icon_handle( wine_server_ptr_handle( frame ) );
                     for (j = 0; j < obj->ani.num_steps; j++)
                     {
-                        if (obj->ani.steps[j].frame == hFrame) obj->ani.steps[j].frame = 0;
+                        if (obj->ani.steps[j].frame == frame) obj->ani.steps[j].frame = 0;
                     }
                 }
             }
@@ -313,6 +307,7 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
         {
             struct cursoricon_desc frame_desc;
             DWORD frame_id;
+            HICON frame;
 
             /* Repeated frames may have a different duration at each step. */
             obj->ani.steps[i].delay = desc->num_steps > 1 && desc->frame_rates ? desc->frame_rates[i] : desc->delay;
@@ -326,8 +321,9 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
             }
             memset( &frame_desc, 0, sizeof(frame_desc) );
             frame_desc.frames = &desc->frames[frame_id];
-            if (!(obj->ani.steps[i].frame = alloc_cursoricon_handle( obj->is_icon )) ||
-                !NtUserSetCursorIconData( obj->ani.steps[i].frame, NULL, NULL, &frame_desc ))
+            frame = alloc_cursoricon_handle( obj->is_icon );
+            obj->ani.steps[i].frame = wine_server_user_handle( frame );
+            if (!frame || !NtUserSetCursorIconData( frame, NULL, NULL, &frame_desc ))
             {
                 release_user_handle_ptr( obj );
                 return 0;
@@ -406,30 +402,49 @@ HCURSOR WINAPI NtUserGetCursorFrameInfo( HCURSOR cursor, DWORD istep, DWORD *rat
 {
     struct cursoricon_object *obj;
     HCURSOR ret = 0;
+    unsigned int count = 0;
 
     if (!rate_jiffies || !num_steps) return 0;
-
-    if (!(obj = get_icon_ptr( cursor ))) return 0;
+    if (!(obj = get_user_handle_ptr( cursor, NTUSER_OBJ_ICON ))) return 0;
 
     TRACE( "%p => %d %p %p\n", cursor, istep, rate_jiffies, num_steps );
 
-    if (!obj->is_ani || istep < obj->ani.num_steps)
+    if (obj == OBJ_OTHER_PROCESS)
     {
-        if (!obj->is_ani || obj->ani.num_frames == 1)
+        SERVER_START_REQ( get_cursor_data )
         {
-            ret = cursor;
-            *rate_jiffies = 0;
-            *num_steps = 1;
+            req->handle = wine_server_user_handle( cursor );
+            req->step = istep;
+            if (!wine_server_call( req ))
+            {
+                ret = wine_server_ptr_handle( reply->frame );
+                *rate_jiffies = reply->delay;
+                count = reply->num_steps;
+            }
         }
-        else
+        SERVER_END_REQ;
+    }
+    else
+    {
+        if (!obj->is_ani || istep < obj->ani.num_steps)
         {
-            ret = obj->ani.steps[istep].frame;
-            *rate_jiffies = obj->ani.steps[istep].delay;
-            *num_steps = obj->ani.num_steps == 1 ? ~0u : obj->ani.num_steps;
+            if (!obj->is_ani || obj->ani.num_frames == 1)
+            {
+                ret = cursor;
+                *rate_jiffies = 0;
+            }
+            else
+            {
+                ret = wine_server_ptr_handle( obj->ani.steps[istep].frame );
+                *rate_jiffies = obj->ani.steps[istep].delay;
+                count = obj->ani.num_steps;
+            }
         }
+        release_user_handle_ptr( obj );
     }
 
-    release_user_handle_ptr( obj );
+    /* A static cursor reports one step, a one-step animation reports ~0u. */
+    if (ret) *num_steps = count == 1 ? ~0u : max( count, 1 );
     return ret;
 }
 
@@ -511,16 +526,18 @@ static BOOL get_cursor_bitmap_data( HBITMAP bitmap, struct cursor_bitmap_data *d
     return bm.bmPlanes == 1 && validate_cursor_bitmap( data );
 }
 
-static void share_cursor_data( HCURSOR cursor )
+static BOOL share_cursor_data( HCURSOR cursor )
 {
     struct cursoricon_object *obj, *frame = NULL;
     struct cursor_image_data data = {0};
     char *buffer = NULL, *ptr;
+    unsigned int i, count = 0;
+    BOOL shared;
     ULONGLONG size;
 
     /* A foreign cursor has already been published by its owner. */
     obj = get_user_handle_ptr( cursor, NTUSER_OBJ_ICON );
-    if (!obj || obj == OBJ_OTHER_PROCESS) return;
+    if (!obj || obj == OBJ_OTHER_PROCESS) return FALSE;
     if (obj->data_shared) goto done;
     if (!(frame = get_icon_frame_ptr( cursor, 0 ))) goto done;
     if (!get_cursor_bitmap_data( frame->frame.color, &data.color ) ||
@@ -548,9 +565,22 @@ static void share_cursor_data( HCURSOR cursor )
     ptr += data.module_size;
     if (data.res_size) memcpy( ptr, obj->resname, data.res_size );
 
+    /* Publish the individual images before exposing their handles. A
+     * repeated step reuses its frame's snapshot. If a frame is unavailable,
+     * the parent still provides its first image to GetIconInfo. */
+    if (obj->is_ani && obj->ani.num_frames > 1 &&
+        obj->ani.num_steps <= (INT_MAX - size) / sizeof(*obj->ani.steps))
+    {
+        for (i = 0; i < obj->ani.num_steps; i++)
+            if (!share_cursor_data( wine_server_ptr_handle( obj->ani.steps[i].frame ) )) break;
+        if (i == obj->ani.num_steps) count = i;
+    }
+
     SERVER_START_REQ( set_cursor_data )
     {
         req->handle = wine_server_user_handle( obj->handle );
+        req->num_steps = count;
+        if (count) wine_server_add_data( req, obj->ani.steps, count * sizeof(*obj->ani.steps) );
         wine_server_add_data( req, buffer, size );
         obj->data_shared = !wine_server_call( req );
     }
@@ -558,7 +588,9 @@ static void share_cursor_data( HCURSOR cursor )
 done:
     free( buffer );
     if (frame) release_user_handle_ptr( frame );
+    shared = obj->data_shared;
     release_user_handle_ptr( obj );
+    return shared;
 }
 
 static BOOL get_shared_cursor_info( HCURSOR cursor, ICONINFO *info,
@@ -573,6 +605,7 @@ static BOOL get_shared_cursor_info( HCURSOR cursor, ICONINFO *info,
     SERVER_START_REQ( get_cursor_data )
     {
         req->handle = wine_server_user_handle( cursor );
+        req->step = 0;
         if (!wine_server_call( req )) size = reply->total;
     }
     SERVER_END_REQ;
@@ -580,6 +613,7 @@ static BOOL get_shared_cursor_info( HCURSOR cursor, ICONINFO *info,
     SERVER_START_REQ( get_cursor_data )
     {
         req->handle = wine_server_user_handle( cursor );
+        req->step = 0;
         wine_server_set_reply( req, data, size );
         if (!wine_server_call( req )) received = wine_server_reply_size( reply );
     }

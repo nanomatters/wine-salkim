@@ -39,7 +39,8 @@ static int nb_handles;
 struct cursor_data
 {
     data_size_t size;
-    char data[];
+    unsigned int num_steps;
+    struct cursor_step steps[];
 };
 
 static void *get_server_object( const user_entry_t *entry )
@@ -252,7 +253,9 @@ DECL_HANDLER(set_cursor_data)
 {
     const user_entry_t *entry = handle_to_entry( req->handle );
     struct cursor_data *data;
+    const struct cursor_step *steps = get_req_data();
     data_size_t size = get_req_data_size();
+    unsigned int i;
 
     if (!entry || entry->type != NTUSER_OBJ_ICON)
     {
@@ -265,14 +268,27 @@ DECL_HANDLER(set_cursor_data)
         return;
     }
     if (get_server_object( entry ) != (void *)-1) return;
-    if (!size || size > ~(data_size_t)0 - sizeof(*data))
+    if (!size || size > ~(data_size_t)0 - sizeof(*data) ||
+        req->num_steps > (size - 1) / sizeof(*steps))
     {
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
+    for (i = 0; i < req->num_steps; i++)
+    {
+        const user_entry_t *frame = handle_to_entry( steps[i].frame );
+
+        if (!frame || frame->type != NTUSER_OBJ_ICON || frame->pid != entry->pid ||
+            get_server_object( frame ) == (void *)-1)
+        {
+            set_error( STATUS_INVALID_HANDLE );
+            return;
+        }
+    }
     if (!(data = mem_alloc( sizeof(*data) + size ))) return;
-    data->size = size;
-    memcpy( data->data, get_req_data(), size );
+    data->num_steps = req->num_steps;
+    data->size = size - req->num_steps * sizeof(*steps);
+    memcpy( data->steps, get_req_data(), size );
     set_server_object( entry, data );
 }
 
@@ -285,6 +301,22 @@ DECL_HANDLER(get_cursor_data)
         set_error( STATUS_INVALID_HANDLE );
         return;
     }
+    if (data->num_steps)
+    {
+        if (req->step >= data->num_steps)
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        reply->frame = data->steps[req->step].frame;
+        reply->delay = data->steps[req->step].delay;
+    }
+    else
+    {
+        reply->frame = req->handle;
+        reply->delay = 0;
+    }
+    reply->num_steps = data->num_steps;
     reply->total = data->size;
-    set_reply_data( data->data, min( data->size, get_reply_max_size() ));
+    set_reply_data( data->steps + data->num_steps, min( data->size, get_reply_max_size() ));
 }

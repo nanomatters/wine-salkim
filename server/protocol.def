@@ -1000,6 +1000,12 @@ struct rawinput_device
     user_handle_t  target;
 };
 
+struct cursor_step
+{
+    user_handle_t frame;
+    unsigned int  delay;         /* duration in 1/60 s units */
+};
+
 struct cursor_pos
 {
     int x;
@@ -4590,13 +4596,18 @@ enum fsync_type
 /* Share the image of a cursor selected by another process */
 @REQ(set_cursor_data)
     user_handle_t handle;        /* cursor owned by the calling process */
-    VARARG(data,bytes);           /* immutable cursor image and resource information */
+    unsigned int num_steps;      /* zero for a static cursor */
+    VARARG(data,bytes);           /* cursor steps followed by image and resource information */
 @END
 
 @REQ(get_cursor_data)
     user_handle_t handle;
+    unsigned int step;
 @REPLY
-    data_size_t total;
+    data_size_t total;           /* size of the image and resource information */
+    unsigned int num_steps;
+    user_handle_t frame;
+    unsigned int delay;
     VARARG(data,bytes);
 @END
 

@@ -3696,17 +3696,22 @@ static void dump_set_window_cloaked_request( const struct set_window_cloaked_req
 static void dump_set_cursor_data_request( const struct set_cursor_data_request *req )
 {
     fprintf( stderr, " handle=%08x", req->handle );
+    fprintf( stderr, ", num_steps=%08x", req->num_steps );
     dump_varargs_bytes( ", data=", cur_size );
 }
 
 static void dump_get_cursor_data_request( const struct get_cursor_data_request *req )
 {
     fprintf( stderr, " handle=%08x", req->handle );
+    fprintf( stderr, ", step=%08x", req->step );
 }
 
 static void dump_get_cursor_data_reply( const struct get_cursor_data_reply *req )
 {
     fprintf( stderr, " total=%u", req->total );
+    fprintf( stderr, ", num_steps=%08x", req->num_steps );
+    fprintf( stderr, ", frame=%08x", req->frame );
+    fprintf( stderr, ", delay=%08x", req->delay );
     dump_varargs_bytes( ", data=", cur_size );
 }
 
