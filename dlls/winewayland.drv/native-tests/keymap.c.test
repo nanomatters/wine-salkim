@@ -1,0 +1,83 @@
+/* Exercise the complete XKB layout conversion, including a real compose table. */
+#include "config.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <uchar.h>
+#include "wine/debug.h"
+#undef ERR
+#define ERR(...) assert(0)
+#include "../wayland_keyboard.c"
+
+/* Use the test locale for the Unix string conversion normally provided by ntdll. */
+DWORD ntdll_umbstowcs(const char *src, DWORD len, WCHAR *dst, DWORD size)
+{
+    mbstate_t state = {0};
+    DWORD count = 0;
+    while (len && count < size)
+    {
+        size_t n = mbrtoc16(dst + count, src, len, &state);
+        assert(n != (size_t)-1 && n != (size_t)-2);
+        count++;
+        if (n == (size_t)-3) continue;
+        if (!n) n = 1;
+        src += n;
+        len -= n;
+    }
+    return count;
+}
+
+#ifdef HAVE_XKBCOMMON_XKBCOMMON_COMPOSE_H
+static void check_accent(const KBDTABLES *tables, WCHAR accent, const WCHAR *name, WCHAR key, WCHAR result)
+{
+    WCHAR **names = tables->pKeyNamesDead;
+    const WCHAR *label;
+    const DEADKEY *entry = tables->pDeadKey;
+
+    while (*names && **names != accent) names += 2;
+    assert(*names && names[1]);
+    label = names[1];
+    while (*name && *name == *label) { name++; label++; }
+    assert(!*name && !*label);
+    while (entry->dwBoth && entry->dwBoth != MAKELONG(key, accent)) entry++;
+    assert(entry->dwBoth && entry->wchComposed == result);
+}
+#endif
+
+int main(void)
+{
+#ifdef HAVE_XKBCOMMON_XKBCOMMON_COMPOSE_H
+    const struct xkb_rule_names rules = {.layout = "de"};
+    struct xkb_compose_table *compose;
+    struct xkb_keymap *keymap;
+    struct xkb_context *ctx;
+    struct layout *layout;
+    xkb_keysym_t sym;
+
+    assert(setlocale(LC_CTYPE, "C.UTF-8"));
+    assert((ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS)));
+    assert((keymap = xkb_keymap_new_from_names(ctx, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS)));
+    assert((compose = xkb_compose_table_new_from_locale(ctx, "C.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS)));
+    add_xkb_layout("de", keymap, compose, 0, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN));
+    assert(!list_empty(&xkb_layouts));
+    layout = LIST_ENTRY(list_head(&xkb_layouts), struct layout, entry);
+    assert(layout->vsc2vk[0x15] == 'Z' && layout->vsc2vk[0x2c] == 'Y');
+    for (sym = XKB_KEY_dead_grave; sym <= XKB_KEY_dead_currency; ++sym)
+    {
+        WCHAR **pair = layout->tables.pKeyNamesDead + 2 * (sym - XKB_KEY_dead_grave);
+        assert(pair[0] && pair[1] && *pair[1]);
+        assert(*pair[0] == get_xkb_dead_key_char(sym));
+    }
+    check_accent(&layout->tables, 0x0301, u"Acute Accent", 'e', 0x00e9);
+    check_accent(&layout->tables, 0x0302, u"Circumflex", 'a', 0x00e2);
+    list_remove(&layout->entry);
+    xkb_layout_release(layout);
+    xkb_compose_table_unref(compose);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(ctx);
+    puts("keymap: German layout, dead key names and composition passed");
+#else
+    puts("keymap: XKB compose support unavailable, skipped");
+#endif
+    return 0;
+}

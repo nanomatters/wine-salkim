@@ -77,6 +77,8 @@ make -C dlls/winewayland.drv/native-tests callback-check shape-check \
 
 The callback probes drive pointer frames, independent relative motion, touch
 contacts, seat removal and clipboard MIME selection through the driver code.
+The keymap probe uses libxkbcommon and a German layout to check dead key
+names and accent composition with the C.UTF-8 compose table.
 The shape probe compares every mask byte and clipped edges with a pixel loop.
 For GCC AddressSanitizer, add `--param=asan-globals=0` to `CFLAGS` to keep
 unused listener tables from pulling unrelated Wine entry points into the probes.

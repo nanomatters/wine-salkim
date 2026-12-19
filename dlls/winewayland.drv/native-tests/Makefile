@@ -77,7 +77,8 @@ timing-check:
 	    --cflags '$(CFLAGS)'
 
 # Exercise the driver's actual Wayland callbacks with generated protocol headers.
-callback_tests := touch pointer seat clipboard
+callback_tests := touch pointer seat clipboard keymap
+keymap-check: LDLIBS += -lxkbcommon
 .PHONY: callback-check shape-check $(addsuffix -check,$(callback_tests))
 callback-check: $(addsuffix -check,$(callback_tests))
 shape-check $(addsuffix -check,$(callback_tests)): %-check:
@@ -86,5 +87,5 @@ shape-check $(addsuffix -check,$(callback_tests)): %-check:
 	    -DWINE_NO_TRACE_MSGS -Wno-unused-but-set-variable -Wno-unused-const-variable \
 	    -ffunction-sections -fdata-sections -I$(WINE_OBJDIR)/include -I$(WINE_SRCDIR)/include \
 	    -I$(WINE_OBJDIR)/dlls/winewayland.drv $(shell pkg-config --cflags libdrm wayland-client) \
-	    -x c $*.c.test -x none $(LDFLAGS) -Wl,--gc-sections -lwayland-client -lm -o $(BUILD_DIR)/$*
+	    -x c $*.c.test -x none $(LDFLAGS) -Wl,--gc-sections -lwayland-client -lm $(LDLIBS) -o $(BUILD_DIR)/$*
 	$(BUILD_DIR)/$*

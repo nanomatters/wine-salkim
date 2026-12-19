@@ -52,9 +52,6 @@ struct layout
     WORD layout_id;
 
     KBDTABLES tables;
-    DEADKEY *deadkeys;
-    WCHAR **deadkey_names;
-
     USHORT vsc2vk[0x100];
     VSC_VK vsc2vk_e0[0x100];
     VSC_VK vsc2vk_e1[0x100];
@@ -265,46 +262,58 @@ static WORD key2scan(UINT key)
     return 0x200 | (key & 0x7f);
 }
 
+/* win32u looks up the dead mark itself, independently of the character
+ * that follows it. XKB assigns this block of dead keys consecutive symbols. */
+#define DEAD_KEY(sym, mark, name) [2 * (XKB_KEY_dead_##sym - XKB_KEY_dead_grave)] = mark, name
+static WCHAR *dead_key_names[] =
+{
+    DEAD_KEY(grave, u"\u0300", u"Grave Accent"),
+    DEAD_KEY(acute, u"\u0301", u"Acute Accent"),
+    DEAD_KEY(circumflex, u"\u0302", u"Circumflex"),
+    DEAD_KEY(tilde, u"\u0303", u"Tilde"),
+    DEAD_KEY(macron, u"\u0304", u"Macron"),
+    DEAD_KEY(breve, u"\u0306", u"Breve"),
+    DEAD_KEY(abovedot, u"\u0307", u"Dot Above"),
+    DEAD_KEY(diaeresis, u"\u0308", u"Diaeresis"),
+    DEAD_KEY(abovering, u"\u030a", u"Ring Above"),
+    DEAD_KEY(doubleacute, u"\u030b", u"Double Acute Accent"),
+    DEAD_KEY(caron, u"\u030c", u"Caron"),
+    DEAD_KEY(cedilla, u"\u0327", u"Cedilla"),
+    DEAD_KEY(ogonek, u"\u0328", u"Ogonek"),
+    DEAD_KEY(iota, u"\u0345", u"Iota Subscript"),
+    DEAD_KEY(voiced_sound, u"\u309b", u"Voiced Sound Mark"),
+    DEAD_KEY(semivoiced_sound, u"\u309c", u"Semi-Voiced Sound Mark"),
+    DEAD_KEY(belowdot, u"\u0323", u"Dot Below"),
+    DEAD_KEY(hook, u"\u0309", u"Hook Above"),
+    DEAD_KEY(horn, u"\u031b", u"Horn"),
+    DEAD_KEY(stroke, u"\u0335", u"Stroke"),
+    DEAD_KEY(abovecomma, u"\u0313", u"Comma Above"),
+    DEAD_KEY(abovereversedcomma, u"\u0314", u"Reversed Comma Above"),
+    DEAD_KEY(doublegrave, u"\u030f", u"Double Grave Accent"),
+    DEAD_KEY(belowring, u"\u0325", u"Ring Below"),
+    DEAD_KEY(belowmacron, u"\u0331", u"Macron Below"),
+    DEAD_KEY(belowcircumflex, u"\u032d", u"Circumflex Below"),
+    DEAD_KEY(belowtilde, u"\u0330", u"Tilde Below"),
+    DEAD_KEY(belowbreve, u"\u032e", u"Breve Below"),
+    DEAD_KEY(belowdiaeresis, u"\u0324", u"Diaeresis Below"),
+    DEAD_KEY(invertedbreve, u"\u0311", u"Inverted Breve"),
+    DEAD_KEY(belowcomma, u"\u0326", u"Comma Below"),
+    DEAD_KEY(currency, u"\u00a4", u"Currency"),
+    NULL, NULL
+};
+#undef DEAD_KEY
+
 static WCHAR get_xkb_dead_key_char(xkb_keysym_t keysym)
 {
     WCHAR wch;
 
     if ((wch = xkb_keysym_to_utf32(keysym))) return wch;
 
+    if (keysym >= XKB_KEY_dead_grave && keysym <= XKB_KEY_dead_currency)
+        return *dead_key_names[2 * (keysym - XKB_KEY_dead_grave)];
+
     switch (keysym)
     {
-        case XKB_KEY_dead_tilde: return 0x0303;
-        case XKB_KEY_dead_grave: return 0x0300;
-        case XKB_KEY_dead_acute: return 0x0301;
-        case XKB_KEY_dead_circumflex: return 0x0302;
-        case XKB_KEY_dead_macron: return 0x0304;
-        case XKB_KEY_dead_breve: return 0x0306;
-        case XKB_KEY_dead_abovedot: return 0x0307;
-        case XKB_KEY_dead_diaeresis: return 0x0308;
-        case XKB_KEY_dead_abovering: return 0x030a;
-        case XKB_KEY_dead_doubleacute: return 0x030b;
-        case XKB_KEY_dead_caron: return 0x030c;
-        case XKB_KEY_dead_cedilla: return 0x0327;
-        case XKB_KEY_dead_ogonek: return 0x0328;
-        case XKB_KEY_dead_iota: return 0x0345;
-        case XKB_KEY_dead_voiced_sound: return 0x309b;
-        case XKB_KEY_dead_semivoiced_sound: return 0x309c;
-        case XKB_KEY_dead_belowdot: return 0x0323;
-        case XKB_KEY_dead_hook: return 0x0309;
-        case XKB_KEY_dead_horn: return 0x031b;
-        case XKB_KEY_dead_stroke: return 0x0335;
-        case XKB_KEY_dead_abovecomma: return 0x0313;
-        case XKB_KEY_dead_abovereversedcomma: return 0x0314;
-        case XKB_KEY_dead_doublegrave: return 0x030f;
-        case XKB_KEY_dead_belowring: return 0x0325;
-        case XKB_KEY_dead_belowmacron: return 0x0331;
-        case XKB_KEY_dead_belowcircumflex: return 0x032d;
-        case XKB_KEY_dead_belowtilde: return 0x0330;
-        case XKB_KEY_dead_belowbreve: return 0x032e;
-        case XKB_KEY_dead_belowdiaeresis: return 0x0324;
-        case XKB_KEY_dead_invertedbreve: return 0x0311;
-        case XKB_KEY_dead_belowcomma: return 0x0326;
-        case XKB_KEY_dead_currency: return 0x00a4;
         case XKB_KEY_dead_a: return 'a';
         case XKB_KEY_dead_A: return 'A';
         case XKB_KEY_dead_e: return 'e';
@@ -446,7 +455,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
 {
     static WORD next_layout_id = 1;
 
-    unsigned int mod, keyc, len, names_len, min_keycode, max_keycode, deadkeys_len, deadkey_names_len;
+    unsigned int mod, keyc, min_keycode, max_keycode;
     struct xkb_state *xkb_state = xkb_state_new(xkb_keymap);
     xkb_mod_mask_t shift_mask, control_mask, altgr_mask, capslock_mask, numlock_mask;
     VSC_VK *vsc2vk_e0_entry, *vsc2vk_e1_entry;
@@ -454,7 +463,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     struct layout *layout;
     const USHORT *scan2vk;
     WORD index = 0;
-    char *ptr;
+    size_t deadkey_count = 1; /* terminator */
 
     min_keycode = xkb_keymap_min_keycode(xkb_keymap);
     max_keycode = xkb_keymap_max_keycode(xkb_keymap);
@@ -463,11 +472,6 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
 
     LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
         if (layout->lang == lang) index++;
-
-    names_len = 0;
-    /* both tables are zero-terminated */
-    deadkeys_len = sizeof(DEADKEY);
-    deadkey_names_len = 2 * sizeof(WCHAR*);
 
 #ifdef HAVE_XKBCOMMON_XKBCOMMON_COMPOSE_H
     if (xkb_compose)
@@ -479,33 +483,22 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
             size_t sequence_len;
 
             xkb_compose_table_entry_sequence(compose_entry, &sequence_len);
-            if (sequence_len != 2) continue;
-
-            names_len += strlen(xkb_compose_table_entry_utf8(compose_entry)) + 1;
-            names_len += xkb_keysym_get_name(xkb_compose_table_entry_keysym(compose_entry), NULL, 0) + 1;
-
-            deadkey_names_len += 2 * sizeof(WCHAR*);
-            deadkeys_len += sizeof(DEADKEY);
+            if (sequence_len == 2) deadkey_count++;
         }
         xkb_compose_table_iterator_free(compose_iter);
     }
 #endif /* HAVE_XKBCOMMON_XKBCOMMON_COMPOSE_H */
 
-    names_len *= sizeof(WCHAR);
-    len = strlen(xkb_layout) + 1;
-    if (!(layout = calloc(1, sizeof(*layout) + deadkeys_len + deadkey_names_len + names_len + len)))
+    if (!(layout = calloc(1, sizeof(*layout) + deadkey_count * sizeof(DEADKEY) + strlen(xkb_layout) + 1)))
     {
         ERR("Failed to allocate memory for Xkb layout entry\n");
+        xkb_state_unref(xkb_state);
         return;
     }
     layout->ref = 1;
-
-    ptr = (char *)(layout + 1);
-    layout->deadkey_names = (void *)ptr;
-    ptr += deadkey_names_len;
-    layout->deadkeys = (void *)ptr;
-    ptr += deadkeys_len;
-    layout->xkb_layout = strcpy(ptr + names_len, xkb_layout);
+    layout->tables.pDeadKey = (DEADKEY *)(layout + 1);
+    layout->tables.pKeyNamesDead = dead_key_names;
+    layout->xkb_layout = strcpy((char *)(layout->tables.pDeadKey + deadkey_count), xkb_layout);
 
     layout->xkb_group = xkb_group;
     layout->lang = lang;
@@ -530,8 +523,6 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     layout->tables.pVSCtoVK_E1 = layout->vsc2vk_e1;
     layout->tables.pCharModifiers = &layout->modifiers;
     layout->tables.pVkToWcharTable = layout->vk_to_wchar_table;
-    layout->tables.pDeadKey = layout->deadkeys;
-    layout->tables.pKeyNamesDead = layout->deadkey_names;
     layout->tables.fLocaleFlags = MAKELONG(KLLF_ALTGR, KBD_VERSION);
 
     layout->vk_to_wchar_table[0].pVkToWchars = (VK_TO_WCHARS1 *)layout->vk_to_wchars8;
@@ -687,9 +678,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
 #ifdef HAVE_XKBCOMMON_XKBCOMMON_COMPOSE_H
     if (xkb_compose)
     {
-        DEADKEY *deadkey = layout->deadkeys;
-        WCHAR **deadkey_name = layout->deadkey_names;
-        WCHAR *names_str = (void *)ptr;
+        DEADKEY *deadkey = layout->tables.pDeadKey;
         struct xkb_compose_table_iterator *compose_iter = xkb_compose_table_iterator_new(xkb_compose);
         struct xkb_compose_table_entry *compose_entry;
         while ((compose_entry = xkb_compose_table_iterator_next(compose_iter)))
@@ -697,26 +686,16 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
             const xkb_keysym_t *sequence;
             size_t sequence_len;
             const char *str;
-            char name[256];
+            WCHAR composed[2] = {0};
 
             sequence = xkb_compose_table_entry_sequence(compose_entry, &sequence_len);
             if (sequence_len != 2) continue;
 
             str = xkb_compose_table_entry_utf8(compose_entry);
-            len = strlen(str);
-
-            deadkey_name[0] = names_str;
-            names_str += ntdll_umbstowcs(str, len + 1, deadkey_name[0], len + 1);
-            deadkey->wchComposed = *deadkey_name[0];
+            ntdll_umbstowcs(str, strlen(str), composed, ARRAY_SIZE(composed));
+            deadkey->wchComposed = composed[0];
             deadkey->dwBoth = MAKELONG(xkb_keysym_to_utf32(sequence[1]), get_xkb_dead_key_char(sequence[0]));
-
-            deadkey_name[1] = names_str;
-            len = xkb_keysym_get_name(xkb_compose_table_entry_keysym(compose_entry), name, sizeof(name));
-            names_str += ntdll_umbstowcs(name, len + 1, deadkey_name[1], len + 1);
-
-            TRACE("deadkey %s (%s) -> %s\n", debugstr_wn((WCHAR *)&deadkey->dwBoth, 2), debugstr_w(deadkey_name[0]), debugstr_w(deadkey_name[1]));
-
-            deadkey_name += 2;
+            TRACE("deadkey %s -> %s\n", debugstr_wn((WCHAR *)&deadkey->dwBoth, 2), debugstr_wn(composed, 1));
             deadkey++;
         }
         xkb_compose_table_iterator_free(compose_iter);
