@@ -219,6 +219,7 @@ static void *import_data(void *data, size_t size, size_t *ret_size)
 static struct data_device_format supported_formats[] =
 {
     {"text/plain;charset=utf-8", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
+    {"text/plain", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
     {"text/rtf", 0, rich_text_formatW, export_data, import_data},
     {"image/tiff", CF_TIFF, NULL, export_data, import_data},
     {"image/png", 0, pngW, export_data, import_data},
