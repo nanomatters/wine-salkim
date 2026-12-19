@@ -24,6 +24,7 @@
 
 #include "config.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -82,33 +83,18 @@ static const WCHAR jfifW[] = {'J','F','I','F',0};
 static const WCHAR gifW[] = {'G','I','F',0};
 static const WCHAR image_svg_xmlW[] = {'i','m','a','g','e','/','s','v','g','+','x','m','l',0};
 
-/* Normalize the MIME type string by skipping inconsequential characters,
- * such as spaces and double quotes, and convert to lower case. */
-static const char *normalize_mime_type(const char *mime_type)
+/* Ignore case, spaces and quotes only when comparing with our canonical
+ * names. The source may require its original spelling in receive(). */
+static BOOL mime_type_matches(const char *offered, const char *canonical)
 {
-    char *new_mime_type;
-    const char *cur_read;
-    char *cur_write;
-    size_t new_mime_len = 0;
-
-    for (cur_read = mime_type; *cur_read != '\0'; ++cur_read)
+    while (*offered)
     {
-        if (*cur_read != ' ' && *cur_read != '"')
-            new_mime_len++;
+        unsigned char c = *offered++;
+
+        if (c == ' ' || c == '\t' || c == '"') continue;
+        if (tolower(c) != *canonical++) return FALSE;
     }
-
-    new_mime_type = malloc(new_mime_len + 1);
-    if (!new_mime_type) return NULL;
-
-    for (cur_read = mime_type, cur_write = new_mime_type; *cur_read != '\0'; ++cur_read)
-    {
-        if (*cur_read != ' ' && *cur_read != '"')
-            *cur_write++ = tolower(*cur_read);
-    }
-
-    *cur_write = '\0';
-
-    return new_mime_type;
+    return !*canonical;
 }
 
 static void write_all(int fd, const void *buf, size_t count)
@@ -245,28 +231,29 @@ static struct data_device_format supported_formats[] =
     {NULL, 0, NULL},
 };
 
-static BOOL string_array_contains(struct wl_array *array, const char *str)
+static const char *find_mime_type(struct wl_array *types, const char *canonical)
 {
     char **p;
 
-    wl_array_for_each(p, array)
-        if (!strcmp(*p, str)) return TRUE;
+    wl_array_for_each(p, types)
+        if (mime_type_matches(*p, canonical)) return *p;
 
-    return FALSE;
+    return NULL;
 }
 
-static struct data_device_format *data_device_format_for_clipboard_format(UINT clipboard_format,
-                                                                          struct wl_array *types)
+static struct data_device_format *data_device_format_for_clipboard_format(
+        UINT clipboard_format, struct wl_array *types, const char **mime_type)
 {
     struct data_device_format *format;
 
     for (format = supported_formats; format->mime_type; ++format)
     {
-        if (format->clipboard_format == clipboard_format &&
-            (!types || string_array_contains(types, format->mime_type)))
-        {
-            return format;
-        }
+        const char *name = format->mime_type;
+
+        if (format->clipboard_format != clipboard_format) continue;
+        if (types && !(name = find_mime_type(types, name))) continue;
+        if (mime_type) *mime_type = name;
+        return format;
     }
 
     return NULL;
@@ -278,7 +265,7 @@ static struct data_device_format *data_device_format_for_mime_type(const char *m
 
     for (format = supported_formats; format->mime_type; ++format)
     {
-        if (!strcmp(mime, format->mime_type)) return format;
+        if (mime_type_matches(mime, format->mime_type)) return format;
     }
 
     return NULL;
@@ -452,16 +439,13 @@ static void data_control_source_send(void *data,
                                      const char *mime_type, int32_t fd)
 {
     struct data_device_format *format;
-    const char *normalized;
 
-    if ((normalized = normalize_mime_type(mime_type)) &&
-        (format = data_device_format_for_mime_type(normalized)))
+    if ((format = data_device_format_for_mime_type(mime_type)))
     {
         /* Clipboard rendering can call back into PE code. */
         queue_clipboard_event(WM_WAYLAND_CLIPBOARD_EXPORT, NULL, format, fd);
     }
     else close(fd);
-    free((char *)normalized);
 }
 
 static void data_control_source_cancelled(void *data,
@@ -517,15 +501,13 @@ static void data_control_offer_offer(void *data,
                                      const char *type)
 {
     struct wayland_data_offer *data_offer = data;
-    const char *normalized;
-    const char **p;
+    char *copy, **p;
 
-    if ((normalized = normalize_mime_type(type)) &&
-        (p = wl_array_add(&data_offer->types, sizeof *p)))
-    {
-        *p = normalized;
-    }
-    else free((char *)normalized);
+    if (!mime_type_matches(type, WINEWAYLAND_TAG_MIME_TYPE) && !data_device_format_for_mime_type(type))
+        return;
+    if (!(copy = strdup(type))) return;
+    if ((p = wl_array_add(&data_offer->types, sizeof(*p)))) *p = copy;
+    else free(copy);
 }
 
 static const struct zwlr_data_control_offer_v1_listener data_control_offer_listener =
@@ -720,15 +702,12 @@ static void apply_selection(struct wayland_data_device *data_device,
     /* If this offer contains the special winewayland tag mime-type, it was sent
      * by a winewayland process to notify external wayland clients about a Wine
      * clipboard update. */
-    wl_array_for_each(p, &data_offer->types)
+    if (find_mime_type(&data_offer->types, WINEWAYLAND_TAG_MIME_TYPE))
     {
-        if (!strcmp(*p, WINEWAYLAND_TAG_MIME_TYPE))
-        {
-            TRACE("offer sent by winewayland, ignoring\n");
-            wayland_data_offer_destroy(data_offer);
-            data_offer = NULL;
-            goto done;
-        }
+        TRACE("offer sent by winewayland, ignoring\n");
+        wayland_data_offer_destroy(data_offer);
+        data_offer = NULL;
+        goto done;
     }
 
     if (!NtUserOpenClipboard(clipboard_hwnd, 0))
@@ -1063,7 +1042,7 @@ static void clipboard_update(void)
     for (i = 0; i < formats_size; ++i)
     {
         struct data_device_format *format =
-            data_device_format_for_clipboard_format(formats[i], NULL);
+            data_device_format_for_clipboard_format(formats[i], NULL, NULL);
         if (format)
         {
             TRACE("offering mime=%s for format=%u\n", format->mime_type, formats[i]);
@@ -1128,6 +1107,7 @@ static void render_format(UINT clipboard_format)
     struct wayland_data_device *data_device = &process_wayland.data_device;
     struct wayland_data_offer *data_offer = NULL;
     struct data_device_format *format;
+    const char *mime_type;
     int import_fd = -1;
 
     TRACE("clipboard_format=%u\n", clipboard_format);
@@ -1154,9 +1134,9 @@ static void render_format(UINT clipboard_format)
 
     if (data_offer &&
         (format = data_device_format_for_clipboard_format(clipboard_format,
-                                                          &data_offer->types)))
+                                                          &data_offer->types, &mime_type)))
     {
-        import_fd = wayland_data_offer_get_import_fd(data_offer, format->mime_type);
+        import_fd = wayland_data_offer_get_import_fd(data_offer, mime_type);
     }
     pthread_mutex_unlock(&data_device->mutex);
 

@@ -53,10 +53,6 @@ static void *test_calloc(size_t count, size_t size)
 }
 #define calloc test_calloc
 
-static const char *normalize_mime_type(const char *mime)
-{
-    return strdup(!strcmp(mime, "text/plain") ? "text/plain;charset=utf-8" : mime);
-}
 static struct data_device_format *data_device_format_for_mime_type(const char *mime)
 {
     return !strcmp(mime, supported_formats[0].mime_type) ? &supported_formats[0] : NULL;
@@ -137,7 +133,7 @@ int main(void)
     WPARAM stale, first;
 
     reset();
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     assert(posts == 1 && !closed && last_message == WM_WAYLAND_CLIPBOARD_EXPORT);
     assert(last_wp && !last_lp && !exported);
     assert(wayland_clipboard_dispatch_timeout() == 1000);
@@ -149,12 +145,12 @@ int main(void)
 
     reset();
     post_fails = 1;
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     assert(posts == 1 && closed == 1 && !clipboard_events);
 
     reset();
     clipboard_hwnd = NULL;
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     assert(!posts && closed == 1 && !clipboard_events);
 
     reset();
@@ -162,12 +158,12 @@ int main(void)
     assert(!posts && closed == 1 && !clipboard_events);
 
     reset();
-    data_source_send(NULL, NULL, "text/plain", 37);
+    data_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     deliver();
     assert(posts == 1 && exported == 1 && closed == 1);
 
     reset();
-    ext_data_control_source_send(NULL, NULL, "text/plain", 37);
+    ext_data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     deliver();
     assert(posts == 1 && exported == 1 && closed == 1);
 
@@ -196,7 +192,7 @@ int main(void)
     assert(!posts && destroyed == 1 && !clipboard_events);
 
     reset();
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     process_clipboard_event((HWND)0x5678, last_message, last_wp, 0);
     process_clipboard_event(clipboard_hwnd, last_message, last_wp, 37);
     process_clipboard_event(clipboard_hwnd, last_message, last_wp + 1, 0);
@@ -216,7 +212,7 @@ int main(void)
     reset();
     handle_selection(&process_wayland.data_device, &offer);
     first = last_wp;
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     deliver(); /* Even a valid later token cannot reorder the pending work. */
     assert(!exported && !closed && !applied);
     process_clipboard_event(clipboard_hwnd, WM_WAYLAND_CLIPBOARD_SELECTION, first, 0);
@@ -226,12 +222,12 @@ int main(void)
     reset();
     allocation_fails = 1;
     handle_selection(&process_wayland.data_device, &offer);
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     assert(!posts && destroyed == 1 && closed == 1 && !clipboard_events);
 
     reset();
     handle_selection(&process_wayland.data_device, &offer);
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     wayland_clipboard_destroy_window((HWND)0x5678);
     assert(clipboard_events && !closed && !destroyed);
     stale = last_wp;
@@ -244,7 +240,7 @@ int main(void)
 
     reset();
     /* Recreating the same HWND must not make an old token valid again. */
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     process_clipboard_event(clipboard_hwnd, last_message, stale, 0);
     assert(!exported && !closed);
     deliver();
@@ -254,7 +250,7 @@ int main(void)
     wayland_clipboard_cleanup_thread();
     assert(!waits); /* No polling when there are no pending resources. */
     handle_selection(&process_wayland.data_device, &offer);
-    data_control_source_send(NULL, NULL, "text/plain", 37);
+    data_control_source_send(NULL, NULL, "text/plain;charset=utf-8", 37);
     wayland_clipboard_cleanup_thread();
     assert(waits == 1 && !closed && clipboard_events);
     /* Model a successful post discarded when its target thread dies. */

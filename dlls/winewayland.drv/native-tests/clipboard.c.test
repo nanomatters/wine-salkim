@@ -1,0 +1,68 @@
+/* A Wayland source may require a byte-for-byte match for an offered type. */
+#include "config.h"
+#include "../waylanddrv.h"
+#include <assert.h>
+#include <unistd.h>
+
+static int backend;
+static const char text[] = "Text/Plain; charset=\"UTF-8\"";
+static void receive(int protocol, const char *mime, int fd)
+{
+    assert(backend == protocol && !strcmp(mime, text));
+    assert(write(fd, "ok", 2) == 2);
+}
+
+#define wl_data_offer_receive(o, mime, fd) receive(0, mime, fd)
+#define ext_data_control_offer_v1_receive(o, mime, fd) receive(1, mime, fd)
+#define zwlr_data_control_offer_v1_receive(o, mime, fd) receive(2, mime, fd)
+#define wl_data_offer_destroy(o) ((void)0)
+#define ext_data_control_offer_v1_destroy(o) ((void)0)
+#define zwlr_data_control_offer_v1_destroy(o) ((void)0)
+#define wl_display_flush(display) ((void)0)
+#include "../wayland_data_device.c"
+
+struct wayland process_wayland;
+int __wine_dbg_header(enum __wine_debug_class cls, struct __wine_debug_channel *channel,
+                      const char *function) { return -1; }
+int __wine_dbg_output(const char *str) { return 0; }
+NTSTATUS WINAPI RtlUnicodeToUTF8N(char *s, DWORD n, DWORD *size, const WCHAR *w, DWORD count) { abort(); }
+NTSTATUS WINAPI RtlUTF8ToUnicodeN(WCHAR *w, DWORD n, DWORD *size, const char *s, DWORD count) { abort(); }
+
+int main(void)
+{
+    struct wayland_data_offer *offer;
+    struct data_device_format *format;
+    const char *mime;
+    char name[sizeof(text)], buf[3];
+    int fd;
+
+    for (backend = 0; backend < 3; backend++)
+    {
+        process_wayland.ext_data_control_manager_v1 = backend == 1 ? (void *)1 : NULL;
+        process_wayland.zwlr_data_control_manager_v1 = backend == 2 ? (void *)2 : NULL;
+        offer = calloc(1, sizeof(*offer));
+        assert(offer);
+        wl_array_init(&offer->types);
+        data_offer_offer(offer, NULL, "text/plain;charset=iso-8859-1");
+        assert(!data_device_format_for_clipboard_format(CF_UNICODETEXT, &offer->types, &mime));
+        strcpy(name, text);
+        if (!backend) data_offer_offer(offer, NULL, name);
+        else if (backend == 1) ext_data_control_offer_offer(offer, NULL, name);
+        else data_control_offer_offer(offer, NULL, name);
+        name[0] = 0;
+        format = data_device_format_for_clipboard_format(CF_UNICODETEXT, &offer->types, &mime);
+        assert(format && !strcmp(format->mime_type, "text/plain;charset=utf-8"));
+        fd = wayland_data_offer_get_import_fd(offer, mime);
+        assert(fd >= 0 && read(fd, buf, sizeof(buf)) == 2 && !memcmp(buf, "ok", 2));
+        close(fd);
+
+        data_offer_offer(offer, NULL, "audio/x-wav");
+        data_offer_offer(offer, NULL, "Audio/WAV");
+        assert(data_device_format_for_clipboard_format(CF_WAVE, &offer->types, &mime));
+        assert(!strcmp(mime, "Audio/WAV"));
+        data_offer_offer(offer, NULL, WINEWAYLAND_TAG_MIME_TYPE);
+        assert(find_mime_type(&offer->types, WINEWAYLAND_TAG_MIME_TYPE));
+        wayland_data_offer_destroy(offer);
+    }
+    return 0;
+}
