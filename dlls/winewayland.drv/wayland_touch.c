@@ -53,6 +53,25 @@ static LPARAM map_point_vscreen(double x, double y)
                       normalize_coordinate(y, rect.top, rect.bottom));
 }
 
+/* Wayland contact IDs are signed 32-bit values. Wine uses 0 for an empty
+ * touch slot and 1 for the mouse. Start from the down serial so a recycled
+ * contact ID need not immediately reuse the same Win32 pointer. */
+static WORD allocate_pointer_id(struct wayland_touch *touch, uint32_t serial)
+{
+    struct wayland_touch_point *point;
+    WORD id = LOWORD(serial);
+    unsigned int i;
+
+    for (i = 0; i < UINT16_MAX - 1; ++i, ++id)
+    {
+        if (id < 2) id = 2;
+        wl_list_for_each(point, &touch->touch_points, link)
+            if (point->pointer_id == id) break;
+        if (&point->link == &touch->touch_points) return id;
+    }
+    return 0;
+}
+
 static void touch_handle_down(void *private, struct wl_touch *wl_touch,
 		                      uint32_t serial, uint32_t time,
 					          struct wl_surface *wl_surface, int32_t id,
@@ -95,6 +114,7 @@ static void touch_handle_down(void *private, struct wl_touch *wl_touch,
     }
 
     point->id = id;
+    if (!(point->pointer_id = allocate_pointer_id(touch, serial))) goto err;
     point->focused_hwnd = hwnd;
     point->focused_wl_surface = wl_surface;
     wl_list_init(&point->link);
@@ -104,7 +124,7 @@ static void touch_handle_down(void *private, struct wl_touch *wl_touch,
 
     input.type = INPUT_HARDWARE;
     input.hi.uMsg = WM_POINTERDOWN;
-    input.hi.wParamL = id;
+    input.hi.wParamL = point->pointer_id;
     input.hi.wParamH = POINTER_MESSAGE_FLAG_INRANGE |
                        POINTER_MESSAGE_FLAG_INCONTACT |
                        POINTER_MESSAGE_FLAG_NEW;
@@ -136,7 +156,7 @@ static void release_touch_point(struct wayland_touch_point *point, BOOL canceled
     wl_list_remove(&point->link);
     input.type = INPUT_HARDWARE;
     input.hi.uMsg = WM_POINTERUP;
-    input.hi.wParamL = point->id;
+    input.hi.wParamL = point->pointer_id;
     if (canceled) input.hi.wParamH = POINTER_MESSAGE_FLAG_CANCELED;
 
     TRACE("hwnd=%p id=%d canceled=%d\n", point->focused_hwnd, point->id, canceled);
@@ -203,7 +223,7 @@ static void touch_handle_motion(void *private, struct wl_touch *wl_touch,
 
     input.type = INPUT_HARDWARE;
     input.hi.uMsg = WM_POINTERUPDATE;
-    input.hi.wParamL = id;
+    input.hi.wParamL = point->pointer_id;
     input.hi.wParamH = POINTER_MESSAGE_FLAG_INRANGE |
                        POINTER_MESSAGE_FLAG_INCONTACT;
 

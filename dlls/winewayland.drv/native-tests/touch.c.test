@@ -18,7 +18,7 @@ struct wayland process_wayland;
 static struct wayland_surface surface;
 static struct wayland_win_data window = {.wayland_surface = &surface};
 static unsigned int count;
-static struct { UINT message, id, flags; LPARAM xy; } events[12];
+static struct { UINT message, id, flags; LPARAM xy; HWND hwnd; } events[12];
 
 void *wl_proxy_get_user_data(struct wl_proxy *proxy) { return proxy; }
 struct wayland_win_data *wayland_win_data_get(HWND hwnd) { return hwnd == (HWND)1 ? &window : NULL; }
@@ -45,7 +45,7 @@ BOOL wayland_hwnd_dmabuf_surface_coords_to_screen(struct wl_surface *s, double x
 static void send_touch(HWND hwnd, const INPUT *input, LPARAM xy)
 {
     assert(input->type == INPUT_HARDWARE && count < ARRAY_SIZE(events));
-    assert(hwnd == ULongToHandle(input->hi.wParamL));
+    events[count].hwnd = hwnd;
     events[count].message = input->hi.uMsg;
     events[count].flags = input->hi.wParamH;
     events[count].id = input->hi.wParamL;
@@ -79,27 +79,33 @@ static void check_coordinate_mapping(void)
 int main(void)
 {
     wl_list_init(&process_wayland.touch.touch_points);
-    touch_handle_down(NULL, NULL, 1, 0, (struct wl_surface *)1, 1, 0, 0);
-    touch_handle_down(NULL, NULL, 2, 0, (struct wl_surface *)2, 2, 0, 0);
+    /* Both the contacts and the serials collide if truncated to 16 bits. */
+    touch_handle_down(NULL, NULL, 65535, 0, (struct wl_surface *)1, 0, 0, 0);
+    touch_handle_down(NULL, NULL, 131071, 0, (struct wl_surface *)2, 65536, 0, 0);
     assert(count == 2 && events[0].message == WM_POINTERDOWN);
-    touch_handle_motion(NULL, NULL, 1, 1, wl_fixed_from_int(20), 0);
-    assert(count == 3 && events[2].id == 1 && events[2].message == WM_POINTERUPDATE);
-    touch_handle_motion(NULL, NULL, 2, 1, wl_fixed_from_int(20), 0);
+    assert(events[0].id > 1 && events[1].id > 1 && events[0].id != events[1].id);
+    touch_handle_motion(NULL, NULL, 1, 0, wl_fixed_from_int(20), 0);
+    assert(count == 3 && events[2].id == events[0].id && events[2].message == WM_POINTERUPDATE);
+    touch_handle_motion(NULL, NULL, 2, 0, wl_fixed_from_int(20), 0);
     assert(count == 3);
-    touch_handle_motion(NULL, NULL, 3, 2, wl_fixed_from_int(10), 0);
-    assert(count == 4 && events[3].id == 2 && events[3].xy == events[2].xy);
-    touch_handle_motion(NULL, NULL, 4, 2, wl_fixed_from_int(10), wl_fixed_from_int(5));
+    touch_handle_motion(NULL, NULL, 3, 65536, wl_fixed_from_int(10), 0);
+    assert(count == 4 && events[3].id == events[1].id && events[3].xy == events[2].xy);
+    touch_handle_motion(NULL, NULL, 4, 65536, wl_fixed_from_int(10), wl_fixed_from_int(5));
     assert(count == 5 && events[4].xy != events[3].xy);
-    touch_handle_up(NULL, NULL, 3, 5, 1);
-    touch_handle_up(NULL, NULL, 4, 6, 2);
+    touch_handle_up(NULL, NULL, 3, 5, 0);
+    touch_handle_up(NULL, NULL, 4, 6, 65536);
     assert(count == 7 && events[5].xy == events[2].xy && events[6].xy == events[4].xy);
+    assert(events[5].id == events[0].id && events[5].hwnd == (HWND)1);
+    assert(events[6].id == events[1].id && events[6].hwnd == (HWND)2);
     assert(events[5].message == WM_POINTERUP && !events[5].flags && !events[6].flags);
     assert(wl_list_empty(&process_wayland.touch.touch_points));
-    touch_handle_down(NULL, NULL, 5, 7, (struct wl_surface *)1, 1, 0, 0);
-    touch_handle_down(NULL, NULL, 6, 8, (struct wl_surface *)2, 2, 0, 0);
+    touch_handle_down(NULL, NULL, 0, 7, (struct wl_surface *)1, -1, 0, 0);
+    touch_handle_down(NULL, NULL, 1, 8, (struct wl_surface *)2, 1, 0, 0);
+    assert(events[7].id > 1 && events[8].id > 1);
     wayland_touch_deinit();
     assert(count == 11 && events[9].message == WM_POINTERUP && events[10].message == WM_POINTERUP);
     assert(events[9].flags == POINTER_MESSAGE_FLAG_CANCELED && events[10].flags == events[9].flags);
+    assert(events[9].id == events[8].id && events[10].id == events[7].id);
     assert(events[9].id != events[10].id && wl_list_empty(&process_wayland.touch.touch_points));
     check_coordinate_mapping();
     return 0;

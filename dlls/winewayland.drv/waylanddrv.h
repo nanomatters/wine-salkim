@@ -258,6 +258,7 @@ struct wayland_touch_point
     LPARAM xy;
     HWND focused_hwnd;
     int32_t id;
+    WORD pointer_id;
 };
 
 struct wayland_touch
