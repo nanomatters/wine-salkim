@@ -992,6 +992,33 @@ static void test_input_context_layout(void)
     assert(NtUserDestroyInputContext(second));
 }
 
+static void test_key_name_fallback(void)
+{
+    static WCHAR right[] = {'R',0};
+    static VSC_LPWSTR names[] = {{0x1d,right},{0,NULL}};
+    static VSC_VK extended[] = {{0x1d,VK_RCONTROL},{0,0}};
+    WCHAR name[3] = {0x1234, 0x5678, 0x9abc};
+
+    reset();
+    set_current_xkb_group(0);
+    select_thread(1);
+    layouts[0].tables.pKeyNames = empty_names;
+    assert(!NtUserGetKeyNameText(0x15 << 16, name + 1, 1));
+    assert(name[0] == 0x1234 && !name[1] && name[2] == 0x9abc);
+    name[1] = 0x5678;
+    assert(!NtUserGetKeyNameText(0x15 << 16, name + 1, 0));
+    assert(!NtUserGetKeyNameText(0x15 << 16, name + 1, -1));
+    assert(name[0] == 0x1234 && name[1] == 0x5678 && name[2] == 0x9abc);
+
+    /* With no left counterpart the right key is still a valid key. */
+    layouts[0].tables.pKeyNamesExt = names;
+    layouts[0].tables.pVSCtoVK_E0 = extended;
+    assert(NtUserGetKeyNameText(0x31d << 16, name, ARRAY_SIZE(name)) == 1);
+    assert(name[0] == 'R' && !name[1]);
+    layouts[0].tables.pVSCtoVK_E0 = NULL;
+    assert(layouts[0].refs == 1);
+}
+
 static void test_worker_translations(void)
 {
     const HKL us = (HKL)0x04090409, de = (HKL)0x04070409;
@@ -1058,6 +1085,7 @@ int main(void)
     test_keyboard_seat_lifecycle();
     test_notification_baseline();
     test_input_context_layout();
+    test_key_name_fallback();
     test_worker_translations();
     test_worker_variant_translation();
     puts("keyboard defaults: worker translation, explicit selections, notifications, context lifetime and process isolation passed");

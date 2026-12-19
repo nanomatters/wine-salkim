@@ -1411,8 +1411,9 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
 
     TRACE_(keyboard)( "lparam %#x, buffer %p, size %d.\n", lparam, buffer, size );
 
-    if (!buffer || !size) return 0;
+    if (!buffer || size <= 0) return 0;
     if ((len = user_driver->pGetKeyNameText( lparam, buffer, size )) >= 0) return len;
+    len = 0;
 
     if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
 
@@ -1420,13 +1421,19 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
 
     if (lparam & 0x2000000)
     {
+        unsigned int i;
+
         switch ((vkey = vsc2vk[code] & 0xff))
         {
         case VK_RSHIFT:
         case VK_RCONTROL:
         case VK_RMENU:
-            for (code = 0; code < ARRAY_SIZE(vsc2vk); ++code)
-                if ((vsc2vk[code] & 0xff) == (vkey - 1)) break;
+            for (i = 0; i < ARRAY_SIZE(vsc2vk); ++i)
+                if ((vsc2vk[i] & 0xff) == (vkey - 1))
+                {
+                    code = i;
+                    break;
+                }
             break;
         }
     }
