@@ -2159,6 +2159,12 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
         return;
     }
 
+    /* DefWindowProc promotes an unmoved touch to a click on release.
+     * Cancel the pending tap, but let a drag release its pressed button. */
+    if (msg->msg == WM_POINTERUP && IS_POINTER_CANCELED_WPARAM( msg->wparam ) &&
+        input->pointer_state.pointer_id == LOWORD(msg->wparam) && !input->pointer_state.button_msg_sent)
+        input->pointer_state.pointer_id = ~0u;
+
     if (win != msg->win) always_queue = 1;
     if (!always_queue || merge_message( input, msg )) free_message( msg );
     else
