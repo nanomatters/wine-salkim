@@ -562,7 +562,7 @@ static void test_child_process(void)
     {
         for (type = 0; type < 3; ++type)
         {
-            if (type == 2) cursor = LoadCursorA( NULL, IDC_ARROW );
+            if (type == 2) cursor = LoadCursorA( NULL, (LPCSTR)IDC_ARROW );
             else
             {
                 cursorInfo.xHotspot = 3;
@@ -2144,6 +2144,20 @@ static void test_GetCursorFrameInfo(void)
     SetLastError(0xdeadbeef);
     ret = DestroyCursor(h1);
     ok(ret, "DestroyCursor() failed (error = %ld).\n", GetLastError());
+
+    /* The same image can have different durations in the sequence. */
+    empty_anicursor3_seq.header.header.num_frames = 2;
+    empty_anicursor3_seq.seq.order[0] = 1;
+    h1 = CreateIconFromResource((PBYTE)&empty_anicursor3_seq, sizeof(empty_anicursor3_seq), FALSE, 0x00030000);
+    ok(!!h1, "Failed to create cursor, error %lu.\n", GetLastError());
+    if (h1)
+    {
+        h2 = pGetCursorFrameInfo(h1, 0, 0, &rate, &steps);
+        ok(!!h2 && steps == 3 && rate == 0xc0de, "Got %p, %lu steps, rate %#lx.\n", h2, steps, rate);
+        ok(pGetCursorFrameInfo(h1, 0, 2, &rate, &steps) == h2, "Expected the first frame again.\n");
+        ok(steps == 3 && rate == 0xbabe, "Got %lu steps, rate %#lx.\n", steps, rate);
+        DestroyCursor(h1);
+    }
 
     free(hotspot);
 cleanup:

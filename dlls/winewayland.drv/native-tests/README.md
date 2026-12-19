@@ -75,7 +75,7 @@ make -C dlls/winewayland.drv/native-tests callback-check shape-check \
     WINE_OBJDIR=/path/to/wine-build WINE_SRCDIR=/path/to/wine-source
 ```
 
-The callback probes drive pointer frames, independent relative motion, touch
+The callback probes drive pointer frames, animated cursors, relative motion, touch
 contacts, seat removal and clipboard MIME selection through the driver code.
 The keymap probe uses libxkbcommon and a German layout to check dead key
 names and accent composition with the C.UTF-8 compose table.

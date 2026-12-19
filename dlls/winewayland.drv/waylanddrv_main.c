@@ -29,6 +29,7 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -74,6 +75,19 @@ void wayland_surface_unmonitor_fd(int fd)
 {
     /* Explicitly remove it: buffer/feedback objects may retain dup'd fds. */
     epoll_ctl(dmabuf_epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+}
+
+/* A timer added from SetCursor must wake an already sleeping reader, even
+ * when the pointer is stationary. Surface registrations always have an HWND. */
+int wayland_create_cursor_timer(void)
+{
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 0};
+    int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+
+    if (fd < 0) return -1;
+    if (!epoll_ctl(dmabuf_epoll_fd, EPOLL_CTL_ADD, fd, &event)) return fd;
+    close(fd);
+    return -1;
 }
 
 static UINT WAYLAND_GetForeignGdiSurfaceCaps(void)
@@ -280,8 +294,11 @@ static int dispatch_events(void)
     if (count < 0) return errno == EINTR ? 0 : -1;
     count = wayland_dmabuf_coalesce_events(events, count);
     for (i = 0; i < count; i++)
-        wayland_surface_dispatch_dmabuf(ULongToHandle((UINT32)events[i].data.u64),
-                                        events[i].data.u64 >> 32);
+    {
+        if (!events[i].data.u64) wayland_pointer_animate_cursor();
+        else wayland_surface_dispatch_dmabuf(ULongToHandle((UINT32)events[i].data.u64),
+                                             events[i].data.u64 >> 32);
+    }
     return 0;
 }
 

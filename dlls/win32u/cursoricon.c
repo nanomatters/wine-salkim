@@ -37,6 +37,12 @@
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 WINE_DECLARE_DEBUG_CHANNEL(icon);
 
+struct cursoricon_step
+{
+    HICON frame;
+    UINT delay; /* in 1/60 s units */
+};
+
 struct cursoricon_object
 {
     HICON                   handle;     /* cursor full handle */
@@ -49,7 +55,6 @@ struct cursoricon_object
     BOOL                    is_icon;    /* whether icon or cursor */
     BOOL                    is_ani;     /* whether this object is a static cursor or an animated cursor */
     BOOL                    data_shared; /* first-frame snapshot published to the server */
-    UINT                    delay;      /* delay between this frame and the next (in jiffies) */
     union
     {
         struct cursoricon_frame  frame; /* frame-specific icon data */
@@ -57,7 +62,7 @@ struct cursoricon_object
         {
             UINT  num_frames;           /* number of frames in the icon/cursor */
             UINT  num_steps;            /* number of sequence steps in the icon/cursor */
-            HICON *frames;              /* list of animated cursor frames */
+            struct cursoricon_step *steps;
         } ani;
     };
 };
@@ -177,7 +182,7 @@ static struct cursoricon_object *get_icon_frame_ptr( HICON handle, UINT step )
         release_user_handle_ptr( obj );
         return NULL;
     }
-    ret = get_icon_ptr( obj->ani.frames[step] );
+    ret = get_icon_ptr( obj->ani.steps[step].frame );
     release_user_handle_ptr( obj );
     return ret;
 }
@@ -206,20 +211,20 @@ static BOOL free_icon_handle( HICON handle )
         {
             for (i = 0; i < obj->ani.num_steps; i++)
             {
-                HICON hFrame = obj->ani.frames[i];
+                HICON hFrame = obj->ani.steps[i].frame;
 
                 if (hFrame)
                 {
                     UINT j;
 
-                    free_icon_handle( obj->ani.frames[i] );
+                    free_icon_handle( hFrame );
                     for (j = 0; j < obj->ani.num_steps; j++)
                     {
-                        if (obj->ani.frames[j] == hFrame) obj->ani.frames[j] = 0;
+                        if (obj->ani.steps[j].frame == hFrame) obj->ani.steps[j].frame = 0;
                     }
                 }
             }
-            free( obj->ani.frames );
+            free( obj->ani.steps );
         }
         if (!IS_INTRESOURCE( obj->resname )) free( obj->resname );
         if (obj->module.Length) free(obj->module.Buffer);
@@ -268,11 +273,9 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
         return FALSE;
     }
 
-    obj->delay = desc->delay;
-
     if (desc->num_steps)
     {
-        if (!(obj->ani.frames = calloc( desc->num_steps, sizeof(*obj->ani.frames) )))
+        if (!(obj->ani.steps = calloc( desc->num_steps, sizeof(*obj->ani.steps) )))
         {
             release_user_handle_ptr( obj );
             return FALSE;
@@ -311,7 +314,9 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
             struct cursoricon_desc frame_desc;
             DWORD frame_id;
 
-            if (obj->ani.frames[i]) continue; /* already set */
+            /* Repeated frames may have a different duration at each step. */
+            obj->ani.steps[i].delay = desc->num_steps > 1 && desc->frame_rates ? desc->frame_rates[i] : desc->delay;
+            if (obj->ani.steps[i].frame) continue; /* already set */
 
             frame_id = desc->frame_seq ? desc->frame_seq[i] : i;
             if (frame_id >= obj->ani.num_frames)
@@ -320,10 +325,9 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
                 ERR_(cursor)( "Sequence indicates frame past end of list, corrupt?\n" );
             }
             memset( &frame_desc, 0, sizeof(frame_desc) );
-            frame_desc.delay  = desc->frame_rates ? desc->frame_rates[i] : desc->delay;
             frame_desc.frames = &desc->frames[frame_id];
-            if (!(obj->ani.frames[i] = alloc_cursoricon_handle( obj->is_icon )) ||
-                !NtUserSetCursorIconData( obj->ani.frames[i], NULL, NULL, &frame_desc ))
+            if (!(obj->ani.steps[i].frame = alloc_cursoricon_handle( obj->is_icon )) ||
+                !NtUserSetCursorIconData( obj->ani.steps[i].frame, NULL, NULL, &frame_desc ))
             {
                 release_user_handle_ptr( obj );
                 return 0;
@@ -333,7 +337,7 @@ BOOL WINAPI NtUserSetCursorIconData( HCURSOR cursor, UNICODE_STRING *module, UNI
             {
                 for (j = i + 1; j < obj->ani.num_steps; j++)
                 {
-                    if (desc->frame_seq[j] == frame_id) obj->ani.frames[j] = obj->ani.frames[i];
+                    if (desc->frame_seq[j] == frame_id) obj->ani.steps[j].frame = obj->ani.steps[i].frame;
                 }
             }
         }
@@ -402,7 +406,6 @@ HCURSOR WINAPI NtUserGetCursorFrameInfo( HCURSOR cursor, DWORD istep, DWORD *rat
 {
     struct cursoricon_object *obj;
     HCURSOR ret = 0;
-    UINT icon_steps;
 
     if (!rate_jiffies || !num_steps) return 0;
 
@@ -410,39 +413,19 @@ HCURSOR WINAPI NtUserGetCursorFrameInfo( HCURSOR cursor, DWORD istep, DWORD *rat
 
     TRACE( "%p => %d %p %p\n", cursor, istep, rate_jiffies, num_steps );
 
-    icon_steps = obj->is_ani ? obj->ani.num_steps : 1;
-    if (istep < icon_steps || !obj->is_ani)
+    if (!obj->is_ani || istep < obj->ani.num_steps)
     {
-        UINT icon_frames = 1;
-
-        if (obj->is_ani)
-            icon_frames = obj->ani.num_frames;
-        if (obj->is_ani && icon_frames > 1)
-            ret = obj->ani.frames[istep];
-        else
-            ret = cursor;
-        if (icon_frames == 1)
+        if (!obj->is_ani || obj->ani.num_frames == 1)
         {
+            ret = cursor;
             *rate_jiffies = 0;
             *num_steps = 1;
         }
-        else if (icon_steps == 1)
+        else
         {
-            *num_steps = ~0;
-            *rate_jiffies = obj->delay;
-        }
-        else if (istep < icon_steps)
-        {
-            struct cursoricon_object *frame;
-
-            *num_steps = icon_steps;
-            frame = get_icon_ptr( obj->ani.frames[istep] );
-            if (obj->ani.num_steps == 1)
-                *num_steps = ~0;
-            else
-                *num_steps = obj->ani.num_steps;
-            *rate_jiffies = frame->delay;
-            release_user_handle_ptr( frame );
+            ret = obj->ani.steps[istep].frame;
+            *rate_jiffies = obj->ani.steps[istep].delay;
+            *num_steps = obj->ani.num_steps == 1 ? ~0u : obj->ani.num_steps;
         }
     }
 

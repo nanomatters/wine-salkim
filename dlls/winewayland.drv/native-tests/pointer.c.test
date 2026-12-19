@@ -17,6 +17,7 @@ static struct wine_wayland_external_input_event overlay;
 static MOUSEINPUT events[8];
 
 unsigned long long wayland_time_ms(void) { return 0; }
+void wayland_shm_buffer_unref(struct wayland_shm_buffer *buffer) { abort(); }
 BOOL wayland_external_input_emit(const struct wine_wayland_external_input_event *event)
 {
     overlay = *event;

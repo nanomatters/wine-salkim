@@ -183,13 +183,19 @@ struct wayland_keyboard
     HWND key_hwnds[0x300];
 };
 
-struct wayland_cursor
+struct wayland_cursor_frame
 {
     struct wayland_shm_buffer *shm_buffer;
-    struct wl_surface *wl_surface;
-    struct wp_viewport *wp_viewport;
     /* Hotspot in cursor bitmap pixels, before viewport scaling. */
     int hotspot_x, hotspot_y;
+};
+
+struct wayland_cursor
+{
+    struct wl_surface *wl_surface;
+    struct wp_viewport *wp_viewport;
+    struct wayland_cursor_frame frame;
+    struct wayland_cursor_animation *animation;
 };
 
 enum wayland_pointer_frame_flags
@@ -1166,6 +1172,9 @@ void wayland_pointer_deinit(void);
 void wayland_pointer_dispatch_pending(void);
 void wayland_pointer_clear_constraint(void);
 void wayland_pointer_clear_focus(void);
+int wayland_create_cursor_timer(void);
+void wayland_pointer_animate_cursor(void);
+void wayland_pointer_update_cursor_scale(HWND hwnd, double scale);
 
 
 /**********************************************************************

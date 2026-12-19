@@ -29,7 +29,9 @@
 #undef SW_MAX /* Also defined in winuser.rh */
 #include <math.h>
 #include <stdlib.h>
+#include <sys/timerfd.h>
 #include <time.h>
+#include <unistd.h>
 
 #define OEMRESOURCE
 
@@ -284,6 +286,8 @@ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
 }
 
 static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor);
+static void wayland_pointer_clear_cursor_surface(void);
+static void stop_cursor_animation(void);
 enum pointer_flush { FLUSH_FRAME, FLUSH_MOTION, FLUSH_PENDING };
 static void pointer_flush_frame(enum pointer_flush mode);
 
@@ -328,6 +332,7 @@ void wayland_pointer_clear_focus(void)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
 
+    stop_cursor_animation();
     pointer->focused_wl_surface = NULL;
     pointer->focused_hwnd = NULL;
     pointer->enter_serial = 0;
@@ -938,6 +943,7 @@ void wayland_pointer_deinit(void)
         wp_cursor_shape_device_v1_destroy(pointer->wp_cursor_shape_device_v1);
         pointer->wp_cursor_shape_device_v1 = NULL;
     }
+    wayland_pointer_clear_cursor_surface();
     wl_pointer_release(pointer->wl_pointer);
     pointer->wl_pointer = NULL;
     wayland_pointer_clear_focus();
@@ -1031,69 +1037,148 @@ static BOOL cursor_buffer_is_transparent(struct wayland_shm_buffer *shm_buffer)
     return TRUE;
 }
 
-static void wayland_pointer_update_cursor_buffer(HCURSOR hcursor)
+struct cursor_animation_step
 {
-    struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
-    ICONINFOEXW info = {0};
+    HCURSOR handle;
+    struct wayland_cursor_frame frame;
+    UINT64 end;
+};
 
-    if (!hcursor) goto clear_cursor;
+struct wayland_cursor_animation
+{
+    HCURSOR handle;
+    double scale;
+    int timer;
+    UINT64 start;
+    unsigned int count, index;
+    struct cursor_animation_step steps[];
+};
 
-    /* Create a new buffer for the specified cursor. */
-    if (cursor->shm_buffer)
-    {
-        wayland_shm_buffer_unref(cursor->shm_buffer);
-        cursor->shm_buffer = NULL;
-    }
+static void free_icon_info(ICONINFOEXW *info)
+{
+    if (info->hbmColor) NtGdiDeleteObjectApp(info->hbmColor);
+    if (info->hbmMask) NtGdiDeleteObjectApp(info->hbmMask);
+}
 
-    if (!get_icon_info(hcursor, &info))
-    {
-        ERR("Failed to get icon info for cursor=%p\n", hcursor);
-        goto clear_cursor;
-    }
-
-    if (info.hbmColor)
+static BOOL create_cursor_frame(struct wayland_cursor_frame *frame, const ICONINFOEXW *info)
+{
+    if (info->hbmColor)
     {
         HDC hdc = NtGdiCreateCompatibleDC(0);
-        cursor->shm_buffer =
-            wayland_shm_buffer_from_color_bitmaps(hdc, info.hbmColor, info.hbmMask, FALSE);
+        frame->shm_buffer = wayland_shm_buffer_from_color_bitmaps(hdc, info->hbmColor, info->hbmMask, FALSE);
         NtGdiDeleteObjectApp(hdc);
     }
-    else
+    else frame->shm_buffer = create_mono_cursor_buffer(info->hbmMask);
+    if (!frame->shm_buffer) return FALSE;
+
+    frame->hotspot_x = info->xHotspot;
+    frame->hotspot_y = info->yHotspot;
+    if (info->xHotspot >= frame->shm_buffer->width || info->yHotspot >= frame->shm_buffer->height)
     {
-        cursor->shm_buffer = create_mono_cursor_buffer(info.hbmMask);
+        frame->hotspot_x = frame->shm_buffer->width / 2;
+        frame->hotspot_y = frame->shm_buffer->height / 2;
+    }
+    return TRUE;
+}
+
+static void stop_cursor_animation(void)
+{
+    struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
+    struct wayland_cursor_animation *anim = cursor->animation;
+    unsigned int i;
+
+    if (!anim) return;
+    if (anim->timer >= 0) close(anim->timer);
+    for (i = 0; i < anim->count; i++)
+        wayland_shm_buffer_unref(anim->steps[i].frame.shm_buffer);
+    free(anim);
+    cursor->animation = NULL;
+}
+
+/* Keep time in ANI jiffies (1/60 s) until the final deadline. A delayed
+ * reader jumps to the current step without accumulating rounding error. */
+static BOOL schedule_cursor_frame(struct wayland_cursor_animation *anim, UINT64 now)
+{
+    UINT64 duration = anim->steps[anim->count - 1].end;
+    UINT64 elapsed = (now - anim->start) * 60 / 1000;
+    UINT64 phase = elapsed % duration, deadline;
+    struct itimerspec timer = {0};
+    unsigned int i;
+
+    for (i = 0; anim->steps[i].end <= phase; ++i) {}
+    anim->index = i;
+    deadline = anim->start + ((elapsed - phase + anim->steps[i].end) * 1000 + 59) / 60;
+    timer.it_value.tv_sec = deadline / 1000;
+    timer.it_value.tv_nsec = deadline % 1000 * 1000000;
+    return !timerfd_settime(anim->timer, TFD_TIMER_ABSTIME, &timer, NULL);
+}
+
+static void start_cursor_animation(HCURSOR handle, double scale)
+{
+    struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
+    struct wayland_cursor_animation *anim;
+    DWORD count, delay, steps;
+    HCURSOR frame;
+    UINT64 end = 0;
+    unsigned int i, j;
+    BOOL visible = FALSE;
+
+    frame = NtUserGetCursorFrameInfo(handle, 0, &delay, &count);
+    /* A multi-image cursor with just one step reports ~0u. */
+    if (!frame || count <= 1 || count > MAX_USER_HANDLES) return;
+    if (!(anim = calloc(1, sizeof(*anim) + count * sizeof(*anim->steps)))) return;
+    cursor->animation = anim;
+    anim->handle = handle;
+    anim->scale = scale;
+    anim->timer = -1;
+
+    /* Take an immutable snapshot. The application can destroy the cursor
+     * while the reader is displaying it. Reuse buffers for repeated images. */
+    for (i = 0; i < count; ++i)
+    {
+        struct cursor_animation_step *step = &anim->steps[i];
+
+        if (i && (!(frame = NtUserGetCursorFrameInfo(handle, i, &delay, &steps)) || steps != count))
+            goto failed;
+        step->handle = frame;
+        end += max(delay, 1);
+        step->end = end;
+        for (j = 0; j < i; ++j)
+            if (anim->steps[j].handle == frame) break;
+        if (!i || j < i)
+        {
+            step->frame = i ? anim->steps[j].frame : cursor->frame;
+            wayland_shm_buffer_ref(step->frame.shm_buffer);
+        }
+        else
+        {
+            ICONINFOEXW info = {0};
+
+            if (!get_icon_info(frame, &info)) goto failed;
+            create_cursor_frame(&step->frame, &info);
+            free_icon_info(&info);
+            if (!step->frame.shm_buffer) goto failed;
+        }
+        anim->count++;
+        if (!visible && !cursor_buffer_is_transparent(step->frame.shm_buffer)) visible = TRUE;
     }
 
-    if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
-    if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
+    if (!visible || (anim->timer = wayland_create_cursor_timer()) < 0) goto failed;
+    anim->start = wayland_time_ms();
+    if (schedule_cursor_frame(anim, anim->start)) return;
 
-    cursor->hotspot_x = info.xHotspot;
-    cursor->hotspot_y = info.yHotspot;
+failed:
+    /* Keep the first image as the static fallback. */
+    stop_cursor_animation();
+}
 
-    if (!cursor->shm_buffer)
-    {
-        ERR("Failed to create shm_buffer for cursor=%p\n", hcursor);
-        goto clear_cursor;
-    }
+static void clear_cursor_buffer(void)
+{
+    struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
 
-    if (cursor_buffer_is_transparent(cursor->shm_buffer))
-        goto clear_cursor;
-
-    /* Make sure the hotspot is valid. */
-    if (cursor->hotspot_x >= cursor->shm_buffer->width ||
-        cursor->hotspot_y >= cursor->shm_buffer->height)
-    {
-        cursor->hotspot_x = cursor->shm_buffer->width / 2;
-        cursor->hotspot_y = cursor->shm_buffer->height / 2;
-    }
-
-    return;
-
-clear_cursor:
-    if (cursor->shm_buffer)
-    {
-        wayland_shm_buffer_unref(cursor->shm_buffer);
-        cursor->shm_buffer = NULL;
-    }
+    stop_cursor_animation();
+    if (cursor->frame.shm_buffer) wayland_shm_buffer_unref(cursor->frame.shm_buffer);
+    cursor->frame.shm_buffer = NULL;
 }
 
 static void wayland_pointer_clear_cursor_surface(void)
@@ -1110,21 +1195,20 @@ static void wayland_pointer_clear_cursor_surface(void)
         wl_surface_destroy(cursor->wl_surface);
         cursor->wl_surface = NULL;
     }
-    if (cursor->shm_buffer)
-    {
-        wayland_shm_buffer_unref(cursor->shm_buffer);
-        cursor->shm_buffer = NULL;
-    }
+    clear_cursor_buffer();
 }
 
 static void wayland_pointer_update_cursor_surface(double scale, POINT *hotspot)
 {
     struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
-    int width, height;
+    struct wayland_cursor_animation *anim = cursor->animation;
+    struct wayland_cursor_frame *frame = anim ? &anim->steps[anim->index].frame : &cursor->frame;
+    struct wayland_shm_buffer *buffer = frame->shm_buffer;
+    int width, height, buffer_scale;
 
     hotspot->x = hotspot->y = 0;
 
-    if (!cursor->shm_buffer) goto clear_cursor;
+    if (!buffer) goto clear_cursor;
 
     if (!cursor->wl_surface)
     {
@@ -1150,32 +1234,30 @@ static void wayland_pointer_update_cursor_surface(double scale, POINT *hotspot)
     }
 
     /* Commit the cursor buffer to the cursor surface. */
-    wl_surface_attach(cursor->wl_surface,
-                      cursor->shm_buffer->wl_buffer, 0, 0);
-    wl_surface_damage_buffer(cursor->wl_surface, 0, 0,
-                             cursor->shm_buffer->width,
-                             cursor->shm_buffer->height);
-    /* Setting only the viewport is enough, but some compositors don't
-     * support wp_viewport for cursor surfaces, so also set the buffer
-     * scale. Note that setting the viewport destination overrides
-     * the buffer scale, so it's fine to set both. */
-    wl_surface_set_buffer_scale(cursor->wl_surface, round(scale));
+    wl_surface_attach(cursor->wl_surface, buffer->wl_buffer, 0, 0);
+    wl_surface_damage_buffer(cursor->wl_surface, 0, 0, buffer->width, buffer->height);
+    /* Some compositors ignore cursor viewports. Also set the buffer scale
+     * when it divides both dimensions of this frame, as wl_surface requires. */
+    buffer_scale = round(scale);
+    if (buffer_scale < 1 || buffer->width % buffer_scale || buffer->height % buffer_scale)
+        buffer_scale = 1;
+    wl_surface_set_buffer_scale(cursor->wl_surface, buffer_scale);
     /* Magnify only the cursor viewport, not the buffer or window scale. */
-    width = fmax(1.0, fmin(INT_MAX, round(cursor->shm_buffer->width * cursor_size / scale)));
-    height = fmax(1.0, fmin(INT_MAX, round(cursor->shm_buffer->height * cursor_size / scale)));
+    width = fmax(1.0, fmin(INT_MAX, round(buffer->width * cursor_size / scale)));
+    height = fmax(1.0, fmin(INT_MAX, round(buffer->height * cursor_size / scale)));
     wp_viewport_set_destination(cursor->wp_viewport, width, height);
 
     if (cursor_size == 1.0)
     {
         /* Preserve the default hotspot rounding. */
-        hotspot->x = round(cursor->hotspot_x / scale);
-        hotspot->y = round(cursor->hotspot_y / scale);
+        hotspot->x = round(frame->hotspot_x / scale);
+        hotspot->y = round(frame->hotspot_y / scale);
     }
     else
     {
         /* Use the final rounded size and the original bitmap hotspot. */
-        hotspot->x = round((double)cursor->hotspot_x * width / cursor->shm_buffer->width);
-        hotspot->y = round((double)cursor->hotspot_y * height / cursor->shm_buffer->height);
+        hotspot->x = round((double)frame->hotspot_x * width / buffer->width);
+        hotspot->y = round((double)frame->hotspot_y * height / buffer->height);
     }
     wl_surface_commit(cursor->wl_surface);
 
@@ -1183,6 +1265,46 @@ static void wayland_pointer_update_cursor_surface(double scale, POINT *hotspot)
 
 clear_cursor:
     wayland_pointer_clear_cursor_surface();
+}
+
+static void commit_cursor(double scale)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    POINT hotspot;
+
+    if (pointer->cursor.animation) pointer->cursor.animation->scale = scale;
+    wayland_pointer_update_cursor_surface(scale, &hotspot);
+    wl_pointer_set_cursor(pointer->wl_pointer, pointer->enter_serial, pointer->cursor.wl_surface,
+                          hotspot.x, hotspot.y);
+}
+
+void wayland_pointer_update_cursor_scale(HWND hwnd, double scale)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    pthread_mutex_lock(&pointer->mutex);
+    if (pointer->focused_hwnd == hwnd && pointer->cursor.wl_surface && !pointer->external_input_active)
+        commit_cursor(scale);
+    pthread_mutex_unlock(&pointer->mutex);
+}
+
+void wayland_pointer_animate_cursor(void)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_cursor_animation *anim;
+    UINT64 expirations;
+
+    pthread_mutex_lock(&pointer->mutex);
+    anim = pointer->cursor.animation;
+    /* A queued event can belong to a cursor that was already replaced. */
+    if (anim && read(anim->timer, &expirations, sizeof(expirations)) == sizeof(expirations))
+    {
+        unsigned int prev = anim->index;
+
+        if (!schedule_cursor_frame(anim, wayland_time_ms())) stop_cursor_animation();
+        else if (anim->steps[prev].handle != anim->steps[anim->index].handle) commit_cursor(anim->scale);
+    }
+    pthread_mutex_unlock(&pointer->mutex);
 }
 
 static void reapply_cursor_clipping(void)
@@ -1224,23 +1346,16 @@ static enum wp_cursor_shape_device_v1_shape cursor_shape_from_info(ICONINFOEXW *
     return shape;
 }
 
-static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
+static BOOL wayland_pointer_set_cursor_shape(ICONINFOEXW *info)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
-    ICONINFOEXW info = {0};
-    enum wp_cursor_shape_device_v1_shape shape = 0;
+    enum wp_cursor_shape_device_v1_shape shape;
     uint32_t proto_version;
 
     if (!process_wayland.wp_cursor_shape_manager_v1) return FALSE;
-    if (!hcursor) return FALSE;
-    if (!get_icon_info(hcursor, &info)) return FALSE;
     proto_version = wp_cursor_shape_manager_v1_get_version(
         process_wayland.wp_cursor_shape_manager_v1);
-    shape = cursor_shape_from_info(&info, proto_version);
-
-    if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
-    if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
-
+    shape = cursor_shape_from_info(info, proto_version);
     if (!shape) return FALSE;
 
     if (!pointer->wp_cursor_shape_device_v1)
@@ -1268,8 +1383,41 @@ static void wayland_pointer_clear_cursor_shape(void)
     }
 }
 
+static void set_cursor_image(HCURSOR handle, double scale)
+{
+    struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
+    ICONINFOEXW info = {0};
+
+    if (cursor->animation && cursor->animation->handle == handle)
+    {
+        commit_cursor(scale);
+        return;
+    }
+
+    clear_cursor_buffer();
+    if (handle && get_icon_info(handle, &info))
+    {
+        if (wayland_pointer_set_cursor_shape(&info))
+        {
+            free_icon_info(&info);
+            wayland_pointer_clear_cursor_surface();
+            return;
+        }
+        if (create_cursor_frame(&cursor->frame, &info))
+        {
+            start_cursor_animation(handle, scale);
+            if (!cursor->animation && cursor_buffer_is_transparent(cursor->frame.shm_buffer))
+                clear_cursor_buffer();
+        }
+        free_icon_info(&info);
+    }
+    commit_cursor(scale);
+    wayland_pointer_clear_cursor_shape();
+}
+
 static BOOL wayland_pointer_set_external_cursor(struct wayland_pointer *pointer)
 {
+    stop_cursor_animation();
     if (!pointer->wl_pointer || !pointer->enter_serial ||
         !process_wayland.wp_cursor_shape_manager_v1)
         return FALSE;
@@ -1320,23 +1468,8 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
         {
             wayland_pointer_set_external_cursor(pointer);
         }
-        else if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
-            (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(hcursor)))
-        {
-            wayland_pointer_clear_cursor_surface();
-        }
-        else
-        {
-            POINT hotspot;
-
-            if (use_hcursor) wayland_pointer_update_cursor_buffer(hcursor);
-            wayland_pointer_update_cursor_surface(scale, &hotspot);
-            wl_pointer_set_cursor(pointer->wl_pointer,
-                                  pointer->enter_serial,
-                                  pointer->cursor.wl_surface,
-                                  hotspot.x, hotspot.y);
-            wayland_pointer_clear_cursor_shape();
-        }
+        else if (use_hcursor) set_cursor_image(hcursor, scale);
+        else if (!pointer->wp_cursor_shape_device_v1) commit_cursor(scale);
         wl_display_flush(process_wayland.wl_display);
         reapply_clip = TRUE;
     }

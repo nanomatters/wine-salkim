@@ -2295,6 +2295,7 @@ void wp_fractional_scale_handle_scale(void* user_data,
     }
 
     surface->window.scale = scale;
+    wayland_pointer_update_cursor_scale(hwnd, scale);
 
     /* Scale changes keep the wl_surface and are applied by the next commit
      * through the updated viewport destination. */

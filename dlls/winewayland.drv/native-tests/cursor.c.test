@@ -1,0 +1,175 @@
+/* Exercise cursor animation with a deterministic clock and immutable bitmaps. */
+#include "config.h"
+#include <linux/input.h>
+#undef SW_MAX
+#include <sys/timerfd.h>
+#include <unistd.h>
+#include <assert.h>
+#define OEMRESOURCE
+#include "../waylanddrv.h"
+
+static UINT64 now, deadline;
+static unsigned int timers, images, commits, count, missing;
+static int image_scale, dst_width, dst_height, hot_x, hot_y;
+static BOOL expired, transparent, fail_timer;
+static DWORD delays[] = {1, 2, 4, 0};
+
+static HCURSOR get_step(DWORD step, DWORD *delay, DWORD *steps)
+{
+    static const unsigned int order[] = {1, 2, 1, 3};
+    assert(step < ARRAY_SIZE(order));
+    *delay = delays[step];
+    *steps = count;
+    return ULongToHandle(order[step]);
+}
+
+static BOOL get_info(HCURSOR frame, ICONINFO *info, UNICODE_STRING *module, UNICODE_STRING *name)
+{
+    if (HandleToULong(frame) == missing) return FALSE;
+    module->Length = name->Length = 0;
+    *info = (ICONINFO){.xHotspot = HandleToULong(frame) * 2, .yHotspot = 4, .hbmColor = (HBITMAP)frame};
+    return TRUE;
+}
+
+static int arm(int fd, int flags, const struct itimerspec *spec)
+{
+    assert(fd == 42 && flags == TFD_TIMER_ABSTIME);
+    assert(!spec->it_interval.tv_sec && !spec->it_interval.tv_nsec);
+    deadline = (UINT64)spec->it_value.tv_sec * 1000 + spec->it_value.tv_nsec / 1000000;
+    assert(deadline > now);
+    return fail_timer ? -1 : 0;
+}
+
+static int expire(UINT64 *ticks)
+{
+    if (!expired) return -1;
+    expired = FALSE;
+    *ticks = 1;
+    return sizeof(*ticks);
+}
+
+#define NtUserGetCursorFrameInfo(h,i,d,n) get_step(i,d,n)
+#define NtUserGetIconInfo(h,i,m,n,b,f) get_info(h,i,m,n)
+#define NtGdiExtGetObjectW(...) 0
+#define NtGdiGetBitmapBits(...) 0
+#define NtGdiCreateCompatibleDC(h) NULL
+#define NtGdiDeleteObjectApp(h) ((void)(h))
+#define timerfd_settime(fd,f,t,old) arm(fd,f,t)
+#define close(fd) do { assert((fd) == 42 && timers == 1); timers--; } while (0)
+#define read(fd,p,n) expire(p)
+#define wl_compositor_create_surface(c) ((struct wl_surface *)1)
+#define wp_viewporter_get_viewport(v,s) ((struct wp_viewport *)1)
+#define wp_viewport_set_destination(v,w,h) do { dst_width = w; dst_height = h; } while (0)
+#define wp_viewport_destroy(v) ((void)0)
+#define wl_surface_attach(...) ((void)0)
+#define wl_surface_damage_buffer(...) ((void)0)
+#define wl_surface_set_buffer_scale(s,v) (image_scale = (v))
+#define wl_surface_commit(s) (++commits)
+#define wl_surface_destroy(s) ((void)0)
+#define wl_pointer_set_cursor(p,id,s,x,y) do { (void)(p); hot_x = x; hot_y = y; } while (0)
+#include "../wayland_pointer.c"
+
+struct wayland process_wayland = {.pointer.mutex = PTHREAD_MUTEX_INITIALIZER};
+unsigned long long wayland_time_ms(void) { return now; }
+int wayland_create_cursor_timer(void) { assert(!timers); timers++; return 42; }
+
+struct wayland_shm_buffer *wayland_shm_buffer_from_color_bitmaps(HDC dc, HBITMAP color, HBITMAP mask, BOOL pad)
+{
+    static uint32_t blank, pixel = 0xff000000;
+    struct wayland_shm_buffer *buffer = calloc(1, sizeof(*buffer));
+
+    assert(buffer);
+    images++;
+    buffer->ref = 1;
+    buffer->width = color == ULongToHandle(3) ? 33 : 32;
+    buffer->height = 24;
+    buffer->map_data = transparent || color == ULongToHandle(1) ? &blank : &pixel;
+    buffer->map_size = sizeof(pixel);
+    return buffer;
+}
+
+void wayland_shm_buffer_ref(struct wayland_shm_buffer *buffer) { buffer->ref++; }
+void wayland_shm_buffer_unref(struct wayland_shm_buffer *buffer)
+{
+    assert(buffer->ref > 0);
+    if (!--buffer->ref)
+    {
+        images--;
+        free(buffer);
+    }
+}
+
+static void tick(UINT64 time)
+{
+    now = time;
+    expired = TRUE;
+    wayland_pointer_animate_cursor();
+}
+
+int main(void)
+{
+    struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
+    HCURSOR handle = ULongToHandle(100);
+    const UINT64 start = 5000000000;
+    ICONINFOEXW info = {.xHotspot = 2, .yHotspot = 4, .hbmColor = ULongToHandle(1)};
+
+    now = start;
+    assert(create_cursor_frame(&cursor->frame, &info));
+    count = 1;
+    start_cursor_animation(handle, 1.0);
+    assert(!cursor->animation && images == 1 && !timers);
+    count = ~0u;
+    start_cursor_animation(handle, 1.0);
+    assert(!cursor->animation && images == 1 && !timers);
+
+    /* Failures after preparing other steps must preserve the first image. */
+    count = 4;
+    missing = 3;
+    start_cursor_animation(handle, 1.0);
+    assert(!cursor->animation && images == 1 && !timers);
+    missing = 0;
+    fail_timer = TRUE;
+    start_cursor_animation(handle, 1.0);
+    assert(!cursor->animation && images == 1 && !timers);
+    fail_timer = FALSE;
+    transparent = TRUE;
+    start_cursor_animation(handle, 1.0);
+    assert(!cursor->animation && images == 1 && !timers);
+    transparent = FALSE;
+
+    /* The transparent first image is reused at a different rate. */
+    start_cursor_animation(handle, 2.0);
+    assert(cursor->animation && images == 3 && timers == 1 && deadline == start + 17);
+    wayland_pointer_animate_cursor(); /* stale event from an earlier timer */
+    assert(!commits);
+    tick(start + 17);
+    assert(commits == 1 && deadline == start + 50 && hot_x == 2 && hot_y == 2);
+    assert(image_scale == 2 && dst_width == 16 && dst_height == 12);
+    tick(start + 50);
+    assert(commits == 2 && deadline == start + 117 && hot_x == 1);
+    cursor_size = 1.5;
+    tick(start + 117);
+    assert(commits == 3 && deadline == start + 134 && hot_x == 5 && hot_y == 3);
+    assert(image_scale == 1 && dst_width == 25 && dst_height == 18);
+    tick(start + 134);
+    assert(commits == 4 && deadline == start + 150);
+    tick(start + 40000 + 65); /* late, same image */
+    assert(commits == 4 && deadline == start + 40000 + 117);
+    tick(start + 40000 + 131);
+    assert(commits == 5 && deadline == start + 40000 + 134);
+
+    process_wayland.pointer.focused_hwnd = ULongToHandle(42);
+    wayland_pointer_update_cursor_scale(ULongToHandle(43), 1.5);
+    assert(commits == 5);
+    wayland_pointer_update_cursor_scale(ULongToHandle(42), 1.5);
+    assert(commits == 6 && dst_width == 33 && dst_height == 24 && hot_x == 6);
+    tick(start + 40000 + 134);
+    assert(commits == 7 && dst_width == 32 && dst_height == 24 && hot_x == 2);
+    wayland_pointer_clear_focus();
+    assert(!cursor->animation && images == 1 && !timers);
+    tick(now + 50);
+    assert(commits == 7);
+    wayland_pointer_clear_cursor_surface();
+    assert(!images && !cursor->wl_surface);
+    return 0;
+}
