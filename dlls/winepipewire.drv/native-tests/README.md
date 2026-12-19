@@ -58,6 +58,8 @@ left in the printed temporary directory (or `--work /path/to/empty/directory`).
 The checks cover output/capture arrivals and removals, all default roles,
 callback re-entry, stable endpoint identity across reconnect, immutable old
 collections, explicit Wine default overrides, and private-server restart.
+Switching between stereo and 7.1 also checks speaker notifications, manual
+layout persistence, and restoring the automatic layout.
 It also checks that removed endpoints disappear from SetupAPI's present-device
 enumeration, including after a fresh process starts, and return under the same
 instance ID on reconnect. Eight simultaneous observers must agree on each new

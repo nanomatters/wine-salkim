@@ -578,7 +578,7 @@ static HRESULT MMDevice_SetPropValue(const GUID *devguid, DWORD flow, REFPROPERT
     }
     RegCloseKey(regkey);
     TRACE("Writing %s returned %lu\n", debugstr_w(buffer), ret);
-    return hr;
+    return ret ? HRESULT_FROM_WIN32(ret) : hr;
 }
 
 /* pv will be overwritten, make sure it doesn't have allocated memory before. */
@@ -2131,7 +2131,50 @@ done:
     return hr;
 }
 
-static BOOL update_endpoint_format(MMDevice *device)
+/* The default endpoint keeps its GUID when the host changes sinks. Keep
+ * explicit speaker choices separate from the driver's changing layout. */
+static const WCHAR manual_speakers[] = L"WineManualSpeakers";
+
+static BOOL update_speakers(MMDevice *device, const PROPVARIANT *before, const PROPVARIANT *after)
+{
+    const WAVEFORMATEXTENSIBLE *format;
+    PROPVARIANT speakers = {VT_EMPTY};
+    DWORD manual, size = sizeof(manual);
+    WCHAR guid[39];
+    BOOL changed = FALSE;
+    LONG ret;
+
+    if (device->flow != eRender || after->vt != VT_BLOB || after->blob.cbSize < sizeof(*format)) return FALSE;
+    format = (const WAVEFORMATEXTENSIBLE *)after->blob.pBlobData;
+    if (format->Format.wFormatTag != WAVE_FORMAT_EXTENSIBLE || !format->dwChannelMask) return FALSE;
+
+    StringFromGUID2(&device->devguid, guid, ARRAY_SIZE(guid));
+    ret = RegGetValueW(key_render, guid, manual_speakers, RRF_RT_REG_DWORD, NULL, &manual, &size);
+    if (ret != ERROR_FILE_NOT_FOUND && (ret || manual)) return FALSE;
+    if (FAILED(MMDevice_GetPropValue(&device->devguid, eRender, &PKEY_AudioEndpoint_PhysicalSpeakers, &speakers)))
+        return FALSE;
+    if (ret == ERROR_FILE_NOT_FOUND)
+    {
+        /* Older prefixes did not record whether winecfg changed the mask.
+         * Preserve a layout that differs from the last published format. */
+        const WAVEFORMATEXTENSIBLE *old = (const WAVEFORMATEXTENSIBLE *)before->blob.pBlobData;
+        manual = speakers.vt == VT_UI4 && before->vt == VT_BLOB && before->blob.cbSize >= sizeof(*old) &&
+                 old->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE && speakers.ulVal != old->dwChannelMask;
+        if (RegSetKeyValueW(key_render, guid, manual_speakers, REG_DWORD, &manual, sizeof(manual)) || manual)
+            goto done;
+    }
+    if (speakers.vt != VT_UI4 || speakers.ulVal != format->dwChannelMask)
+    {
+        PROPVARIANT value = {VT_UI4};
+        value.ulVal = format->dwChannelMask;
+        changed = SUCCEEDED(MMDevice_SetPropValue(&device->devguid, eRender, &PKEY_AudioEndpoint_PhysicalSpeakers, &value));
+    }
+done:
+    PropVariantClear(&speakers);
+    return changed;
+}
+
+static BOOL update_endpoint_format(MMDevice *device, BOOL *speakers_changed)
 {
     PROPVARIANT before = {VT_EMPTY}, after = {VT_EMPTY};
     BOOL changed = FALSE;
@@ -2139,9 +2182,12 @@ static BOOL update_endpoint_format(MMDevice *device)
     MMDevice_GetPropValue(&device->devguid, device->flow, &PKEY_AudioEngine_DeviceFormat, &before);
     if (SUCCEEDED(set_format(device)) &&
         SUCCEEDED(MMDevice_GetPropValue(&device->devguid, device->flow, &PKEY_AudioEngine_DeviceFormat, &after)))
+    {
+        *speakers_changed = update_speakers(device, &before, &after);
         changed = before.vt != after.vt || (after.vt == VT_BLOB &&
                   (before.blob.cbSize != after.blob.cbSize ||
                    memcmp(before.blob.pBlobData, after.blob.pBlobData, after.blob.cbSize)));
+    }
     PropVariantClear(&before);
     PropVariantClear(&after);
     return changed;
@@ -2268,7 +2314,7 @@ static HRESULT refresh_endpoint_devices(unsigned int changes)
     {
         struct endpoint_update *update = &updates[i];
         unsigned int identity_changes = 0;
-        BOOL added, renamed;
+        BOOL added, renamed, speakers_changed = FALSE;
 
         EnterCriticalSection(&device_lock);
         LIST_FOR_EACH_ENTRY(device, &device_list, MMDevice, entry)
@@ -2301,13 +2347,16 @@ static HRESULT refresh_endpoint_devices(unsigned int changes)
         if (!added && (identity_changes & ENDPOINT_IDENTITY_CONTAINER))
             events[event_count++] = (struct endpoint_event){ENDPOINT_PROPERTY, device, 0,
                 *(const PROPERTYKEY *)&DEVPKEY_Device_ContainerId};
-        if (update_endpoint_format(device) && !added)
+        if (update_endpoint_format(device, &speakers_changed) && !added)
         {
             events[event_count++] = (struct endpoint_event){ENDPOINT_PROPERTY, device, 0,
                 PKEY_AudioEngine_DeviceFormat};
             events[event_count++] = (struct endpoint_event){ENDPOINT_PROPERTY, device, 0,
                 PKEY_AudioEngine_OEMFormat};
         }
+        if (speakers_changed && !added)
+            events[event_count++] = (struct endpoint_event){ENDPOINT_PROPERTY, device, 0,
+                PKEY_AudioEndpoint_PhysicalSpeakers};
     }
     EnterCriticalSection(&device_lock);
     MMDevice_def_play = new_defaults[eRender];
@@ -3002,6 +3051,29 @@ static HRESULT WINAPI MMDevPropStore_SetValue(IPropertyStore *iface, REFPROPERTY
     if (This->access != STGM_WRITE
         && This->access != STGM_READWRITE)
         return STG_E_ACCESSDENIED;
+    if (This->parent->flow == eRender && IsEqualPropertyKey(*key, PKEY_AudioEndpoint_PhysicalSpeakers) &&
+        (pv->vt == VT_EMPTY || (drvs.endpoint_notifications && pv->vt == VT_UI4)))
+    {
+        PROPVARIANT value = {VT_EMPTY};
+        DWORD manual = pv->vt != VT_EMPTY;
+        HANDLE mutex;
+        WCHAR guid[39];
+        HRESULT hr = S_OK;
+
+        if (!(mutex = lock_endpoint_registration())) return E_FAIL;
+        if (!manual) hr = get_driver_prop_value(&This->parent->devguid, key, &value);
+        if (SUCCEEDED(hr)) hr = MMDevice_SetPropValue(&This->parent->devguid, eRender, key, manual ? pv : &value);
+        if (SUCCEEDED(hr) && drvs.endpoint_notifications)
+        {
+            LONG ret;
+            StringFromGUID2(&This->parent->devguid, guid, ARRAY_SIZE(guid));
+            ret = RegSetKeyValueW(key_render, guid, manual_speakers, REG_DWORD, &manual, sizeof(manual));
+            hr = HRESULT_FROM_WIN32(ret);
+        }
+        PropVariantClear(&value);
+        unlock_endpoint_registration(mutex);
+        return hr;
+    }
     return MMDevice_SetPropValue(&This->parent->devguid, This->parent->flow, key, pv);
 }
 

@@ -55,6 +55,7 @@ struct DeviceInfo {
     WCHAR *id;
     PROPVARIANT name;
     int speaker_config;
+    BOOL speaker_changed;
 };
 
 static WCHAR g_drv_keyW[256] = L"Software\\Wine\\Drivers\\";
@@ -74,6 +75,7 @@ static const struct
     { IDS_AUDIO_SPEAKER_QUAD, KSAUDIO_SPEAKER_QUAD },
     { IDS_AUDIO_SPEAKER_STEREO, KSAUDIO_SPEAKER_STEREO },
     { IDS_AUDIO_SPEAKER_MONO, KSAUDIO_SPEAKER_MONO },
+    { IDS_AUDIO_SPEAKER_AUTO, 0 },
     { 0, 0 }
 };
 
@@ -114,9 +116,10 @@ static BOOL load_device(IMMDevice *dev, struct DeviceInfo *info)
             &PKEY_AudioEndpoint_PhysicalSpeakers, &pv);
 
     info->speaker_config = -1;
+    info->speaker_changed = FALSE;
     if(SUCCEEDED(hr) && pv.vt == VT_UI4){
         i = 0;
-        while (speaker_configs[i].text_id != 0) {
+        while (speaker_configs[i].speaker_mask) {
             if ((speaker_configs[i].speaker_mask & pv.ulVal) == speaker_configs[i].speaker_mask) {
                 info->speaker_config = i;
                 break;
@@ -485,9 +488,9 @@ static void apply_speaker_configs(void)
     }
 
     PropVariantInit(&pv);
-    pv.vt = VT_UI4;
-
     for (i = 0; i < num_render_devs; i++) {
+        if (!render_devs[i].speaker_changed) continue;
+
         hr = IMMDeviceEnumerator_GetDevice(devenum, render_devs[i].id, &dev);
 
         if(FAILED(hr)){
@@ -504,11 +507,14 @@ static void apply_speaker_configs(void)
         }
 
         pv.ulVal = speaker_configs[render_devs[i].speaker_config].speaker_mask;
+        pv.vt = pv.ulVal ? VT_UI4 : VT_EMPTY;
 
         hr = IPropertyStore_SetValue(ps, &PKEY_AudioEndpoint_PhysicalSpeakers, &pv);
 
         if (FAILED(hr))
             WARN("IPropertyStore_SetValue failed for %s: 0x%08lx\n", wine_dbgstr_w(render_devs[i].id), hr);
+        else
+            render_devs[i].speaker_changed = FALSE;
 
         IPropertyStore_Release(ps);
         IMMDevice_Release(dev);
@@ -579,11 +585,12 @@ AudioDlgProc (HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
                   idx = SendDlgItemMessageW(hDlg, IDC_SPEAKERCONFIG_SPEAKERS, CB_GETCURSEL, 0, 0);
                   dev = SendDlgItemMessageW(hDlg, IDC_LIST_AUDIO_DEVICES, LVM_GETNEXTITEM, -1, LVNI_SELECTED);
 
-                  if(dev < num_render_devs){
+                  if (dev < num_render_devs && idx < ARRAY_SIZE(speaker_configs) - 1){
                       WCHAR speaker_str[256];
                       LVITEMW lvitem;
 
                       render_devs[dev].speaker_config = idx;
+                      render_devs[dev].speaker_changed = TRUE;
 
                       LoadStringW(GetModuleHandleW(NULL), speaker_configs[idx].text_id,
                           speaker_str, ARRAY_SIZE(speaker_str));

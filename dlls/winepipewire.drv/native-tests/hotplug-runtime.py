@@ -68,10 +68,10 @@ def node_id(name):
     raise AssertionError('No private node ' + name)
 
 
-def add_node(name, description, media='Audio/Sink'):
+def add_node(name, description, media='Audio/Sink', positions='FL FR'):
     command('pw-cli', 'create-node', 'adapter', '{ factory.name=support.null-audio-sink '
             f'node.name={name} node.description={description} media.class={media} '
-            'audio.position=[FL FR] object.linger=true }')
+            f'audio.position=[{positions}] object.linger=true }}')
     return node_id(name)
 
 
@@ -253,6 +253,24 @@ try:
     assert str(args.runtime / 'lib/wine/x86_64-unix/winepipewire.so') in maps or \
            str(args.runtime / 'lib/wine/i386-unix/winepipewire.so') in maps, 'Wrong Unix backend'
     before = snapshot(2, 1)
+    assert request('speakers') == 'SPEAKERS 3 0'
+    surround = add_node('hotplug.surround', 'Surround', positions='FL FR FC LFE RL RR SL SR')
+    default('hotplug.surround')
+    changed = snapshot(3, 1, before, {4: 3})
+    assert request('speakers') == 'SPEAKERS 63f 1'
+    # Keep an explicit selection even when an intermediate sink matches it.
+    assert request('speakers 3') == 'SPEAKERS 3 1'
+    default('hotplug.base')
+    changed = snapshot(3, 1, changed, {4: 3})
+    default('hotplug.surround')
+    changed = snapshot(3, 1, changed, {4: 3})
+    assert request('speakers') == 'SPEAKERS 3 1'
+    assert request('speakers 0') == 'SPEAKERS 63f 1'
+    default('hotplug.base')
+    changed = snapshot(3, 1, changed, {4: 3})
+    assert request('speakers') == 'SPEAKERS 3 2'
+    command('pw-cli', 'destroy', str(surround))
+    before = snapshot(2, 1, changed, {3: 1})
     added = add_node('hotplug.new', 'HotplugNew')
     after = snapshot(3, 1, before, {2: 1, 5: 1})
     assert request('hold') == 'HOLD 0'
