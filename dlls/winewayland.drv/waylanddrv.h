@@ -1165,6 +1165,8 @@ void wayland_text_input_deinit(void);
 void wayland_data_device_init(void);
 void *wayland_import_files(void *data, size_t size, size_t *ret_size);
 void *wayland_export_files(void *data, size_t size, size_t *ret_size);
+void *wayland_import_html(void *data, size_t size, size_t *ret_size);
+void *wayland_export_html(void *data, size_t size, size_t *ret_size);
 
 /**********************************************************************
  *          Helpers

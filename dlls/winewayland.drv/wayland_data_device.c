@@ -78,6 +78,7 @@ static void wayland_data_offer_destroy(struct wayland_data_offer *data_offer);
 static void apply_selection(struct wayland_data_device *data_device,
                             struct wayland_data_offer *data_offer);
 static const WCHAR rich_text_formatW[] = {'R','i','c','h',' ','T','e','x','t',' ','F','o','r','m','a','t',0};
+static const WCHAR htmlW[] = {'H','T','M','L',' ','F','o','r','m','a','t',0};
 static const WCHAR pngW[] = {'P','N','G',0};
 static const WCHAR jfifW[] = {'J','F','I','F',0};
 static const WCHAR gifW[] = {'G','I','F',0};
@@ -221,6 +222,8 @@ static struct data_device_format supported_formats[] =
     {"text/plain;charset=utf-8", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
     {"text/plain", CF_UNICODETEXT, NULL, export_unicode_text, import_unicode_text},
     {"text/uri-list", CF_HDROP, NULL, wayland_export_files, wayland_import_files},
+    {"text/html", 0, htmlW, wayland_export_html, wayland_import_html},
+    {"text/html;charset=utf-8", 0, htmlW, wayland_export_html, wayland_import_html},
     {"text/rtf", 0, rich_text_formatW, export_data, import_data},
     {"image/tiff", CF_TIFF, NULL, export_data, import_data},
     {"image/png", 0, pngW, export_data, import_data},

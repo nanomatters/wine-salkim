@@ -23,6 +23,7 @@
 #include "config.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -198,4 +199,94 @@ failed:
     wl_array_release(&uris);
     free(wide);
     return NULL;
+}
+
+/* CF_HTML offsets are byte positions from the start of the header, even
+ * when the selected fragment contains multi-byte characters. */
+void *wayland_import_html(void *data, size_t size, size_t *ret_size)
+{
+    static const char header[] = "Version:1.0\r\nStartHTML:%010u\r\nEndHTML:%010u\r\n"
+                                 "StartFragment:%010u\r\nEndFragment:%010u\r\n";
+    static const char prefix[] = "<html><body><!--StartFragment-->";
+    static const char suffix[] = "<!--EndFragment--></body></html>";
+    static const char start_marker[] = "<!--StartFragment-->", end_marker[] = "<!--EndFragment-->";
+    const char *html = data, *start, *end;
+    unsigned int offset, length, first, last;
+    char *result;
+
+    if (!size || size > INT_MAX) return NULL;
+    if (!html[size - 1]) size--;
+    if (size >= 3 && !memcmp(html, "\xef\xbb\xbf", 3))
+    {
+        html += 3;
+        size -= 3;
+    }
+    if (!size || memchr(html, 0, size)) return NULL;
+    offset = snprintf(NULL, 0, header, 0u, 0u, 0u, 0u);
+    start = memmem(html, size, start_marker, sizeof(start_marker) - 1);
+    end = memmem(html, size, end_marker, sizeof(end_marker) - 1);
+    if (start && end && end - start >= (int)sizeof(start_marker) - 1)
+    {
+        first = offset + (start - html) + sizeof(start_marker) - 1;
+        last = offset + (end - html);
+        length = offset + size;
+    }
+    else
+    {
+        start = NULL;
+        first = offset + sizeof(prefix) - 1;
+        last = first + size;
+        length = last + sizeof(suffix) - 1;
+    }
+    if (!(result = malloc(length + 1))) return NULL;
+    snprintf(result, offset + 1, header, offset, length, first, last);
+    if (start) memcpy(result + offset, html, size);
+    else
+    {
+        memcpy(result + offset, prefix, sizeof(prefix) - 1);
+        memcpy(result + first, html, size);
+        memcpy(result + last, suffix, sizeof(suffix) - 1);
+    }
+    result[length] = 0;
+    *ret_size = length + 1;
+    return result;
+}
+
+static BOOL html_offset(const char *p, const char *end, size_t *offset)
+{
+    size_t value = 0;
+
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p == end) return FALSE;
+    for (; p < end; p++)
+    {
+        if (*p < '0' || *p > '9' || value > (INT_MAX - (unsigned int)(*p - '0')) / 10) return FALSE;
+        value = value * 10 + *p - '0';
+    }
+    *offset = value;
+    return TRUE;
+}
+
+void *wayland_export_html(void *data, size_t size, size_t *ret_size)
+{
+    const char *p = data, *end = p + size, *line;
+    size_t first = SIZE_MAX, last = SIZE_MAX;
+    void *result;
+
+    while (p < end && *p && *p != '<')
+    {
+        line = p;
+        while (p < end && *p && *p != '\n' && *p != '\r') p++;
+        if (p - line >= 14 && !memcmp(line, "StartFragment:", 14) &&
+            !html_offset(line + 14, p, &first)) return NULL;
+        if (p - line >= 12 && !memcmp(line, "EndFragment:", 12) &&
+            !html_offset(line + 12, p, &last)) return NULL;
+        while (p < end && (*p == '\n' || *p == '\r')) p++;
+        if (first != SIZE_MAX && last != SIZE_MAX) break;
+    }
+    if (first < (size_t)(p - (const char *)data) || first >= last || last > size ||
+        memchr((char *)data + first, 0, last - first)) return NULL;
+    if (!(result = malloc(last - first))) return NULL;
+    *ret_size = last - first;
+    return memcpy(result, (char *)data + first, *ret_size);
 }

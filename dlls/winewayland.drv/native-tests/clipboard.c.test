@@ -74,6 +74,35 @@ static void test_files(void)
 }
 
 
+static void test_html(void)
+{
+    char fragment[] = "<b>hello \xce\xa9</b>";
+    char full[] = "<body>pre<!--StartFragment--><b>hello \xce\xa9</b><!--EndFragment-->post</body>";
+    char overflow[] = "StartFragment:0000000047\nEndFragment:99999999999999\n";
+    char reversed[] = "StartFragment:60\nEndFragment:33\n";
+    char *html, *result;
+    unsigned int i, start, end, first, last;
+    size_t len, size;
+
+    for (i = 0; i < 2; i++)
+    {
+        html = wayland_import_html(i ? full : fragment, i ? sizeof(full) - 1 : sizeof(fragment), &size);
+        assert(html && html[size - 1] == 0);
+        assert(sscanf(html, "Version:1.0 StartHTML:%u EndHTML:%u StartFragment:%u EndFragment:%u",
+                      &start, &end, &first, &last) == 4);
+        assert(end == size - 1 && start < first && last < end && html[start] == '<');
+        assert(last - first == strlen(fragment) && !memcmp(html + first, fragment, strlen(fragment)));
+        assert(!wayland_export_html(html, last - 1, &len));
+        result = wayland_export_html(html, size, &len);
+        assert(result && len == strlen(fragment) && !memcmp(result, fragment, len));
+        free(result);
+        free(html);
+    }
+    assert(!wayland_export_html(overflow, sizeof(overflow), &len));
+    assert(!wayland_export_html(reversed, sizeof(reversed), &len));
+    assert(!wayland_import_html("ab\0cd", 5, &len));
+}
+
 int main(void)
 {
     struct wayland_data_offer *offer;
@@ -83,6 +112,7 @@ int main(void)
     int fd;
 
     test_files();
+    test_html();
     assert(data_device_format_for_mime_type("text/uri-list")->clipboard_format == CF_HDROP);
     for (backend = 0; backend < 3; backend++)
     {
