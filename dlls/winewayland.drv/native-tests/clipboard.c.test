@@ -20,6 +20,9 @@ static void receive(int protocol, const char *mime, int fd)
 #define zwlr_data_control_offer_v1_destroy(o) ((void)0)
 #define wl_display_flush(display) ((void)0)
 #include "../wayland_data_device.c"
+#undef NtCurrentTeb
+#define NtCurrentTeb() (&(TEB){.Peb = &(PEB){0}})
+#include "../wayland_data_formats.c"
 
 struct wayland process_wayland;
 int __wine_dbg_header(enum __wine_debug_class cls, struct __wine_debug_channel *channel,
@@ -27,6 +30,49 @@ int __wine_dbg_header(enum __wine_debug_class cls, struct __wine_debug_channel *
 int __wine_dbg_output(const char *str) { return 0; }
 NTSTATUS WINAPI RtlUnicodeToUTF8N(char *s, DWORD n, DWORD *size, const WCHAR *w, DWORD count) { abort(); }
 NTSTATUS WINAPI RtlUTF8ToUnicodeN(WCHAR *w, DWORD n, DWORD *size, const char *s, DWORD count) { abort(); }
+void WINAPI RtlInitCodePageTable(USHORT *p, CPTABLEINFO *t) { abort(); }
+NTSTATUS WINAPI RtlCustomCPToUnicodeN(CPTABLEINFO *c, WCHAR *w, DWORD n, DWORD *size, const char *s, DWORD count) { abort(); }
+
+NTSTATUS ntdll_get_dos_file_name(const char *path, WCHAR **dos, UINT mode)
+{
+    size_t i;
+    assert(mode == FILE_OPEN && path[0] == '/');
+    *dos = malloc((strlen(path) + 1) * sizeof(WCHAR));
+    for (i = 0; i <= strlen(path); ++i) (*dos)[i] = (unsigned char)path[i];
+    return 0;
+}
+
+NTSTATUS ntdll_get_unix_file_name(const WCHAR *dos, char **path, UINT mode)
+{
+    size_t i;
+    assert(mode == FILE_OPEN);
+    *path = malloc(lstrlenW(dos) + 1);
+    for (i = 0; dos[i]; ++i) (*path)[i] = dos[i];
+    (*path)[i] = 0;
+    return 0;
+}
+
+static void test_files(void)
+{
+    char input[] = "#ignore\r\nfile:///a%20%2b%23%25\nfile://localhost/b\r\nfile:/%CE%A9";
+    char invalid[] = "file://host/a\nfile:///x%00a\nfile:///bad%xx\nhttps://example.org\nfile:/%\n";
+    const char expected[] = "file:///a%20%2B%23%25\r\nfile:///b\r\nfile:///%CE%A9\r\n";
+    DROPFILES *drop;
+    size_t size, len, i;
+    char *uri;
+
+    assert(!wayland_import_files(invalid, sizeof(invalid) - 1, &size));
+    drop = wayland_import_files(input, sizeof(input) - 1, &size);
+    assert(drop && drop->fWide && drop->pFiles == sizeof(*drop));
+    uri = wayland_export_files(drop, size, &len);
+    assert(uri && len == sizeof(expected) - 1 && !memcmp(uri, expected, len));
+    free(uri);
+    for (i = 0; i < size; i++) assert(!wayland_export_files(drop, i, &len));
+    drop->pFiles = 0xffffffff;
+    assert(!wayland_export_files(drop, size, &len));
+    free(drop);
+}
+
 
 int main(void)
 {
@@ -36,6 +82,8 @@ int main(void)
     char name[sizeof(text)], buf[3];
     int fd;
 
+    test_files();
+    assert(data_device_format_for_mime_type("text/uri-list")->clipboard_format == CF_HDROP);
     for (backend = 0; backend < 3; backend++)
     {
         process_wayland.ext_data_control_manager_v1 = backend == 1 ? (void *)1 : NULL;
