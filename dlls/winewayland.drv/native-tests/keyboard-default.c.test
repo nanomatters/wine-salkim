@@ -994,6 +994,8 @@ static void test_input_context_layout(void)
 
 static void test_key_name_fallback(void)
 {
+    static WCHAR ctrl[] = {'C','t','r','l',0};
+    static VSC_LPWSTR defaults[] = {{0x1d,ctrl},{0,NULL}};
     static WCHAR right[] = {'R',0};
     static VSC_LPWSTR names[] = {{0x1d,right},{0,NULL}};
     static VSC_VK extended[] = {{0x1d,VK_RCONTROL},{0,0}};
@@ -1002,7 +1004,13 @@ static void test_key_name_fallback(void)
     reset();
     set_current_xkb_group(0);
     select_thread(1);
+    kbdus_tables.pKeyNames = defaults;
     layouts[0].tables.pKeyNames = empty_names;
+    assert(NtUserGetKeyNameText(0x15 << 16, name, ARRAY_SIZE(name)) == 1);
+    assert(name[0] == 'Z' && !name[1]);
+    assert(!NtUserGetKeyNameText(0x115 << 16, name, ARRAY_SIZE(name)));
+    assert(!name[0]);
+    name[0] = 0x1234;
     assert(!NtUserGetKeyNameText(0x15 << 16, name + 1, 1));
     assert(name[0] == 0x1234 && !name[1] && name[2] == 0x9abc);
     name[1] = 0x5678;
@@ -1015,6 +1023,11 @@ static void test_key_name_fallback(void)
     layouts[0].tables.pVSCtoVK_E0 = extended;
     assert(NtUserGetKeyNameText(0x31d << 16, name, ARRAY_SIZE(name)) == 1);
     assert(name[0] == 'R' && !name[1]);
+    scan_maps[0][0x1d] = VK_LCONTROL;
+    assert(NtUserGetKeyNameText(0x11d << 16, name, ARRAY_SIZE(name)) == 1);
+    assert(name[0] == 'R' && !name[1]);
+    assert(NtUserGetKeyNameText(0x31d << 16, name, ARRAY_SIZE(name)) == 2);
+    assert(name[0] == 'C' && name[1] == 't' && !name[2]);
     layouts[0].tables.pVSCtoVK_E0 = NULL;
     assert(layouts[0].refs == 1);
 }

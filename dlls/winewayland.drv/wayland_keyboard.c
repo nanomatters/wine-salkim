@@ -52,10 +52,6 @@ struct layout
     WORD layout_id;
 
     KBDTABLES tables;
-    VSC_LPWSTR key_names[0x100];
-    VSC_LPWSTR key_names_ext[0x200];
-    WCHAR *key_names_str;
-
     DEADKEY *deadkeys;
     WCHAR **deadkey_names;
 
@@ -159,6 +155,28 @@ static const USHORT scan2vk_brazil[0x280] =
     T1D, T1E, T1F, T20, T21, T22, T23, T24, T25, T26, T27, T28, T29,
     T2A, VK_OEM_102, T2C, T2D, T2E, T2F, T30, T31, T32, T33, T34, T35,
     EXTRA_SCAN2VK
+};
+
+/* Additional keys whose scan codes have no name in win32u's default tables. */
+static VSC_LPWSTR extra_names[] =
+{
+    {0x59, u"Clear"}, {0x63, u"Help"},
+    {0x64, u"F13"}, {0x65, u"F14"}, {0x66, u"F15"}, {0x67, u"F16"},
+    {0x68, u"F17"}, {0x69, u"F18"}, {0x6a, u"F19"}, {0x6b, u"F20"},
+    {0x6c, u"F21"}, {0x6d, u"F22"}, {0x6e, u"F23"}, {0x76, u"F24"},
+    {0}
+};
+
+static VSC_LPWSTR extra_names_ext[] =
+{
+    {0x10, u"Previous Track"}, {0x19, u"Next Track"}, {0x20, u"Mute"},
+    {0x21, u"Launch App 2"}, {0x22, u"Play/Pause"}, {0x24, u"Stop"},
+    {0x2e, u"Volume Down"}, {0x30, u"Volume Up"}, {0x32, u"Browser Home"},
+    {0x5e, u"Power"}, {0x5f, u"Sleep"}, {0x65, u"Browser Search"},
+    {0x66, u"Browser Favorites"}, {0x67, u"Browser Refresh"}, {0x68, u"Browser Stop"},
+    {0x69, u"Browser Forward"}, {0x6a, u"Browser Back"}, {0x6b, u"Launch App 1"},
+    {0x6c, u"Mail"}, {0x6d, u"Media Select"},
+    {0}
 };
 
 static WORD key2scan(UINT key)
@@ -431,9 +449,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     unsigned int mod, keyc, len, names_len, min_keycode, max_keycode, deadkeys_len, deadkey_names_len;
     struct xkb_state *xkb_state = xkb_state_new(xkb_keymap);
     xkb_mod_mask_t shift_mask, control_mask, altgr_mask, capslock_mask, numlock_mask;
-    VSC_LPWSTR *names_entry, *names_ext_entry;
     VSC_VK *vsc2vk_e0_entry, *vsc2vk_e1_entry;
-    WCHAR *names_str;
     VK_TO_WCHARS8 *vk2wchars_entry;
     struct layout *layout;
     const USHORT *scan2vk;
@@ -448,13 +464,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     LIST_FOR_EACH_ENTRY(layout, &xkb_layouts, struct layout, entry)
         if (layout->lang == lang) index++;
 
-    for (names_len = 0, keyc = min_keycode; keyc <= max_keycode; keyc++)
-    {
-        const xkb_keysym_t *keysym;
-        if (!xkb_keymap_key_get_syms_by_level(xkb_keymap, keyc, xkb_group, 0, &keysym)) continue;
-        names_len += xkb_keysym_get_name(*keysym, NULL, 0) + 1;
-    }
-
+    names_len = 0;
     /* both tables are zero-terminated */
     deadkeys_len = sizeof(DEADKEY);
     deadkey_names_len = 2 * sizeof(WCHAR*);
@@ -491,19 +501,16 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     layout->ref = 1;
 
     ptr = (char *)(layout + 1);
-    layout->xkb_layout = strcpy(ptr, xkb_layout);
-    ptr += len;
-
-    layout->deadkeys = (void *)ptr;
-    ptr += deadkeys_len;
     layout->deadkey_names = (void *)ptr;
     ptr += deadkey_names_len;
+    layout->deadkeys = (void *)ptr;
+    ptr += deadkeys_len;
+    layout->xkb_layout = strcpy(ptr + names_len, xkb_layout);
 
     layout->xkb_group = xkb_group;
     layout->lang = lang;
     layout->index = index;
     if (index) layout->layout_id = next_layout_id++;
-    layout->key_names_str = names_str = (void *)ptr;
 
     switch (lang)
     {
@@ -515,8 +522,8 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     }
     if (strstr(xkb_layout, "dvorak")) scan2vk = scan2vk_dvorak;
 
-    layout->tables.pKeyNames = layout->key_names;
-    layout->tables.pKeyNamesExt = layout->key_names_ext;
+    layout->tables.pKeyNames = extra_names;
+    layout->tables.pKeyNamesExt = extra_names_ext;
     layout->tables.bMaxVSCtoVK = 0xff;
     layout->tables.pusVSCtoVK = layout->vsc2vk;
     layout->tables.pVSCtoVK_E0 = layout->vsc2vk_e0;
@@ -549,32 +556,9 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     }
     layout->modifiers.wMaxModBits = 7;
 
-    names_entry = layout->tables.pKeyNames;
-    names_ext_entry = layout->tables.pKeyNamesExt;
     vsc2vk_e0_entry = layout->tables.pVSCtoVK_E0;
     vsc2vk_e1_entry = layout->tables.pVSCtoVK_E1;
     vk2wchars_entry = layout->vk_to_wchars8;
-
-    for (keyc = min_keycode; keyc <= max_keycode; keyc++)
-    {
-        WORD scan = key2scan(keyc - 8);
-        const xkb_keysym_t *keysym;
-        VSC_LPWSTR *entry;
-        char name[256];
-
-        if (!xkb_keymap_key_get_syms_by_level(xkb_keymap, keyc, xkb_group, 0, &keysym)) continue;
-        len = xkb_keysym_get_name(*keysym, name, sizeof(name));
-
-        if (!(scan & 0xff) || !len) continue;
-        if (!(scan & 0x300)) entry = names_entry++;
-        else entry = names_ext_entry++;
-
-        entry->vsc = (BYTE)scan;
-        entry->pwsz = names_str;
-        names_str += ntdll_umbstowcs(name, len + 1, entry->pwsz, len + 1);
-
-        TRACE("keyc %#04x, scan %#04x -> name %s\n", keyc, scan, debugstr_w(entry->pwsz));
-    }
 
     for (keyc = min_keycode; keyc <= max_keycode; keyc++)
     {
@@ -705,6 +689,7 @@ static void add_xkb_layout(const char *xkb_layout, struct xkb_keymap *xkb_keymap
     {
         DEADKEY *deadkey = layout->deadkeys;
         WCHAR **deadkey_name = layout->deadkey_names;
+        WCHAR *names_str = (void *)ptr;
         struct xkb_compose_table_iterator *compose_iter = xkb_compose_table_iterator_new(xkb_compose);
         struct xkb_compose_table_entry *compose_entry;
         while ((compose_entry = xkb_compose_table_iterator_next(compose_iter)))

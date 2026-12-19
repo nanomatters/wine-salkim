@@ -61,7 +61,8 @@ def main():
           "WAYLAND_ReleaseKbdTables")),
         ("TRANSLATION_FUNCTIONS", input_source,
          ("kbd_tables_init_vsc2vk", "kbd_tables_init_vk2char", "kbd_tables_get_mod_num",
-          "kbd_tables_vkey_to_wchar", "NtUserMapVirtualKeyEx", "NtUserGetKeyNameText", "NtUserToUnicodeEx")),
+          "kbd_tables_vkey_to_wchar", "NtUserMapVirtualKeyEx", "kbd_tables_key_name",
+          "NtUserGetKeyNameText", "NtUserToUnicodeEx")),
     ):
         test = test.replace("/* " + marker + " */",
                             "\n\n".join(function(source, name) for name in names))

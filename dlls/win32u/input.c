@@ -1395,6 +1395,15 @@ done:
     return vkey;
 }
 
+static const WCHAR *kbd_tables_key_name( const KBDTABLES *tables, UINT code )
+{
+    const VSC_LPWSTR *name = code < 0x100 ? tables->pKeyNames : tables->pKeyNamesExt;
+
+    for (; name && name->vsc; name++)
+        if (name->vsc == (BYTE)code) return name->pwsz;
+    return NULL;
+}
+
 /****************************************************************************
  *	     NtUserGetKeyNameText    (win32u.@)
  */
@@ -1404,7 +1413,7 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
     HKL layout = NtUserGetKeyboardLayout( 0 );
     const KBDTABLES *kbd_tables;
     BYTE state[0x100] = {0};
-    VSC_LPWSTR *key_name;
+    const WCHAR *name = NULL;
     USHORT vsc2vk[0x300];
     BOOL is_dead;
     WCHAR wch;
@@ -1438,31 +1447,35 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
         }
     }
 
-    if (code < 0x100) key_name = kbd_tables->pKeyNames;
-    else key_name = kbd_tables->pKeyNamesExt;
-    while (key_name->vsc && key_name->vsc != (BYTE)code) key_name++;
-
-    wch = kbd_tables_vkey_to_wchar( kbd_tables, vsc2vk[code], state, &is_dead );
+    vkey = vsc2vk[code] & 0xff;
+    wch = kbd_tables_vkey_to_wchar( kbd_tables, vkey, state, &is_dead );
     if (wch != WCH_NONE && is_dead)
     {
         WCHAR **names = kbd_tables->pKeyNamesDead;
-        while (names[0] && *names[0] != wch) names += 2;
-        if (names[0])
-        {
-            len = min( size - 1, wcslen( names[1] ));
-            memcpy( buffer, names[1], len * sizeof(WCHAR) );
-        }
+        for (; names && names[0]; names += 2)
+            if (*names[0] == wch)
+            {
+                name = names[1];
+                break;
+            }
     }
-    else if (key_name->vsc == (BYTE)code && key_name->pwsz)
+    else
     {
-        len = min( size - 1, wcslen( key_name->pwsz ) );
-        memcpy( buffer, key_name->pwsz, len * sizeof(WCHAR) );
+        /* Drivers can supply just the names which differ from the standard keyboard. */
+        name = kbd_tables_key_name( kbd_tables, code );
+        if (!name && kbd_tables != &kbdus_tables && (vkey || code >= 0x100))
+            name = kbd_tables_key_name( &kbdus_tables, code );
     }
-    else if (size > 1)
+
+    if (name)
     {
-        vkey = NtUserMapVirtualKeyEx( code & 0xff, MAPVK_VSC_TO_VK, layout );
-        buffer[0] = NtUserMapVirtualKeyEx( vkey, MAPVK_VK_TO_CHAR, layout );
-        len = buffer[0] ? 1 : 0;
+        len = min( size - 1, wcslen( name ));
+        memcpy( buffer, name, len * sizeof(WCHAR) );
+    }
+    else if (size > 1 && !is_dead)
+    {
+        if (vkey >= 'A' && vkey <= 'Z') buffer[len++] = vkey;
+        else if (wch && wch != WCH_NONE) buffer[len++] = wch;
     }
     buffer[len] = 0;
 
