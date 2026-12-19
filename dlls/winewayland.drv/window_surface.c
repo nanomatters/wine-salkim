@@ -94,8 +94,6 @@ struct wayland_window_surface
     BOOL occlusion_clipped;
 };
 
-static LONGLONG volatile gdi_overlay_next_producer_id;
-
 static struct wayland_window_surface *wayland_window_surface_cast(
     struct window_surface *window_surface)
 {
@@ -251,13 +249,13 @@ static void wayland_gdi_overlay_reset(HWND hwnd, struct wayland_gdi_overlay_prod
 static BOOL wayland_gdi_overlay_ensure_channel(HWND hwnd, struct wayland_gdi_overlay_producer *producer)
 {
     HANDLE handle = 0;
-    LONGLONG producer_id;
     int fd = -1;
 
     if (producer->lost) return FALSE;
     if (producer->channel_fd >= 0) return TRUE;
 
-    if (wine_hwnd_dmabuf_get_gdi_overlay_channel(hwnd, &handle) != HWND_DMABUF_OK || !handle)
+    if (!(producer->producer_unique_id = wine_hwnd_dmabuf_alloc_producer_id()) ||
+        wine_hwnd_dmabuf_get_gdi_overlay_channel(hwnd, &handle) != HWND_DMABUF_OK || !handle)
     {
         producer->lost = TRUE;
         TRACE("gdi_overlay hwnd=%p failed to open producer channel\n", hwnd);
@@ -274,9 +272,6 @@ static BOOL wayland_gdi_overlay_ensure_channel(HWND hwnd, struct wayland_gdi_ove
         return FALSE;
     }
 
-    producer_id = InterlockedIncrement64(&gdi_overlay_next_producer_id);
-    if (!producer_id) producer_id = InterlockedIncrement64(&gdi_overlay_next_producer_id);
-    producer->producer_unique_id = producer_id;
     producer->channel_fd = fd;
     TRACE("gdi_overlay hwnd=%p opened producer channel fd=%d producer=%s\n",
           hwnd, fd, wine_dbgstr_longlong(producer->producer_unique_id));

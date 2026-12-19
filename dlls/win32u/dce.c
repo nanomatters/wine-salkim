@@ -92,7 +92,6 @@ struct foreign_gdi_surface
 
 static struct list foreign_gdi_surfaces = LIST_INIT( foreign_gdi_surfaces );
 static pthread_mutex_t foreign_gdi_lock = PTHREAD_MUTEX_INITIALIZER;
-static LONGLONG volatile foreign_gdi_next_producer_id;
 
 static void init_background_erase_key(void)
 {
@@ -211,21 +210,17 @@ static void foreign_gdi_surface_close_channel( struct foreign_gdi_surface *surfa
 
 static BOOL foreign_gdi_surface_ensure_channel( struct foreign_gdi_surface *surface )
 {
-    LONGLONG producer_id;
-
     if (surface->lost) return FALSE;
     if (surface->channel_fd >= 0) return TRUE;
 
-    if ((surface->channel_fd = hwnd_dmabuf_open_channel( surface->hwnd )) < 0)
+    if (!(surface->producer_unique_id = wine_hwnd_dmabuf_alloc_producer_id()) ||
+        (surface->channel_fd = hwnd_dmabuf_open_channel( surface->hwnd )) < 0)
     {
         surface->lost = TRUE;
         TRACE( "foreign_gdi hwnd=%p failed to open producer channel\n", surface->hwnd );
         return FALSE;
     }
 
-    producer_id = InterlockedIncrement64( &foreign_gdi_next_producer_id );
-    if (!producer_id) producer_id = InterlockedIncrement64( &foreign_gdi_next_producer_id );
-    surface->producer_unique_id = producer_id;
     surface->ring_generation++;
     if (!surface->ring_generation) surface->ring_generation++;
     TRACE( "foreign_gdi hwnd=%p opened producer channel fd=%d producer=%s generation=%u\n",

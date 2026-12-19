@@ -129,6 +129,33 @@ for option in "" GPU_FIRST=1; do
 done
 ```
 
+## Renderer restart on a persistent child window
+
+Run with DXVK on Wayland. The red renderer exits without releasing its
+swapchain. The next process presents green to the same child window.
+Both start with generation one, so the owner needs distinct producer IDs
+to tell their buffers apart. Check that it imports the first frame twice.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -x c producer-restart.c.test -x none \
+    -o /tmp/producer-restart.exe -ld3d11 -ldxguid -lgdi32 -luser32
+log=$(mktemp)
+env -u DISPLAY WINE_GRAPHICS_DRIVER=wayland DXVK_LOG_PATH=none \
+    WINEDEBUG=-all,+timestamp,+waylanddrv,+dmabuf \
+    wine /tmp/producer-restart.exe 2>"$log" || exit 1
+awk '
+    /managed_present send .* frame=1 / {
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /^producer=/) ids[$i] = 1
+    }
+    /cache-miss import slot=.* frame_seq=1$/ { imports++ }
+    END {
+        for (id in ids) count++
+        exit !(count == 2 && !ids["producer=0"] && imports == 2)
+    }
+' "$log" || exit 1
+```
+
 ## Owned popup placement and teardown
 
 Run on an unobstructed Wayland desktop at 100% scale. The probe checks focus

@@ -25,6 +25,16 @@
 #define HWND_DMABUF_HOST_CAP_PRESENTATION_FEEDBACK 0x00000004
 #define HWND_DMABUF_HOST_CAP_CROSS_DEVICE      0x00000008
 
+/* Imported slots can outlive the process that supplied them. All producers,
+ * including those in different DLLs, must use the same server-wide namespace. */
+static inline UINT64 wine_hwnd_dmabuf_alloc_producer_id(void)
+{
+    LUID luid;
+
+    if (NtAllocateLocallyUniqueId( &luid )) return 0;
+    return ((UINT64)(UINT32)luid.HighPart << 32) | luid.LowPart;
+}
+
 enum hwnd_dmabuf_consumer_state
 {
     HWND_DMABUF_CONSUMER_UNKNOWN,

@@ -28,8 +28,6 @@
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 
-static LONGLONG volatile wined3d_gl_hwnd_dmabuf_next_producer_id;
-
 static void wined3d_gl_hwnd_dmabuf_cleanup(struct wined3d_swapchain_gl *swapchain_gl);
 
 static BOOL set_window_present_rect(HWND hwnd, UINT x, UINT y, UINT width, UINT height)
@@ -929,7 +927,7 @@ static BOOL wined3d_gl_hwnd_dmabuf_ensure_channel(struct wined3d_swapchain_gl *s
 {
     struct wined3d_gl_hwnd_dmabuf_ring *ring = &swapchain_gl->hwnd_dmabuf;
     HWND hwnd = swapchain_gl->s.win_handle;
-    LONGLONG producer_id;
+    uint64_t producer_id;
     unsigned int i;
     int channel_fd;
 
@@ -946,7 +944,8 @@ static BOOL wined3d_gl_hwnd_dmabuf_ensure_channel(struct wined3d_swapchain_gl *s
         return TRUE;
     wined3d_gl_hwnd_dmabuf_close_channel(ring);
 
-    if (!wined3d_gl_hwnd_dmabuf_query_caps(ring, hwnd))
+    if (!wined3d_gl_hwnd_dmabuf_query_caps(ring, hwnd)
+            || !(producer_id = wine_hwnd_dmabuf_alloc_producer_id()))
         return FALSE;
 
     channel_fd = gl_info->p_wglWineHwndDmaBufOpenProducerWINE(hwnd);
@@ -955,10 +954,6 @@ static BOOL wined3d_gl_hwnd_dmabuf_ensure_channel(struct wined3d_swapchain_gl *s
         wined3d_gl_hwnd_dmabuf_clear_caps(ring);
         return FALSE;
     }
-
-    producer_id = InterlockedIncrement64(&wined3d_gl_hwnd_dmabuf_next_producer_id);
-    if (!producer_id)
-        producer_id = InterlockedIncrement64(&wined3d_gl_hwnd_dmabuf_next_producer_id);
 
     ring->channel_fd = channel_fd;
     ring->channel_hwnd = hwnd;

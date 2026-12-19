@@ -359,7 +359,6 @@ static pthread_mutex_t nvidia_wayland_instance_lock = PTHREAD_MUTEX_INITIALIZER;
  * instance accumulates deferred host instances until process teardown. */
 static struct list delayed_nvidia_wayland_host_instances = LIST_INIT( delayed_nvidia_wayland_host_instances );
 static unsigned int nvidia_wayland_instance_count;
-static LONGLONG managed_next_producer_id;
 static LONGLONG fullscreen_next_owner;
 
 enum wine_managed_image_layout
@@ -4818,9 +4817,6 @@ static VkResult managed_swapchain_create( struct vulkan_device *device, struct s
     managed->alpha_mode = (fourcc == vk_format_to_drm_fourcc( create_info->imageFormat, TRUE ))
                           ? HWND_DMABUF_ALPHA_MODE_IGNORE : HWND_DMABUF_ALPHA_MODE_UNSPECIFIED;
     managed->next_release_token = 0;
-    managed->producer_unique_id = InterlockedIncrement64( &managed_next_producer_id );
-    if (!managed->producer_unique_id)
-        managed->producer_unique_id = InterlockedIncrement64( &managed_next_producer_id );
     managed->ring_generation = 1;
 
     status = hwnd_dmabuf_set_pending( managed->hwnd, TRUE );
@@ -4869,6 +4865,11 @@ allocate_images:
     }
     managed->channel_registered = TRUE;
     managed->pending_registered = FALSE;
+    if (!(managed->producer_unique_id = wine_hwnd_dmabuf_alloc_producer_id()))
+    {
+        managed_free( device, managed );
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     {
         struct stat channel_stat;
 

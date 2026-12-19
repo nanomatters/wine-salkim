@@ -1,0 +1,97 @@
+/* Replace a GPU process without replacing the child HWND or its Wayland host. */
+#define COBJMACROS
+#include <windows.h>
+#include <d3d11.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void check(BOOL success, const char *what)
+{
+    if (success) return;
+    fprintf(stderr, "%s failed\n", what);
+    exit(1);
+}
+
+static void render(HWND hwnd, BOOL green)
+{
+    static const float red[] = {1, 0, 0, 1}, lime[] = {0, 1, 0, 1};
+    DXGI_SWAP_CHAIN_DESC desc = {.BufferDesc = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM},
+                                 .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                                 .BufferCount = 2, .OutputWindow = hwnd, .Windowed = TRUE,
+                                 .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
+    ID3D11RenderTargetView *view;
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *buffer;
+    ID3D11Device *device;
+    IDXGISwapChain *chain;
+    unsigned int i;
+
+    check(SUCCEEDED(D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+                    NULL, 0, D3D11_SDK_VERSION, &desc, &chain, &device, NULL, &context)), "swapchain");
+    check(SUCCEEDED(IDXGISwapChain_GetBuffer(chain, 0, &IID_ID3D11Texture2D, (void **)&buffer)), "buffer");
+    check(SUCCEEDED(ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &view)), "view");
+
+    for (i = 0; i < 24; ++i)
+    {
+        ID3D11DeviceContext_ClearRenderTargetView(context, view, green ? lime : red);
+        check(SUCCEEDED(IDXGISwapChain_Present(chain, 1, 0)), "Present");
+        Sleep(30);
+    }
+
+    /* Simulate a renderer crash while the host still has the slots cached. */
+    if (!green) TerminateProcess(GetCurrentProcess(), 0);
+    ID3D11RenderTargetView_Release(view);
+    ID3D11Texture2D_Release(buffer);
+    IDXGISwapChain_Release(chain);
+    ID3D11DeviceContext_Release(context);
+    ID3D11Device_Release(device);
+}
+
+int main(int argc, char **argv)
+{
+    WNDCLASSA wc = {.hInstance = GetModuleHandleA(NULL), .lpfnWndProc = DefWindowProcA,
+                    .lpszClassName = "RestartRenderer", .hbrBackground = GetStockObject(WHITE_BRUSH)};
+    STARTUPINFOA startup = {.cb = sizeof(startup)};
+    char path[MAX_PATH], cmd[MAX_PATH + 32];
+    DWORD len, start, result, status;
+    PROCESS_INFORMATION process;
+    HWND host, child;
+    unsigned int i;
+    MSG msg;
+
+    if (argc == 3)
+    {
+        render((HWND)(UINT_PTR)strtoull(argv[1], NULL, 16), atoi(argv[2]));
+        return 0;
+    }
+
+    len = GetModuleFileNameA(NULL, path, sizeof(path));
+    check(len && len < sizeof(path), "executable path");
+    check(RegisterClassA(&wc), "RegisterClass");
+    host = CreateWindowA(wc.lpszClassName, "GPU process restart", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                         80, 80, 800, 600, NULL, NULL, wc.hInstance, NULL);
+    check(!!host, "host");
+    child = CreateWindowA(wc.lpszClassName, "", WS_CHILD | WS_VISIBLE,
+                          40, 40, 640, 400, host, NULL, wc.hInstance, NULL);
+    check(!!child, "child");
+    ShowWindow(host, SW_SHOW);
+    UpdateWindow(host);
+
+    for (i = 0; i < 2; i++)
+    {
+        snprintf(cmd, sizeof(cmd), "\"%s\" %p %u", path, child, i);
+        check(CreateProcessA(path, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process),
+              "start renderer");
+        CloseHandle(process.hThread);
+        start = GetTickCount();
+        while ((status = MsgWaitForMultipleObjects(1, &process.hProcess, FALSE, 100, QS_ALLINPUT)) != WAIT_OBJECT_0)
+        {
+            check(status != WAIT_FAILED && GetTickCount() - start < 20000, "renderer timeout");
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        }
+        check(GetExitCodeProcess(process.hProcess, &result) && !result, "renderer exit");
+        CloseHandle(process.hProcess);
+    }
+    DestroyWindow(host);
+    return 0;
+}
