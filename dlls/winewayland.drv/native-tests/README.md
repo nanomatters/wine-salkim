@@ -66,6 +66,21 @@ it does not simulate a compositor or assert that a frame was displayed. These
 are transport/policy unit tests, not an end-to-end Wayland window-lifecycle or
 game performance test.
 
+## Input, clipboard and shaped windows
+
+With a configured Wine build and generated Wayland headers, run
+
+```sh
+make -C dlls/winewayland.drv/native-tests callback-check shape-check \
+    WINE_OBJDIR=/path/to/wine-build WINE_SRCDIR=/path/to/wine-source
+```
+
+The callback probes drive pointer frames, independent relative motion, touch
+contacts, seat removal and clipboard MIME selection through the driver code.
+The shape probe compares every mask byte and clipped edges with a pixel loop.
+For GCC AddressSanitizer, add `--param=asan-globals=0` to `CFLAGS` to keep
+unused listener tables from pulling unrelated Wine entry points into the probes.
+
 ## Child surface stacking
 
 Run this separate WGL probe from this directory on an unobstructed Wayland

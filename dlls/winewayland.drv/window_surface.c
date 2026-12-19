@@ -1333,10 +1333,27 @@ static void wayland_shm_buffer_copy_shape(struct wayland_shm_buffer *buffer, con
 
     for (y = rect.top; y < rect.bottom; y++, color += color_stride, shape += shape_stride)
     {
-        for (x = rect.left; x < rect.right; x++)
+        /* A mask byte covers eight pixels. Most of the window is opaque. */
+        for (x = rect.left; x < rect.right && (x & 7); x++)
+            if (!(shape[x / 8] & (0x80 >> (x & 7)))) color[x] = 0;
+        for (; x + 8 <= rect.right; x += 8)
         {
-            if (!(shape[x / 8] & (1 << (7 - (x & 7))))) color[x] = 0;
+            BYTE mask = shape[x / 8];
+            unsigned int i;
+
+            if (mask == 0xff) continue;
+            if (!mask)
+            {
+                memset(color + x, 0, 8 * sizeof(*color));
+                continue;
+            }
+
+            /* Expand each remaining bit to an all-zero or all-one pixel mask. */
+            for (i = 0; i < 8; ++i)
+                color[x + i] &= -(UINT32)!!(mask & (0x80 >> i));
         }
+        for (; x < rect.right; x++)
+            if (!(shape[x / 8] & (0x80 >> (x & 7)))) color[x] = 0;
     }
 }
 

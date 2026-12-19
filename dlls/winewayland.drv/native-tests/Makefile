@@ -78,9 +78,9 @@ timing-check:
 
 # Exercise the driver's actual Wayland callbacks with generated protocol headers.
 callback_tests := touch pointer seat clipboard
-.PHONY: callback-check $(addsuffix -check,$(callback_tests))
+.PHONY: callback-check shape-check $(addsuffix -check,$(callback_tests))
 callback-check: $(addsuffix -check,$(callback_tests))
-$(addsuffix -check,$(callback_tests)): %-check:
+shape-check $(addsuffix -check,$(callback_tests)): %-check:
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -DWINE_UNIX_LIB -DWINE_NO_DEBUG_MSGS \
 	    -DWINE_NO_TRACE_MSGS -Wno-unused-but-set-variable -Wno-unused-const-variable \

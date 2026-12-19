@@ -1,0 +1,50 @@
+/* Compare the SHM shape mask with a per-pixel reference, including clipped bytes. */
+#include "../window_surface.c"
+#include <assert.h>
+
+static void check_mask(int width, int height, RECT dirty, int pattern)
+{
+    struct wayland_shm_buffer buffer = {.width = width, .height = height};
+    BITMAPINFO info = {0};
+    int stride = ((width + 31) / 32) * 4;
+    BYTE *shape = malloc(stride * height);
+    UINT32 *pixels = malloc(width * height * sizeof(*pixels));
+    int x, y, i;
+
+    assert(shape && pixels);
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biSizeImage = stride * height;
+    buffer.map_data = pixels;
+    for (i = 0; i < stride * height; ++i)
+        shape[i] = pattern < 0 ? rand() : pattern;
+    for (i = 0; i < width * height; ++i)
+        pixels[i] = 0x81020304 + i;
+
+    wayland_shm_buffer_copy_shape(&buffer, &dirty, &info, shape);
+    for (y = 0; y < height; ++y)
+        for (x = 0; x < width; ++x)
+        {
+            UINT32 expected = 0x81020304 + y * width + x;
+
+            if (x >= dirty.left && x < dirty.right && y >= dirty.top && y < dirty.bottom &&
+                !(shape[y * stride + x / 8] & (0x80 >> (x % 8)))) expected = 0;
+            assert(pixels[y * width + x] == expected);
+        }
+    free(pixels);
+    free(shape);
+}
+
+int main(void)
+{
+    int mask, width, left, right;
+
+    for (mask = 0; mask <= 255; ++mask)
+        check_mask(33, 3, (RECT){0, 0, 33, 3}, mask);
+    for (width = 1; width <= 65; ++width)
+        for (left = -1; left <= 9; ++left)
+            for (right = -1; right <= 9; ++right)
+                check_mask(width, 5, (RECT){left, 1, width - right, 4}, -1);
+    check_mask(1919, 1081, (RECT){-3, -9, 1920, 1088}, -1);
+    check_mask(3840, 2160, (RECT){1, 0, 3839, 2160}, -1);
+    return 0;
+}
