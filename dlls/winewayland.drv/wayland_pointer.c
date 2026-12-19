@@ -719,59 +719,61 @@ static void relative_pointer_v1_relative_motion(void *private,
                                                 wl_fixed_t dx, wl_fixed_t dy,
                                                 wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
 {
-    HWND hwnd;
-    struct wayland_win_data *data;
-    double screen_x = 0.0, screen_y = 0.0;
-    double raw_x = 0.0, raw_y = 0.0;
-    LONG external_width = 0, external_height = 0;
-    double external_x = 0.0, external_y = 0.0;
-    BOOL external_input_active;
     struct wayland_pointer *pointer = &process_wayland.pointer;
     struct wayland_pointer_frame *frame = &pointer->frame;
-
-    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
-    if (!(data = wayland_win_data_get(hwnd))) return;
-
-    external_input_active = wayland_external_input_is_active();
-    if (external_input_active)
-        wayland_surface_delta_to_external_input(data->wayland_surface, data,
-                wl_fixed_to_double(dx), wl_fixed_to_double(dy),
-                &external_x, &external_y, &external_width, &external_height);
-
-    wayland_surface_delta_to_screen(data->wayland_surface, data,
-                                    wl_fixed_to_double(dx),
-                                    wl_fixed_to_double(dy),
-                                    &screen_x, &screen_y);
-    wayland_win_data_release(data);
-
-    raw_x = wl_fixed_to_double(dx_unaccel);
-    raw_y = wl_fixed_to_double(dy_unaccel);
+    BOOL external = wayland_external_input_is_active();
+    struct wayland_win_data *data;
+    LONG width = 0, height = 0;
+    double x, y;
+    HWND hwnd;
 
     pthread_mutex_lock(&pointer->mutex);
+    if (!(hwnd = pointer->focused_hwnd) || pointer->external_input_active != external)
+        goto done;
 
-    if (pointer->external_input_active != external_input_active)
+    /* With an unlocked cursor wl_pointer supplies the position. Raw input
+     * only needs the unaccelerated deltas, independent of window geometry. */
+    if (pointer->relative_mode || external)
     {
         pthread_mutex_unlock(&pointer->mutex);
-        return;
-    }
-    frame->dx_raw += raw_x;
-    frame->dy_raw += raw_y;
-    frame->dx += screen_x;
-    frame->dy += screen_y;
-    if (external_input_active)
-    {
-        frame->external_dx += external_x;
-        frame->external_dy += external_y;
-        frame->external_width = external_width;
-        frame->external_height = external_height;
+        if (!(data = wayland_win_data_get(hwnd))) return;
+        if (!data->wayland_surface)
+        {
+            wayland_win_data_release(data);
+            return;
+        }
+        if (external)
+            wayland_surface_delta_to_external_input(data->wayland_surface, data,
+                    wl_fixed_to_double(dx), wl_fixed_to_double(dy), &x, &y, &width, &height);
+        else
+            wayland_surface_delta_to_screen(data->wayland_surface, data,
+                    wl_fixed_to_double(dx), wl_fixed_to_double(dy), &x, &y);
+        wayland_win_data_release(data);
+
+        pthread_mutex_lock(&pointer->mutex);
+        if (pointer->focused_hwnd != hwnd || pointer->external_input_active != external)
+            goto done;
+        if (external)
+        {
+            frame->external_dx += x;
+            frame->external_dy += y;
+            frame->external_width = width;
+            frame->external_height = height;
+        }
+        else if (pointer->relative_mode)
+        {
+            frame->dx += x;
+            frame->dy += y;
+        }
     }
 
+    frame->dx_raw += wl_fixed_to_double(dx_unaccel);
+    frame->dy_raw += wl_fixed_to_double(dy_unaccel);
     frame->flags |= WAYLAND_POINTER_FRAME_RELATIVE;
-
+    TRACE("hwnd=%p raw=%.2f,%.2f accum=%.2f,%.2f\n", hwnd, wl_fixed_to_double(dx_unaccel),
+          wl_fixed_to_double(dy_unaccel), frame->dx_raw, frame->dy_raw);
+done:
     pthread_mutex_unlock(&pointer->mutex);
-
-    TRACE("hwnd=%p screen=%.2f,%.2f raw=%.2f,%.2f accum=%.2f,%.2f\n",
-          hwnd, screen_x, screen_y, raw_x, raw_y, frame->dx_raw, frame->dy_raw);
 }
 
 static const struct zwp_relative_pointer_v1_listener relative_pointer_v1_listener =

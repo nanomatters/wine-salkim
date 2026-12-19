@@ -11,11 +11,17 @@ static void send_mouse(HWND hwnd, UINT flags, const INPUT *input);
 #include "../wayland_pointer.c"
 
 struct wayland process_wayland;
-static unsigned int count;
+static unsigned int count, lookups, overlay_events;
+static struct wine_wayland_external_input_event overlay;
 static MOUSEINPUT events[8];
 
 unsigned long long wayland_time_ms(void) { return 0; }
-BOOL wayland_external_input_emit(const struct wine_wayland_external_input_event *event) { return FALSE; }
+BOOL wayland_external_input_emit(const struct wine_wayland_external_input_event *event)
+{
+    overlay = *event;
+    ++overlay_events;
+    return TRUE;
+}
 
 static void send_mouse(HWND hwnd, UINT flags, const INPUT *input)
 {
@@ -63,7 +69,7 @@ static void test_axis(UINT axis, UINT other, UINT message, int sign)
 static struct wayland_surface surface;
 static struct wayland_win_data window = {.wayland_surface = &surface};
 
-struct wayland_win_data *wayland_win_data_get(HWND hwnd) { return &window; }
+struct wayland_win_data *wayland_win_data_get(HWND hwnd) { ++lookups; return &window; }
 void wayland_win_data_release(struct wayland_win_data *data) { assert(data == &window); }
 void wayland_activation_set_serial(enum wayland_activation_serial_kind kind, HWND hwnd, uint32_t serial) {}
 void wayland_cancel_layer_menu_if_needed(HWND hwnd) {}
@@ -157,6 +163,44 @@ static void test_pending(void)
     }
 }
 
+static void test_raw_motion(void)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    unsigned int i, total = 0;
+
+    wayland_pointer_reset_frame();
+    lookups = 0;
+    for (i = 0; i < 8000; ++i)
+    {
+        relative_pointer_v1_relative_motion(NULL, NULL, 0, 0, 100, 100, 64, -64);
+        pointer_handle_frame(NULL, NULL);
+        if (!count) continue;
+        assert(count == 1 && events[0].dx == 1 && events[0].dy == -1);
+        total++;
+        count = 0;
+    }
+    assert(total == 2000 && !lookups);
+
+    /* A locked pointer needs scaled motion, but its surface can be gone. */
+    pointer->relative_mode = TRUE;
+    window.wayland_surface = NULL;
+    relative_pointer_v1_relative_motion(NULL, NULL, 0, 0, 256, 256, 256, 256);
+    pointer_handle_frame(NULL, NULL);
+    assert(!count);
+    window.wayland_surface = &surface;
+    pointer->relative_mode = FALSE;
+
+    wayland_external_input_active = pointer->external_input_active = TRUE;
+    pointer->frame.flags = WAYLAND_POINTER_FRAME_ABSOLUTE;
+    relative_pointer_v1_relative_motion(NULL, NULL, 0, 0, 512, -256, 256, 256);
+    pointer_handle_frame(NULL, NULL);
+    wayland_pointer_dispatch_pending();
+    assert(overlay_events == 1 && !count);
+    assert(overlay.flags == (WINE_WAYLAND_EXTERNAL_INPUT_RELATIVE | WINE_WAYLAND_EXTERNAL_INPUT_ABSOLUTE));
+    assert(overlay.dx == 2 && overlay.dy == -1 && overlay.width == 640 && overlay.height == 480);
+    wayland_external_input_active = pointer->external_input_active = FALSE;
+}
+
 int main(void)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
@@ -167,6 +211,7 @@ int main(void)
     test_axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, WL_POINTER_AXIS_VERTICAL_SCROLL, MOUSEEVENTF_HWHEEL, 1);
     test_button();
     test_pending();
+    test_raw_motion();
     pthread_mutex_destroy(&pointer->mutex);
     return 0;
 }
