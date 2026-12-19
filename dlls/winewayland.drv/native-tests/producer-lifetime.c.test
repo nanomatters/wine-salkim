@@ -1,0 +1,111 @@
+/* Exercise the server channel lifetime without relying on a particular GPU. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <windef.h>
+#include <winbase.h>
+#include <winuser.h>
+#include <winternl.h>
+#include <wine/hwnd_dmabuf.h>
+
+enum kind { SHARED, OVERLAY, PENDING, KIND_COUNT };
+
+static void check(BOOL success, const char *what)
+{
+    if (success) return;
+    fprintf(stderr, "%s failed\n", what);
+    exit(1);
+}
+
+static void acquire(HWND hwnd, enum kind kind)
+{
+    HANDLE handle;
+
+    if (kind == PENDING)
+    {
+        check(wine_hwnd_dmabuf_set_pending(hwnd, TRUE) == HWND_DMABUF_OK, "mark pending");
+        return;
+    }
+    if (kind == OVERLAY)
+        check(wine_hwnd_dmabuf_get_gdi_overlay_channel(hwnd, &handle) == HWND_DMABUF_OK, "overlay open");
+    else
+        check(wine_hwnd_dmabuf_get_channel(hwnd, &handle) == HWND_DMABUF_OK, "shared open");
+    CloseHandle(handle);
+}
+
+static void release(HWND hwnd, enum kind kind)
+{
+    if (kind == PENDING)
+        check(wine_hwnd_dmabuf_set_pending(hwnd, FALSE) == HWND_DMABUF_OK, "cancel pending");
+    else if (kind == OVERLAY)
+        check(wine_hwnd_dmabuf_release_gdi_overlay_channel(hwnd) == HWND_DMABUF_OK, "overlay release");
+    else
+        check(wine_hwnd_dmabuf_release_channel(hwnd) == HWND_DMABUF_OK, "shared release");
+}
+
+int main(int argc, char **argv)
+{
+    STARTUPINFOA startup = {.cb = sizeof(startup)};
+    PROCESS_INFORMATION process;
+    char path[MAX_PATH], cmd[MAX_PATH + 64];
+    DWORD len, result;
+    HWND hwnd;
+    HANDLE handle;
+    enum kind kind;
+    int overlap;
+
+    if (argc == 3)
+    {
+        hwnd = (HWND)(UINT_PTR)strtoull(argv[1], NULL, 16);
+        kind = atoi(argv[2]);
+        /* A stray release must not affect the parent. */
+        release(hwnd, kind);
+        if (kind == PENDING)
+        {
+            acquire(hwnd, SHARED);
+            release(hwnd, SHARED);
+        }
+        acquire(hwnd, kind);
+        acquire(hwnd, kind);
+        check(wine_hwnd_dmabuf_get_channel_exclusive(hwnd, &handle) == HWND_DMABUF_BUSY, "busy in child");
+        /* Leave both references outstanding. */
+        return 0;
+    }
+
+    len = GetModuleFileNameA(NULL, path, sizeof(path));
+    check(len && len < sizeof(path), "executable path");
+    for (kind = SHARED; kind < KIND_COUNT; kind++)
+    for (overlap = 0; overlap < 2; overlap++)
+    {
+        hwnd = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+        check(!!hwnd, "create window");
+        printf("kind %d, parent reference %d\n", kind, overlap);
+        if (overlap) acquire(hwnd, kind);
+        snprintf(cmd, sizeof(cmd), "\"%s\" %p %d", path, hwnd, kind);
+        check(CreateProcessA(path, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process), "start renderer");
+        CloseHandle(process.hThread);
+        check(WaitForSingleObject(process.hProcess, 10000) == WAIT_OBJECT_0, "renderer timeout");
+        check(GetExitCodeProcess(process.hProcess, &result) && !result, "renderer exit");
+        CloseHandle(process.hProcess);
+
+        if (overlap)
+        {
+            check(wine_hwnd_dmabuf_get_channel_exclusive(hwnd, &handle) == HWND_DMABUF_BUSY, "parent still busy");
+            release(hwnd, kind);
+        }
+        acquire(hwnd, OVERLAY);
+        release(hwnd, OVERLAY);
+        check(wine_hwnd_dmabuf_get_channel_exclusive(hwnd, &handle) == HWND_DMABUF_OK, "exclusive after exit");
+        CloseHandle(handle);
+        release(hwnd, SHARED);
+
+        /* Converting a local reservation must consume it exactly once. */
+        acquire(hwnd, PENDING);
+        acquire(hwnd, SHARED);
+        release(hwnd, SHARED);
+        check(wine_hwnd_dmabuf_get_channel_exclusive(hwnd, &handle) == HWND_DMABUF_OK, "exclusive after resize");
+        CloseHandle(handle);
+        release(hwnd, SHARED);
+        DestroyWindow(hwnd);
+    }
+    return 0;
+}

@@ -59,6 +59,23 @@ enum property_type
 };
 
 
+/* A window can outlive its renderers, and several processes can present to
+ * it at the same time. Account for opens and pending replacements separately. */
+struct dmabuf_producer
+{
+    struct list    process_entry;
+    struct list    window_entry;
+    struct window *window;
+    unsigned int   active, pending, overlay;
+};
+
+static void free_dmabuf_producer( struct dmabuf_producer *producer )
+{
+    list_remove( &producer->process_entry );
+    list_remove( &producer->window_entry );
+    free( producer );
+}
+
 struct window
 {
     struct object    obj;             /* object header */
@@ -88,6 +105,7 @@ struct window
     unsigned int     is_layered : 1;  /* has layered info been set? */
     unsigned int     is_orphan : 1;   /* is window orphaned */
     unsigned int     set_foreground : 1;/* has window been foreground once */
+    unsigned int     dmabuf_exclusive : 1; /* GL owns the frame socket */
     unsigned int     app_cloaked : 1; /* application requested DWM cloaking */
     int              is_update_region_full_frame : 1; /* the whole window rect is invalidated */
     int              is_update_region_full_client : 1; /* the whole client rect is invalidated */
@@ -112,7 +130,7 @@ struct window
     unsigned int     dmabuf_pending_count;    /* swapchain creation in progress */
     unsigned int     dmabuf_producer_count;   /* active users of the frame socket */
     unsigned int     gdi_overlay_producer_count; /* active GDI overlay producers */
-    unsigned int     dmabuf_exclusive_count;  /* producer count from exclusive opens */
+    struct list      dmabuf_producers;        /* one entry per producing process */
 };
 
 static void window_dump( struct object *obj, int verbose );
@@ -185,9 +203,12 @@ static void window_dump( struct object *obj, int verbose )
 static void window_destroy( struct object *obj )
 {
     struct window *win = (struct window *)obj;
+    struct dmabuf_producer *producer, *next;
 
     assert( !win->handle );
 
+    LIST_FOR_EACH_ENTRY_SAFE( producer, next, &win->dmabuf_producers, struct dmabuf_producer, window_entry )
+        free_dmabuf_producer( producer );
     if (win->dmabuf_channel_producer) release_object( win->dmabuf_channel_producer );
     if (win->dmabuf_channel_consumer) release_object( win->dmabuf_channel_consumer );
     if (win->gdi_overlay_channel_producer) release_object( win->gdi_overlay_channel_producer );
@@ -794,7 +815,8 @@ static struct window *create_window( struct window *parent, struct window *owner
     win->dmabuf_pending_count = 0;
     win->dmabuf_producer_count = 0;
     win->gdi_overlay_producer_count = 0;
-    win->dmabuf_exclusive_count = 0;
+    win->dmabuf_exclusive = 0;
+    list_init( &win->dmabuf_producers );
     win->window_rect = win->visible_rect = win->surface_rect = win->client_rect = empty_rect;
     list_init( &win->children );
     list_init( &win->unlinked );
@@ -1496,7 +1518,6 @@ static void hwnd_dmabuf_release_server_channel( struct window *win )
         release_object( win->dmabuf_channel_consumer );
         win->dmabuf_channel_consumer = NULL;
     }
-    win->dmabuf_exclusive_count = 0;
 }
 
 static void hwnd_dmabuf_release_gdi_overlay_server_channel( struct window *win )
@@ -3631,23 +3652,71 @@ DECL_HANDLER(hwnd_list_dmabuf_frames)
 }
 
 
+static struct dmabuf_producer *get_dmabuf_producer( struct window *win, int create )
+{
+    struct dmabuf_producer *producer;
+
+    LIST_FOR_EACH_ENTRY( producer, &current->process->dmabuf_producers, struct dmabuf_producer, process_entry )
+        if (producer->window == win) return producer;
+
+    if (!create || !(producer = mem_alloc( sizeof(*producer) ))) return NULL;
+    producer->window = win;
+    producer->active = producer->pending = producer->overlay = 0;
+    list_add_tail( &current->process->dmabuf_producers, &producer->process_entry );
+    list_add_tail( &win->dmabuf_producers, &producer->window_entry );
+    return producer;
+}
+
+/* Keep the frame socket alive during a resize handoff. */
+static void dmabuf_producer_cleanup( struct dmabuf_producer *producer )
+{
+    struct window *win = producer->window;
+
+    if (!win->dmabuf_producer_count)
+    {
+        win->dmabuf_exclusive = 0;
+        if (!win->dmabuf_pending_count) hwnd_dmabuf_release_server_channel( win );
+    }
+    if (!win->gdi_overlay_producer_count) hwnd_dmabuf_release_gdi_overlay_server_channel( win );
+    if (!producer->active && !producer->pending && !producer->overlay) free_dmabuf_producer( producer );
+}
+
+void release_dmabuf_producers( struct process *process )
+{
+    struct dmabuf_producer *producer, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( producer, next, &process->dmabuf_producers, struct dmabuf_producer, process_entry )
+    {
+        producer->window->dmabuf_producer_count -= producer->active;
+        producer->window->dmabuf_pending_count -= producer->pending;
+        producer->window->gdi_overlay_producer_count -= producer->overlay;
+        producer->active = producer->pending = producer->overlay = 0;
+        dmabuf_producer_cleanup( producer );
+    }
+}
+
 /* Mark a child HWND as having a dmabuf producer under construction. */
 DECL_HANDLER(hwnd_dmabuf_set_pending)
 {
     struct window *win = get_window( req->hwnd );
+    struct dmabuf_producer *producer;
 
     reply->status = HWND_DMABUF_INVALID_ARGS;
     if (!win) return;
 
     if (req->pending)
     {
+        if (!(producer = get_dmabuf_producer( win, 1 ))) return;
         if (!window_has_self_presenting_content( win )) update_clip_client_flags( win );
         win->dmabuf_pending_count++;
+        producer->pending++;
     }
-    else if (win->dmabuf_pending_count)
+    else if ((producer = get_dmabuf_producer( win, 0 )) && producer->pending)
+    {
         win->dmabuf_pending_count--;
-    if (!win->dmabuf_pending_count && !win->dmabuf_producer_count)
-        hwnd_dmabuf_release_server_channel( win );
+        producer->pending--;
+        dmabuf_producer_cleanup( producer );
+    }
     reply->status = HWND_DMABUF_OK;
 }
 
@@ -3730,134 +3799,81 @@ static int hwnd_dmabuf_create_gdi_overlay_server_channel( struct window *win )
     return 1;
 }
 
-static int hwnd_dmabuf_alloc_producer_handle( struct window *win, obj_handle_t *handle )
+/* A resize re-grants the same socket so the consumer keeps reading. Only
+ * convert a pending open belonging to the caller into an active reference. */
+static enum hwnd_dmabuf_status hwnd_dmabuf_open_producer( struct window *win, int overlay,
+                                                         int exclusive, obj_handle_t *handle )
 {
-    *handle = alloc_handle_no_access_check( current->process, win->dmabuf_channel_producer,
-                                            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, 0 );
-    return *handle != 0;
-}
+    struct dmabuf_producer *producer;
+    struct object *channel;
+    int had_channel = !!win->dmabuf_channel_producer;
 
-static int hwnd_dmabuf_alloc_gdi_overlay_producer_handle( struct window *win, obj_handle_t *handle )
-{
-    *handle = alloc_handle_no_access_check( current->process, win->gdi_overlay_channel_producer,
-                                            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, 0 );
-    return *handle != 0;
-}
-
-static void hwnd_dmabuf_commit_producer_open( struct window *win, int exclusive )
-{
-    if (!window_has_self_presenting_content( win )) update_clip_client_flags( win );
-    win->dmabuf_producer_count++;
+    if (win->dmabuf_exclusive) return HWND_DMABUF_BUSY;
     if (exclusive)
-        win->dmabuf_exclusive_count++;
-    if (win->dmabuf_pending_count)
-        win->dmabuf_pending_count--;
+    {
+        if (hwnd_dmabuf_has_producer( win )) return HWND_DMABUF_BUSY;
+    }
+    else if (overlay)
+    {
+        if ((win->dmabuf_producer_count || win->dmabuf_pending_count) &&
+            !hwnd_dmabuf_has_foreign_owner( win )) return HWND_DMABUF_BUSY;
+    }
+    else if (win->gdi_overlay_producer_count && !hwnd_dmabuf_has_foreign_owner( win ))
+        return HWND_DMABUF_BUSY;
+
+    if (!(producer = get_dmabuf_producer( win, 1 ))) return HWND_DMABUF_INVALID_ARGS;
+    if (overlay ? !hwnd_dmabuf_create_gdi_overlay_server_channel( win ) : !hwnd_dmabuf_create_server_channel( win ))
+    {
+        dmabuf_producer_cleanup( producer );
+        return HWND_DMABUF_NOT_FOUND;
+    }
+    channel = overlay ? win->gdi_overlay_channel_producer : win->dmabuf_channel_producer;
+    *handle = alloc_handle_no_access_check( current->process, channel, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, 0 );
+    if (!*handle)
+    {
+        dmabuf_producer_cleanup( producer );
+        return HWND_DMABUF_INVALID_ARGS;
+    }
+
+    if (overlay)
+    {
+        producer->overlay++;
+        win->gdi_overlay_producer_count++;
+    }
+    else
+    {
+        if (!window_has_self_presenting_content( win )) update_clip_client_flags( win );
+        producer->active++;
+        win->dmabuf_producer_count++;
+        win->dmabuf_exclusive = exclusive;
+        if (producer->pending)
+        {
+            producer->pending--;
+            win->dmabuf_pending_count--;
+        }
+        if (!had_channel && win->gdi_overlay_producer_count)
+            post_message( win->handle, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
+    }
+    return HWND_DMABUF_OK;
 }
 
-static void hwnd_dmabuf_commit_gdi_overlay_producer_open( struct window *win )
-{
-    win->gdi_overlay_producer_count++;
-}
-
-/* Hand the producer its end of the frame socket, minted once and retained. A
- * resize (new swapchain) re-grants the same socket so the consumer keeps reading. */
 DECL_HANDLER(hwnd_dmabuf_get_channel)
 {
     struct window *win = get_window( req->hwnd );
-    int had_channel;
 
     reply->status = HWND_DMABUF_INVALID_ARGS;
     reply->channel_handle = 0;
-    if (!win) return;
-
-    if (req->flags & HWND_DMABUF_CHANNEL_GDI_OVERLAY)
-    {
-        if (win->dmabuf_exclusive_count ||
-            ((win->dmabuf_producer_count || win->dmabuf_pending_count) &&
-             !hwnd_dmabuf_has_foreign_owner( win )))
-        {
-            reply->status = HWND_DMABUF_BUSY;
-            return;
-        }
-
-        had_channel = win->gdi_overlay_channel_producer != NULL;
-        if (!hwnd_dmabuf_create_gdi_overlay_server_channel( win ))
-        {
-            reply->status = HWND_DMABUF_NOT_FOUND;
-            return;
-        }
-
-        if (!hwnd_dmabuf_alloc_gdi_overlay_producer_handle( win, &reply->channel_handle ))
-        {
-            if (!had_channel && !win->gdi_overlay_producer_count)
-                hwnd_dmabuf_release_gdi_overlay_server_channel( win );
-            return;
-        }
-        hwnd_dmabuf_commit_gdi_overlay_producer_open( win );
-        reply->status = HWND_DMABUF_OK;
-        return;
-    }
-
-    if (win->dmabuf_exclusive_count ||
-        (win->gdi_overlay_producer_count && !hwnd_dmabuf_has_foreign_owner( win )))
-    {
-        reply->status = HWND_DMABUF_BUSY;
-        return;
-    }
-
-    had_channel = win->dmabuf_channel_producer != NULL;
-    if (!hwnd_dmabuf_create_server_channel( win ))
-    {
-        reply->status = HWND_DMABUF_NOT_FOUND;
-        return;
-    }
-
-    if (!hwnd_dmabuf_alloc_producer_handle( win, &reply->channel_handle ))
-    {
-        if (!had_channel && !win->dmabuf_producer_count && !win->dmabuf_pending_count)
-            hwnd_dmabuf_release_server_channel( win );
-        return;
-    }
-    hwnd_dmabuf_commit_producer_open( win, 0 );
-    if (!had_channel && win->gdi_overlay_producer_count)
-        post_message( win->handle, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
-    reply->status = HWND_DMABUF_OK;
+    if (win) reply->status = hwnd_dmabuf_open_producer( win, req->flags & HWND_DMABUF_CHANNEL_GDI_OVERLAY,
+                                                        0, &reply->channel_handle );
 }
 
-/* GL capture owns the channel exclusively. Other users keep the shared request
- * above so resize handoff can reuse an existing producer socket. */
 DECL_HANDLER(hwnd_dmabuf_get_channel_exclusive)
 {
     struct window *win = get_window( req->hwnd );
-    int had_channel;
 
     reply->status = HWND_DMABUF_INVALID_ARGS;
     reply->channel_handle = 0;
-    if (!win) return;
-
-    if (win->dmabuf_producer_count || win->dmabuf_pending_count ||
-        win->gdi_overlay_producer_count)
-    {
-        reply->status = HWND_DMABUF_BUSY;
-        return;
-    }
-
-    had_channel = win->dmabuf_channel_producer != NULL;
-    if (!hwnd_dmabuf_create_server_channel( win ))
-    {
-        reply->status = HWND_DMABUF_NOT_FOUND;
-        return;
-    }
-
-    if (!hwnd_dmabuf_alloc_producer_handle( win, &reply->channel_handle ))
-    {
-        if (!had_channel && !win->dmabuf_producer_count && !win->dmabuf_pending_count)
-            hwnd_dmabuf_release_server_channel( win );
-        return;
-    }
-
-    hwnd_dmabuf_commit_producer_open( win, 1 );
-    reply->status = HWND_DMABUF_OK;
+    if (win) reply->status = hwnd_dmabuf_open_producer( win, 0, 1, &reply->channel_handle );
 }
 
 /* Hand the consumer its end of the frame socket. Retained so a hidden/shown child can re-claim it. */
@@ -3910,32 +3926,29 @@ DECL_HANDLER(hwnd_dmabuf_claim_channel)
 }
 
 
-/* Drop one active producer reference. Keep the retained socket through a pending
- * recreate so the consumer fd survives resize handoff; release it when idle. */
 DECL_HANDLER(hwnd_dmabuf_release_channel)
 {
     struct window *win = get_window( req->hwnd );
+    struct dmabuf_producer *producer;
 
     reply->status = HWND_DMABUF_INVALID_ARGS;
     if (!win) return;
+    reply->status = HWND_DMABUF_OK;
+    if (!(producer = get_dmabuf_producer( win, 0 ))) return;
 
     if (req->flags & HWND_DMABUF_CHANNEL_GDI_OVERLAY)
     {
-        if (win->gdi_overlay_producer_count)
-            win->gdi_overlay_producer_count--;
-        if (!win->gdi_overlay_producer_count)
-            hwnd_dmabuf_release_gdi_overlay_server_channel( win );
-        reply->status = HWND_DMABUF_OK;
-        return;
+        if (!producer->overlay) return;
+        producer->overlay--;
+        win->gdi_overlay_producer_count--;
     }
-
-    if (win->dmabuf_producer_count)
+    else
+    {
+        if (!producer->active) return;
+        producer->active--;
         win->dmabuf_producer_count--;
-    if (win->dmabuf_exclusive_count)
-        win->dmabuf_exclusive_count--;
-    if (!win->dmabuf_producer_count && !win->dmabuf_pending_count)
-        hwnd_dmabuf_release_server_channel( win );
-    reply->status = HWND_DMABUF_OK;
+    }
+    dmabuf_producer_cleanup( producer );
 }
 
 

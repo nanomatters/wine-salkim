@@ -1,0 +1,80 @@
+/* Check exclusive producer lifetime without depending on GL export support. */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void check(BOOL success, const char *what)
+{
+    if (success) return;
+    fprintf(stderr, "%s failed\n", what);
+    exit(1);
+}
+
+int main(int argc, char **argv)
+{
+    HMODULE gl = LoadLibraryA("opengl32.dll");
+    int (WINAPI *open_producer)(HWND) = (void *)GetProcAddress(gl, "wglWineHwndDmaBufOpenProducerWINE");
+    void (WINAPI *close_producer)(HWND, int) = (void *)GetProcAddress(gl, "wglWineHwndDmaBufCloseProducerWINE");
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+    STARTUPINFOA startup = {.cb = sizeof(startup)};
+    PROCESS_INFORMATION process;
+    HANDLE ready, done, wait[2];
+    char path[MAX_PATH], cmd[MAX_PATH + 128];
+    DWORD len, result;
+    HWND windows[3];
+    unsigned int i;
+    int fd;
+
+    check(open_producer && close_producer, "producer exports");
+    if (argc == 6)
+    {
+        ready = (HANDLE)(UINT_PTR)strtoull(argv[1], NULL, 16);
+        done = (HANDLE)(UINT_PTR)strtoull(argv[2], NULL, 16);
+        for (i = 0; i < 3; i++)
+        {
+            windows[i] = (HWND)(UINT_PTR)strtoull(argv[i + 3], NULL, 16);
+            check(open_producer(windows[i]) >= 0, "exclusive open");
+        }
+        check(SetEvent(ready), "signal parent");
+        check(WaitForSingleObject(done, 10000) == WAIT_OBJECT_0, "wait for parent");
+        /* Exit without closing any of the channels. */
+        return 0;
+    }
+
+    len = GetModuleFileNameA(NULL, path, sizeof(path));
+    check(len && len < sizeof(path), "executable path");
+    ready = CreateEventA(&sa, FALSE, FALSE, NULL);
+    done = CreateEventA(&sa, FALSE, FALSE, NULL);
+    check(ready && done, "events");
+    for (i = 0; i < 3; i++)
+    {
+        windows[i] = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+        check(!!windows[i], "create window");
+    }
+    snprintf(cmd, sizeof(cmd), "\"%s\" %p %p %p %p %p", path, ready, done, windows[0], windows[1], windows[2]);
+    check(CreateProcessA(path, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &process), "start renderer");
+    CloseHandle(process.hThread);
+    wait[0] = ready;
+    wait[1] = process.hProcess;
+    check(WaitForMultipleObjects(2, wait, FALSE, 10000) == WAIT_OBJECT_0, "wait for renderer");
+    for (i = 0; i < 3; i++)
+        check(open_producer(windows[i]) < 0, "busy while renderer is alive");
+
+    check(DestroyWindow(windows[1]), "destroy window before producer exits");
+    check(SetEvent(done), "signal renderer");
+    check(WaitForSingleObject(process.hProcess, 10000) == WAIT_OBJECT_0, "wait for exit");
+    check(GetExitCodeProcess(process.hProcess, &result) && !result, "renderer exit");
+    CloseHandle(process.hProcess);
+    CloseHandle(ready);
+    CloseHandle(done);
+
+    for (i = 0; i < 3; i += 2)
+    {
+        check((fd = open_producer(windows[i])) >= 0, "reopen after exit");
+        close_producer(windows[i], fd);
+        check((fd = open_producer(windows[i])) >= 0, "reopen after close");
+        close_producer(windows[i], fd);
+        DestroyWindow(windows[i]);
+    }
+    return 0;
+}

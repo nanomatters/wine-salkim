@@ -156,6 +156,37 @@ awk '
 ' "$log" || exit 1
 ```
 
+## Exclusive producer lifetime
+
+The WGL bridge grants one process exclusive access to each window.
+This probe opens three channels, destroys one window, and lets the
+renderer exit with the others still open. The parent must be able to
+open both surviving channels only after the renderer exits. The test
+calls the channel functions directly and needs no OpenGL context.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -x c exclusive-producer.c.test -x none \
+    -o /tmp/exclusive-producer.exe -luser32
+wine /tmp/exclusive-producer.exe
+```
+
+## Shared, overlay and pending producer lifetime
+
+The renderer leaves two references of each kind open on exit. The window
+owner must be able to acquire the channel again unless it still holds its
+own reference. The probe also checks that a renderer cannot consume
+another process's pending swapchain or release its channel.
+
+Run from this directory with `obj` pointing to the 64-bit Wine build.
+The internal requests need the matching Wine headers and import library.
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -D__WINESRC__ -I"$obj/include" -I../../../include \
+    -x c producer-lifetime.c.test -x none -o /tmp/producer-lifetime.exe \
+    "$obj/dlls/ntdll/x86_64-windows/libntdll.a" -luser32
+wine /tmp/producer-lifetime.exe
+```
+
 ## Owned popup placement and teardown
 
 Run on an unobstructed Wayland desktop at 100% scale. The probe checks focus

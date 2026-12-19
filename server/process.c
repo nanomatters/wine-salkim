@@ -713,6 +713,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     list_init( &process->kernel_object );
     list_init( &process->thread_list );
     list_init( &process->locks );
+    list_init( &process->dmabuf_producers );
     list_init( &process->asyncs );
     list_init( &process->classes );
     list_init( &process->views );
@@ -1021,6 +1022,7 @@ static void process_killed( struct process *process )
     process->idle_event = NULL;
     assert( !process->console );
 
+    release_dmabuf_producers( process );
     destroy_process_classes( process );
     free_mapped_views( process );
     free_process_user_handles( process );

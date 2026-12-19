@@ -70,6 +70,7 @@ struct process
     struct list          job_entry;       /* list entry for job object */
     struct list          asyncs;          /* list of async object owned by the process */
     struct list          locks;           /* list of file locks owned by the process */
+    struct list          dmabuf_producers; /* frame channel references owned by the process */
     struct list          classes;         /* window classes owned by the process */
     struct console      *console;         /* console input */
     enum startup_state   startup_state;   /* startup state */
