@@ -1,7 +1,7 @@
 EXTRADEFS = -D_OLE32_
 MODULE    = ole32.dll
 IMPORTLIB = ole32
-IMPORTS   = uuid advapi32 user32 gdi32 combase rpcrt4 kernelbase coml2
+IMPORTS   = uuid advapi32 user32 win32u gdi32 combase rpcrt4 kernelbase coml2
 DELAYIMPORTS = oleaut32
 
 SOURCES = \

@@ -40,6 +40,7 @@
 #include "winreg.h"
 #include "ole2.h"
 #include "ole2ver.h"
+#include "ntuser.h"
 
 #include "compobj_private.h"
 #include "olestd.h"
@@ -65,6 +66,9 @@ typedef struct tagTrackerWindowInfo
   HRESULT      returnValue;
 
   BOOL       escPressed;
+  HWND       tracker;
+  BOOL       nativeDrag;
+  BOOL       triedNative;
   HWND       curTargetHWND;	/* window the mouse is hovering over */
   IDropTarget* curDragTarget;
   POINTL     curMousePos;       /* current position of the mouse in screen coordinates */
@@ -761,6 +765,8 @@ HRESULT WINAPI DoDragDrop (
   trackerInfo.dwOKEffect        = dwOKEffect;
   trackerInfo.pdwEffect         = pdwEffect;
   trackerInfo.trackingDone      = FALSE;
+  trackerInfo.nativeDrag        = FALSE;
+  trackerInfo.triedNative       = FALSE;
   trackerInfo.inTrackCall       = FALSE;
   trackerInfo.escPressed        = FALSE;
   trackerInfo.curTargetHWND     = 0;
@@ -776,6 +782,7 @@ HRESULT WINAPI DoDragDrop (
     /*
      * Capture the mouse input
      */
+    trackerInfo.tracker = hwndTrackWindow;
     SetCapture(hwndTrackWindow);
 
     msg.message = 0;
@@ -827,6 +834,9 @@ HRESULT WINAPI DoDragDrop (
     /*
      * Destroy the temporary window.
      */
+    if (trackerInfo.nativeDrag)
+        NtUserMessageCall( hwndTrackWindow, WINE_DRAG_DROP_SOURCE_CANCEL, 0, 0, NULL,
+                           NtUserDragDropCall, FALSE );
     DestroyWindow(hwndTrackWindow);
 
     /* restore cursor */
@@ -2180,6 +2190,31 @@ static LRESULT WINAPI OLEDD_DragTrackerWindowProc(
   return DefWindowProcW (hwnd, uMsg, wParam, lParam);
 }
 
+/* Let the platform take over only when the pointer leaves the source.
+ * Do not render delayed data for ordinary, in-window OLE drags. */
+static BOOL start_native_drag( TrackerWindowInfo *info )
+{
+    FORMATETC fmt = {CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medium;
+    void *files;
+
+    if (info->triedNative || !(info->dwOKEffect & DROPEFFECT_COPY) ||
+        !(info->dwKeyState & MK_LBUTTON) || GetCapture() != info->tracker) return FALSE;
+    if (!NtUserMessageCall( info->tracker, WINE_DRAG_DROP_SOURCE_QUERY, 0, 0,
+                            NULL, NtUserDragDropCall, FALSE )) return FALSE;
+
+    info->triedNative = TRUE;
+    if (FAILED(IDataObject_GetData( info->dataObject, &fmt, &medium ))) return FALSE;
+    if (medium.tymed == TYMED_HGLOBAL && (files = GlobalLock( medium.hGlobal )))
+    {
+        info->nativeDrag = NtUserMessageCall( info->tracker, WINE_DRAG_DROP_SOURCE_START,
+                GlobalSize( medium.hGlobal ), (LPARAM)files, NULL, NtUserDragDropCall, FALSE );
+        GlobalUnlock( medium.hGlobal );
+    }
+    ReleaseStgMedium( &medium );
+    return info->nativeDrag;
+}
+
 static void drag_enter( TrackerWindowInfo *info, HWND new_target )
 {
     HRESULT hr;
@@ -2247,7 +2282,7 @@ static HRESULT give_feedback( TrackerWindowInfo *info )
     int res;
     HCURSOR cur;
 
-    if (info->curDragTarget == NULL)
+    if (!info->curDragTarget && !info->nativeDrag)
         *info->pdwEffect = DROPEFFECT_NONE;
 
     hr = IDropSource_GiveFeedback( info->dropSource, *info->pdwEffect );
@@ -2292,6 +2327,33 @@ static void OLEDD_TrackStateChange(TrackerWindowInfo* trackerInfo)
   if (trackerInfo->inTrackCall) return;
   trackerInfo->inTrackCall = TRUE;
 
+  if (trackerInfo->nativeDrag)
+  {
+    HRESULT hr = NtUserMessageCall( trackerInfo->tracker, WINE_DRAG_DROP_SOURCE_STATUS,
+                                    0, 0, NULL, NtUserDragDropCall, FALSE );
+    if (hr == S_OK || hr == S_FALSE)
+    {
+      *trackerInfo->pdwEffect = hr == S_OK ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+      give_feedback( trackerInfo );
+      hr = IDropSource_QueryContinueDrag( trackerInfo->dropSource, trackerInfo->escPressed,
+                                          trackerInfo->dwKeyState );
+      /* A release without a compositor drop means the grab was refused. */
+      if (hr == DRAGDROP_S_DROP) hr = DRAGDROP_S_CANCEL;
+    }
+    if (hr != S_OK)
+    {
+      NtUserMessageCall( trackerInfo->tracker, WINE_DRAG_DROP_SOURCE_CANCEL, 0, 0, NULL,
+                         NtUserDragDropCall, FALSE );
+      trackerInfo->nativeDrag = FALSE;
+      trackerInfo->returnValue = hr;
+      trackerInfo->trackingDone = TRUE;
+      *trackerInfo->pdwEffect = hr == DRAGDROP_S_DROP ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+      ReleaseCapture();
+    }
+    trackerInfo->inTrackCall = FALSE;
+    return;
+  }
+
   /*
    * Get the handle of the window under the mouse
    */
@@ -2302,6 +2364,19 @@ static void OLEDD_TrackStateChange(TrackerWindowInfo* trackerInfo)
   trackerInfo->returnValue = IDropSource_QueryContinueDrag(trackerInfo->dropSource,
                                                            trackerInfo->escPressed,
                                                            trackerInfo->dwKeyState);
+
+  if (trackerInfo->returnValue == S_OK && start_native_drag( trackerInfo ))
+  {
+    if (trackerInfo->curDragTarget)
+    {
+      IDropTarget_DragLeave( trackerInfo->curDragTarget );
+      IDropTarget_Release( trackerInfo->curDragTarget );
+      trackerInfo->curDragTarget = NULL;
+    }
+    *trackerInfo->pdwEffect = DROPEFFECT_NONE;
+    trackerInfo->inTrackCall = FALSE;
+    return;
+  }
 
   if (trackerInfo->curTargetHWND != hwndNewTarget &&
       (trackerInfo->returnValue == S_OK ||

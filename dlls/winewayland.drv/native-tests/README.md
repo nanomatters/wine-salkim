@@ -455,3 +455,24 @@ Drop the files in the centre of the window in that order within five
 seconds. Repeat with `ole` for an OLE target, `reject` for a target returning
 `DROPEFFECT_NONE`, and `cancel` to move out again before releasing. Each
 run checks the file list and the number of enter, leave and drop calls.
+
+## File drags to the desktop
+
+Use the same files and prefix as above. The native GTK 3 peer can both
+send the two URIs and verify their exact contents on receipt. Place the
+windows side by side so neither can obscure the other when focused.
+
+```sh
+cc -O2 -Wall -x c drag-peer.c.test -o drag-peer $(pkg-config --cflags --libs gtk+-3.0)
+x86_64-w64-mingw32-gcc -O2 -Wall -x c drag-source.c.test -o drag-source.exe -lole32 -luuid -lshell32
+GDK_BACKEND=wayland ./drag-peer &
+wine drag-source.exe
+```
+
+Drag from Wine onto the GTK peer with the left button, move within the
+peer and release. It should print `files OK`. The source expects copy as
+the only effect, a released button and no remaining capture. Repeat with
+`cancel` to return to the source before releasing, `abort` to cancel from
+the source as soon as the peer accepts, and `local` to release inside Wine
+without crossing the edge. For both Windows probes also use the i686
+compiler to check the 32-bit path.

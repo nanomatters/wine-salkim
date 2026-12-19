@@ -750,6 +750,12 @@ LRESULT drag_drop_call( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, void 
 
     switch (msg)
     {
+    case WINE_DRAG_DROP_SOURCE_QUERY:
+    case WINE_DRAG_DROP_SOURCE_START:
+    case WINE_DRAG_DROP_SOURCE_STATUS:
+    case WINE_DRAG_DROP_SOURCE_CANCEL:
+        if (!user_driver->pDragDropSource) return 0;
+        return user_driver->pDragDropSource( hwnd, msg, (const void *)lparam, wparam );
     case WINE_DRAG_DROP_ENTER:
         return KeUserModeCallback( NtUserDragDropEnter, (struct format_entry *)lparam, wparam, &ret_ptr, &ret_len );
     case WINE_DRAG_DROP_LEAVE:

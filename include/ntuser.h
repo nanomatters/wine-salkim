@@ -741,6 +741,10 @@ enum wine_drag_drop_call
     WINE_DRAG_DROP_DRAG,
     WINE_DRAG_DROP_DROP,
     WINE_DRAG_DROP_POST,
+    WINE_DRAG_DROP_SOURCE_QUERY,  /* ready for file handoff */
+    WINE_DRAG_DROP_SOURCE_START,  /* size and CF_HDROP data */
+    WINE_DRAG_DROP_SOURCE_STATUS, /* S_OK when accepted, S_FALSE otherwise, DRAGDROP_S_* on completion */
+    WINE_DRAG_DROP_SOURCE_CANCEL,
 };
 
 struct ntuser_property_list

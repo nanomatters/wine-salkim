@@ -227,14 +227,19 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
         external_height = input_rect.bottom - input_rect.top;
     }
 
+    pthread_mutex_lock(&pointer->mutex);
+    /* A button grab continues to deliver motion outside the origin. Keep
+     * that information for OLE before clamping Win32 input to the surface. */
+    pointer->drag_outside = pointer->button_count == 1 &&
+                            (screen.x < input_rect.left || screen.x >= input_rect.right ||
+                             screen.y < input_rect.top || screen.y >= input_rect.bottom);
+
     /* Sometimes, due to rounding, we may end up with pointer coordinates
      * slightly outside the target window, so bring them within bounds. */
     if (screen.x >= input_rect.right) screen.x = input_rect.right - 1;
     else if (screen.x < input_rect.left) screen.x = input_rect.left;
     if (screen.y >= input_rect.bottom) screen.y = input_rect.bottom - 1;
     else if (screen.y < input_rect.top) screen.y = input_rect.top;
-
-    pthread_mutex_lock(&pointer->mutex);
 
     if (pointer->external_input_active != external_input_active)
     {
@@ -398,6 +403,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     pthread_mutex_lock(&pointer->mutex);
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) ++pointer->button_count;
     else if (pointer->button_count) --pointer->button_count;
+    pointer->drag_outside = FALSE;
     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
                              serial : 0;
     external_input_active = pointer->external_input_active;

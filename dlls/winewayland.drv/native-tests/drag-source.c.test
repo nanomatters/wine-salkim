@@ -1,0 +1,89 @@
+/* Drag real shell file objects from an OLE source to a Wayland destination. */
+#define COBJMACROS
+#include <windows.h>
+#include <shlobj.h>
+#include <assert.h>
+#include <stdio.h>
+
+static BOOL abort_drag;
+static unsigned int copies;
+
+static HRESULT WINAPI query(IDropSource *iface, REFIID riid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(riid, &IID_IUnknown) && !IsEqualIID(riid, &IID_IDropSource)) return E_NOINTERFACE;
+    *out = iface;
+    IDropSource_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI addref(IDropSource *iface) { return 2; }
+static ULONG WINAPI release(IDropSource *iface) { return 1; }
+
+static HRESULT WINAPI continue_drag(IDropSource *iface, BOOL escape, DWORD keys)
+{
+    if (escape || (abort_drag && copies)) return DRAGDROP_S_CANCEL;
+    return (keys & MK_LBUTTON) ? S_OK : DRAGDROP_S_DROP;
+}
+
+static HRESULT WINAPI feedback(IDropSource *iface, DWORD effect)
+{
+    assert(effect == DROPEFFECT_COPY || effect == DROPEFFECT_NONE);
+    if (effect == DROPEFFECT_COPY) ++copies;
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+}
+
+static IDropSourceVtbl vtbl = {query, addref, release, continue_drag, feedback};
+static IDropSource source = {&vtbl};
+
+int main(int argc, char **argv)
+{
+    BOOL cancel = argc > 1 && !strcmp(argv[1], "cancel");
+    LPITEMIDLIST paths[2];
+    LPCITEMIDLIST children[2];
+    BOOL local = argc > 1 && !strcmp(argv[1], "local");
+    IShellFolder *folder;
+    IDataObject *data;
+    HWND hwnd;
+    MSG msg;
+    HRESULT hr;
+    DWORD effect;
+
+    setbuf(stdout, NULL);
+    abort_drag = argc > 1 && !strcmp(argv[1], "abort");
+    assert(SUCCEEDED(OleInitialize(NULL)));
+    hwnd = CreateWindowW(L"STATIC", L"WineFiles", WS_POPUP | WS_VISIBLE | SS_NOTIFY,
+                         0, 0, 420, 400, NULL, NULL, NULL, NULL);
+    assert(hwnd);
+    SetClassLongPtrW(hwnd, GCLP_HCURSOR, (LONG_PTR)LoadCursorA(NULL, IDC_ARROW));
+    SetCursor(LoadCursorA(NULL, IDC_ARROW));
+    paths[0] = ILCreateFromPathW(L"Z:\\tmp\\test \x03a9#%.txt");
+    paths[1] = ILCreateFromPathW(L"Z:\\tmp\\two.txt");
+    assert(paths[0] && paths[1]);
+    assert(SHBindToParent(paths[0], &IID_IShellFolder, (void **)&folder, &children[0]) == S_OK);
+    children[1] = ILFindLastID(paths[1]);
+    hr = IShellFolder_GetUIObjectOf(folder, hwnd, 2, children, &IID_IDataObject, NULL, (void **)&data);
+    assert(hr == S_OK);
+    puts("ready");
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+    {
+        if (msg.message == WM_LBUTTONDOWN) break;
+        DispatchMessageW(&msg);
+    }
+    puts("dragging");
+    hr = DoDragDrop(data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
+    printf("returned %#lx effect %#lx button %#x\n", hr, effect, GetAsyncKeyState(VK_LBUTTON) & 0x8000);
+    assert(hr == ((cancel || abort_drag) ? DRAGDROP_S_CANCEL : DRAGDROP_S_DROP));
+    assert(effect == ((cancel || abort_drag || local) ? DROPEFFECT_NONE : DROPEFFECT_COPY));
+    assert(local ? !copies : !!copies);
+    assert(!(GetAsyncKeyState(VK_LBUTTON) & 0x8000));
+    assert(!GetCapture());
+    IDataObject_Release(data);
+    CoTaskMemFree((void *)paths[0]);
+    CoTaskMemFree((void *)paths[1]);
+    IShellFolder_Release(folder);
+    DestroyWindow(hwnd);
+    OleUninitialize();
+    puts("PASS");
+    return 0;
+}

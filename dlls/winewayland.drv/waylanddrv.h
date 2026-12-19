@@ -247,6 +247,7 @@ struct wayland_pointer
     uint32_t enter_serial;
     uint32_t button_serial;
     unsigned int button_count;
+    BOOL drag_outside;
     uint32_t popup_serial;
     HWND popup_serial_hwnd;
     UINT64 popup_serial_time;
@@ -1207,6 +1208,8 @@ void wayland_drag_leave(void);
 void wayland_drag_drop(void);
 void wayland_drag_update(HWND hwnd, UINT id);
 void wayland_drag_cancel(HWND hwnd);
+void wayland_drag_source_deinit(void);
+LRESULT WAYLAND_DragDropSource(HWND hwnd, UINT msg, const void *data, SIZE_T size);
 void *wayland_import_files(void *data, size_t size, size_t *ret_size);
 void *wayland_export_files(void *data, size_t size, size_t *ret_size);
 void *wayland_import_html(void *data, size_t size, size_t *ret_size);

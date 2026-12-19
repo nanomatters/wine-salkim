@@ -173,13 +173,18 @@ static BOOL drag_point(HWND hwnd, struct wl_surface *surface, double x, double y
     BOOL ret;
 
     if (!(data = wayland_win_data_get(hwnd)))
-        return wayland_hwnd_dmabuf_surface_coords_to_screen(surface, x, y, point, &rect, TRUE);
+        return wayland_hwnd_dmabuf_surface_coords_to_screen(surface, x, y, point, &rect, TRUE) &&
+               point->x >= rect.left && point->x < rect.right &&
+               point->y >= rect.top && point->y < rect.bottom;
 
     if ((ret = !!data->wayland_surface))
     {
         wayland_surface_coords_to_screen(data->wayland_surface, data, x, y, &x, &y);
         point->x = floor(x);
         point->y = floor(y);
+        rect = wayland_surface_get_input_rect(data->wayland_surface, data);
+        ret = point->x >= rect.left && point->x < rect.right &&
+              point->y >= rect.top && point->y < rect.bottom;
     }
     wayland_win_data_release(data);
     return ret;

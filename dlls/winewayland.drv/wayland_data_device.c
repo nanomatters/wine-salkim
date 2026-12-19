@@ -982,6 +982,7 @@ void wayland_core_device_deinit(void)
 
     wayland_drag_cancel(NULL);
     pthread_mutex_lock(&device->mutex);
+    wayland_drag_source_deinit();
     if (device->wl_data_device)
     {
         if (wl_data_device_get_version(device->wl_data_device) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION)

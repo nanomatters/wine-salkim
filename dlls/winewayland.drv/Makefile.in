@@ -36,6 +36,7 @@ SOURCES = \
 	wayland_data_formats.c \
 	wayland_data_transfer.c \
 	wayland_drag.c \
+	wayland_drag_source.c \
 	wayland_external_input.c \
 	wayland_keyboard.c \
 	wayland_output.c \

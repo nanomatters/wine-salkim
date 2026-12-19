@@ -1,0 +1,44 @@
+/* Native GTK peer for drag-files.c.test and drag-source.c.test. */
+#include <gtk/gtk.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char payload[] = "file:///tmp/test%20%CE%A9%23%25.txt\r\nfile:///tmp/two.txt\r\n";
+
+static void send_files(GtkWidget *widget, GdkDragContext *context, GtkSelectionData *data,
+                       guint info, guint time, void *arg)
+{
+    gtk_selection_data_set(data, gtk_selection_data_get_target(data), 8,
+                           (const guchar *)payload, sizeof(payload) - 1);
+}
+
+static void receive_files(GtkWidget *widget, GdkDragContext *context, gint x, gint y,
+                          GtkSelectionData *data, guint info, guint time, void *arg)
+{
+    g_assert_cmpint(gtk_selection_data_get_length(data), ==, sizeof(payload) - 1);
+    g_assert(!memcmp(gtk_selection_data_get_data(data), payload, sizeof(payload) - 1));
+    puts("files OK");
+}
+
+int main(int argc, char **argv)
+{
+    GtkTargetEntry types[] = {{"text/uri-list", 0, 1}};
+    GtkWidget *window, *area;
+
+    setbuf(stdout, NULL);
+    gtk_init(&argc, &argv);
+    window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    area = gtk_event_box_new();
+    gtk_window_set_title(GTK_WINDOW(window), "NativeFiles");
+    gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
+    gtk_window_set_default_size(GTK_WINDOW(window), 1280, 720);
+    gtk_container_add(GTK_CONTAINER(window), area);
+    gtk_drag_source_set(area, GDK_BUTTON1_MASK, types, 1, GDK_ACTION_COPY);
+    gtk_drag_dest_set(area, GTK_DEST_DEFAULT_ALL, types, 1, GDK_ACTION_COPY);
+    g_signal_connect(area, "drag-data-get", G_CALLBACK(send_files), NULL);
+    g_signal_connect(area, "drag-data-received", G_CALLBACK(receive_files), NULL);
+    g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    gtk_widget_show_all(window);
+    gtk_main();
+    return 0;
+}
