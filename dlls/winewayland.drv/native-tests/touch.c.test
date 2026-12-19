@@ -3,7 +3,8 @@
 #include "../waylanddrv.h"
 #include <assert.h>
 
-#define NtUserGetVirtualScreenRect(type) ((RECT){0, 0, 1024, 1024})
+static RECT virtual_screen = {0, 0, 1024, 1024};
+#define NtUserGetVirtualScreenRect(type) virtual_screen
 #define NtUserSendHardwareInput(hwnd, flags, input, xy) send_touch(hwnd, input, xy)
 static void send_touch(HWND hwnd, const INPUT *input, LPARAM xy);
 #define wl_touch_release(touch) ((void)0)
@@ -35,7 +36,7 @@ void wayland_surface_coords_to_screen(struct wayland_surface *s, const struct wa
 BOOL wayland_hwnd_dmabuf_surface_coords_to_screen(struct wl_surface *s, double x, double y,
                                                    POINT *p, RECT *rect, BOOL floor_coords)
 {
-    assert(s == (struct wl_surface *)2);
+    assert(s == (struct wl_surface *)2 && floor_coords);
     p->x = x + 10;
     p->y = y;
     return TRUE;
@@ -49,6 +50,30 @@ static void send_touch(HWND hwnd, const INPUT *input, LPARAM xy)
     events[count].flags = input->hi.wParamH;
     events[count].id = input->hi.wParamL;
     events[count++].xy = xy;
+}
+
+static void check_coordinate_mapping(void)
+{
+    static const int sizes[] = {1, 720, 1080, 1280, 1366, 1920, 2160, 3840, 5120, 7680, 32767};
+    unsigned int i;
+    int p, size;
+
+    for (i = 0; i < ARRAY_SIZE(sizes); ++i)
+    {
+        size = sizes[i];
+        virtual_screen = (RECT){-640, 0, size - 640, size};
+        for (p = -1; p <= size; ++p)
+        {
+            LPARAM pos = map_point_vscreen(p - 640, p + 255.0 / 256);
+            int expected = max(0, min(p, size - 1));
+
+            /* queue_pointer_message truncates the normalized position. */
+            assert(LOWORD(pos) * size / 65535 == expected);
+            assert(HIWORD(pos) * size / 65535 == expected);
+        }
+    }
+    virtual_screen = (RECT){0};
+    assert(!map_point_vscreen(1, 1));
 }
 
 int main(void)
@@ -76,5 +101,6 @@ int main(void)
     assert(count == 11 && events[9].message == WM_POINTERUP && events[10].message == WM_POINTERUP);
     assert(events[9].flags == POINTER_MESSAGE_FLAG_CANCELED && events[10].flags == events[9].flags);
     assert(events[9].id != events[10].id && wl_list_empty(&process_wayland.touch.touch_points));
+    check_coordinate_mapping();
     return 0;
 }

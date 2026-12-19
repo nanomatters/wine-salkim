@@ -31,22 +31,26 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
+static int normalize_coordinate(double pos, int start, int end)
+{
+    double pixel;
+
+    if (end <= start) return 0;
+    pixel = floor(pos);
+    if (pixel < start) return 0;
+    if (pixel >= end) pixel = end - 1;
+
+    /* queue_pointer_message truncates when converting back to pixels.
+     * Send the first normalized value inside the touched pixel. */
+    return ceil((pixel - start) * 65535.0 / ((double)end - start));
+}
+
 static LPARAM map_point_vscreen(double x, double y)
 {
     RECT rect = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
-    int v_x, v_y;
 
-    /* account for vscreen top left not being at 0,0 */
-    v_x = round((x - rect.left) * (65535.0 / (rect.right - rect.left)));
-    v_y = round((y - rect.top) * (65535.0 / (rect.bottom - rect.top)));
-
-    /* due to rounding the point may be outside the 0-65535 range */
-    if (v_x < 0) v_x = 0;
-    else if (v_x > 65535) v_x = 65535;
-    if (v_y < 0) v_y = 0;
-    else if (v_y > 65535) v_y = 65535;
-
-    return MAKELPARAM(v_x, v_y);
+    return MAKELPARAM(normalize_coordinate(x, rect.left, rect.right),
+                      normalize_coordinate(y, rect.top, rect.bottom));
 }
 
 static void touch_handle_down(void *private, struct wl_touch *wl_touch,
@@ -84,7 +88,7 @@ static void touch_handle_down(void *private, struct wl_touch *wl_touch,
     {
         if (!wayland_hwnd_dmabuf_surface_coords_to_screen(
                     wl_surface, wl_fixed_to_double(x), wl_fixed_to_double(y),
-                    &screen, &input_rect, FALSE))
+                    &screen, &input_rect, TRUE))
             goto err;
         touch_x = screen.x;
         touch_y = screen.y;
@@ -186,7 +190,7 @@ static void touch_handle_motion(void *private, struct wl_touch *wl_touch,
     {
         if (!wayland_hwnd_dmabuf_surface_coords_to_screen(
                     point->focused_wl_surface, wl_fixed_to_double(x),
-                    wl_fixed_to_double(y), &screen, &input_rect, FALSE))
+                    wl_fixed_to_double(y), &screen, &input_rect, TRUE))
             return;
         touch_x = screen.x;
         touch_y = screen.y;
