@@ -2045,6 +2045,12 @@ static void xdg_toplevel_handle_configure(void *private,
         surface->pending.scale = surface->window.scale;
         surface->pending.rect = rect = wayland_toplevel_configure_rect(data, config_state, rect);
         surface->pending.state = config_state;
+        /* Record who initiated fullscreen before applying the configure can
+         * resize a borderless window to exactly cover the monitor. */
+        surface->pending.compositor_fullscreen =
+            (config_state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) && !surface->fullscreen_requested &&
+            (!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+             surface->current.compositor_fullscreen);
         if (!surface->pending.decor)
             surface->pending.decor = surface->current.decor;
     }
@@ -3786,8 +3792,8 @@ static void wayland_surface_apply_toplevel_size_limits(struct wayland_surface *s
  *
  * Computes the surface-local size for a window-space rect.
  */
-static void wayland_surface_get_surface_size(struct wayland_surface *surface, RECT rect,
-                                             int *width, int *height)
+void wayland_surface_get_surface_size(struct wayland_surface *surface, RECT rect,
+                                      int *width, int *height)
 {
     const struct wayland_surface_config *config = &surface->current;
     int win_width = rect.right - rect.left, win_height = rect.bottom - rect.top;

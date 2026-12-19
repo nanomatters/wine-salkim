@@ -1188,24 +1188,38 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
      * window state to update the Wayland state. */
     if (!processing_config)
     {
-         /* First do all state unsettings, before setting new state. Some
-          * Wayland compositors misbehave if the order is reversed. */
-        if (!window->minimized &&
-            !(window->state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
-            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
-        {
-            xdg_toplevel_unset_maximized(surface->xdg_toplevel);
-            configure_requested = TRUE;
-        }
-        if (!window->minimized &&
+        /* While fullscreen is owned by the compositor, maximization is
+         * its restore state. For app fullscreen, follow the Win32 target. */
+        BOOL keep_maximized = (surface->fullscreen_requested ? window->state : surface->current.state) &
+                              WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+
+        /* A compositor toggle owns the extent until the app chooses a
+         * different size or supplies an explicit presentation target. */
+        if (surface->current.compositor_fullscreen && !window->minimized &&
+            (window->preserve_fullscreen_size ||
+             !wayland_surface_config_is_compatible(&surface->current, *rect, window->state, FALSE)))
+            surface->current.compositor_fullscreen = FALSE;
+
+        if (!window->minimized && !surface->current.compositor_fullscreen &&
             !(window->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+            !surface->current.fullscreen_unset &&
             (surface->fullscreen_requested ||
              (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)))
         {
             xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
+            surface->current.fullscreen_unset = TRUE;
             wayland_surface_shortcut_control(surface, FALSE);
             surface->requested_output = NULL;
             surface->fullscreen_requested = FALSE;
+            configure_requested = TRUE;
+        }
+
+        /* Some compositors ignore unmaximize while fullscreen. */
+        if (!window->minimized && !keep_maximized &&
+            !(window->state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
+        {
+            xdg_toplevel_unset_maximized(surface->xdg_toplevel);
             configure_requested = TRUE;
         }
 
@@ -1217,7 +1231,8 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
             xdg_toplevel_set_maximized(surface->xdg_toplevel);
             configure_requested = TRUE;
         }
-        if (window->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)
+        if (!surface->current.compositor_fullscreen && !data->restoring_from_fullscreen &&
+            (window->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
         {
             struct wayland_output *output = NULL;
             struct wl_output *wl_output = NULL;
@@ -1247,6 +1262,7 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
                 configure_requested = TRUE;
             }
 
+            surface->current.fullscreen_unset = FALSE;
             xdg_toplevel_set_fullscreen(surface->xdg_toplevel, wl_output);
             wayland_surface_shortcut_control(surface, TRUE);
             surface->requested_output = wl_output;
@@ -1258,12 +1274,17 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
         }
         if (configure_requested)
         {
-            /* Reset the size hint since we don't want to poison the next
-             * configure event with it, and invalidate the cache so fixed-size
-             * windows can restore their limits on the next geometry update. */
-            xdg_toplevel_set_min_size(surface->xdg_toplevel, 0, 0);
-            xdg_toplevel_set_max_size(surface->xdg_toplevel, 0, 0);
+            int width = 0, height = 0;
+
+            /* Publish a fixed restore size only for a windowed placement.
+             * Equal limits can prevent the compositor from maximizing. */
+            if (surface->current.fullscreen_unset && !window->resizeable &&
+                !(window->state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) && !IsRectEmpty(rect))
+                wayland_surface_get_surface_size(surface, *rect, &width, &height);
+            xdg_toplevel_set_min_size(surface->xdg_toplevel, width, height);
+            xdg_toplevel_set_max_size(surface->xdg_toplevel, width, height);
             wayland_surface_mark_pending_commit(surface);
+            if (width && height) wayland_surface_commit_pending_state(surface);
             memset(&surface->toplevel_size_limits, 0, sizeof(surface->toplevel_size_limits));
         }
     }
@@ -1968,6 +1989,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         /* The waiver belongs to this driver position update, not application
          * changes from the subsequent WM_WINDOWPOSCHANGED/WM_SIZE handlers. */
         data->updating_output = FALSE;
+        data->restoring_from_fullscreen = FALSE;
         if (preserve_fullscreen)
         {
             fullscreen = data->is_fullscreen;
@@ -2499,15 +2521,15 @@ static void wayland_configure_window(HWND hwnd)
         resume_state_update = FALSE;
     }
     state = surface->processing.state;
-    /* Ignore size hints if we don't have a state that requires strict
-     * size adherence, in order to avoid spurious resizes.
-     * The tiled and maximized states have a strict size adherance, so
-     * their sizes cannot change while we are still processing the new config.
-     * This allows us to respect the size hint on transitions of maximized/tiled
-     * to a stateless regular window. */
-    if ((state & ~WAYLAND_SURFACE_CONFIG_STATE_SUSPENDED) ||
-        (surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
-                                   WAYLAND_SURFACE_CONFIG_STATE_TILED)))
+    /* The application supplied a window size when it left fullscreen.
+     * Tiled edges alone do not mandate the compositor's restore size. */
+    if ((state & (WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN | WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+                  WAYLAND_SURFACE_CONFIG_STATE_RESIZING)) ||
+        surface->current.compositor_fullscreen ||
+        (!surface->current.fullscreen_unset &&
+         ((state & WAYLAND_SURFACE_CONFIG_STATE_TILED) ||
+          (surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_TILED |
+                                     WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED)))))
     {
         width = surface->processing.rect.right - surface->processing.rect.left;
         height = surface->processing.rect.bottom - surface->processing.rect.top;
@@ -2640,6 +2662,10 @@ static void wayland_configure_window(HWND hwnd)
             was_updating_output = data->updating_output;
             data->updating_output = TRUE;
         }
+        /* A GDI flush can acknowledge the restore while the old Win32
+         * rectangle still covers the monitor. Do not request it back. */
+        else if (surface && surface->current.compositor_fullscreen)
+            data->restoring_from_fullscreen = TRUE;
         wayland_win_data_release(data);
     }
 
@@ -2654,6 +2680,7 @@ static void wayland_configure_window(HWND hwnd)
 
     if ((data = wayland_win_data_get(hwnd)))
     {
+        data->restoring_from_fullscreen = FALSE;
         if (state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)
             data->updating_output = was_updating_output;
         if ((state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) && data->wayland_surface)

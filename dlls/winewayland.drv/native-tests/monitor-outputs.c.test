@@ -102,7 +102,7 @@ struct wayland_surface_config
 {
     RECT rect;
     unsigned int serial, state, decor, caps;
-    BOOL processed;
+    BOOL processed, compositor_fullscreen, fullscreen_unset;
     int32_t surface_width, surface_height;
     double scale;
 };
@@ -166,7 +166,7 @@ struct wayland_win_data
     struct window_rects rects;
     DWORD style, exstyle;
     BOOL virtual_desktop, is_fullscreen, has_present_rect, visible;
-    BOOL application_fullscreen, updating_output;
+    BOOL application_fullscreen, updating_output, restoring_from_fullscreen;
     BOOL explicitly_hidden;
     BOOL shown_without_activation;
     HWND capture_popup_owner;
@@ -194,7 +194,9 @@ static unsigned int posts, raw_positions, position_changes, size_changes, refres
 static HWND active_hwnd, capture_hwnd;
 static uint32_t input_serial;
 static unsigned int capture_updates;
-static unsigned int fullscreen_sets, fullscreen_unsets, commits;
+static unsigned int fullscreen_sets, fullscreen_unsets, commits, pending_commits;
+static unsigned int maximize_sets, maximize_unsets;
+static SIZE min_size, max_size;
 static struct wl_output *last_fullscreen_output;
 static unsigned int shared_layout_syncs;
 static int lock_depth;
@@ -399,8 +401,13 @@ static void wayland_surface_shortcut_control(struct wayland_surface *value, BOOL
 {
     (void)value; (void)enabled;
 }
-static void xdg_toplevel_unset_maximized(void *value) { (void)value; }
-static void xdg_toplevel_set_maximized(void *value) { (void)value; }
+static void xdg_toplevel_unset_maximized(void *value)
+{
+    (void)value;
+    if (surface.current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) assert(fullscreen_unsets);
+    ++maximize_unsets;
+}
+static void xdg_toplevel_set_maximized(void *value) { (void)value; ++maximize_sets; }
 static void xdg_toplevel_unset_fullscreen(void *value) { (void)value; ++fullscreen_unsets; }
 static void xdg_toplevel_set_fullscreen(void *value, struct wl_output *output)
 {
@@ -411,11 +418,20 @@ static void xdg_toplevel_set_fullscreen(void *value, struct wl_output *output)
 }
 static void xdg_toplevel_set_min_size(void *value, int width, int height)
 {
-    (void)value; assert(!width && !height);
+    (void)value;
+    if (!surface.current.fullscreen_unset || surface.window.resizeable) assert(!width && !height);
+    min_size = (SIZE){width, height};
 }
 static void xdg_toplevel_set_max_size(void *value, int width, int height)
 {
-    (void)value; assert(!width && !height);
+    (void)value;
+    if (!surface.current.fullscreen_unset || surface.window.resizeable) assert(!width && !height);
+    max_size = (SIZE){width, height};
+}
+static void wayland_surface_commit_pending_state(struct wayland_surface *value)
+{
+    assert(value == &surface);
+    ++pending_commits;
 }
 static void wayland_surface_mark_pending_commit(struct wayland_surface *value)
 {
@@ -666,7 +682,9 @@ static void init(void)
     window.rects.window = (RECT){92, 70, 908, 708};
     window.rects.visible = window.rects.window;
     posts = raw_positions = position_changes = size_changes = refreshes = exposes = 0;
-    fullscreen_sets = fullscreen_unsets = commits = 0;
+    fullscreen_sets = fullscreen_unsets = commits = pending_commits = 0;
+    maximize_sets = maximize_unsets = 0;
+    min_size = max_size = (SIZE){0};
     last_fullscreen_output = NULL;
     shared_layout_syncs = prior_shared_layout_syncs = 0;
     output_lock_depth = 0;
@@ -1916,6 +1934,113 @@ static void update_fullscreen_state(void)
     /* MONITOR_TOPLEVEL_CALL */;
 }
 
+static void test_application_fullscreen_placement(void)
+{
+    /* A maximized window drops WS_MAXIMIZE when entering borderless
+     * fullscreen. The compositor must not restore it on exit. */
+    init();
+    surface.current.state = WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+    window.style = WS_VISIBLE | WS_POPUP;
+    window.is_fullscreen = TRUE;
+    window.rects.window = window.rects.client = window.rects.visible = outputs[0].rect;
+    update_fullscreen_state();
+    update_fullscreen_state();
+    assert(maximize_unsets == 1 && fullscreen_sets == 1);
+    cleanup();
+
+    /* With back-to-back requests the first configure can carry both
+     * states. Leave fullscreen before clearing the saved maximization. */
+    init();
+    surface.current.state = WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN | WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+    surface.fullscreen_requested = TRUE;
+    window.style = WS_VISIBLE | WS_OVERLAPPEDWINDOW;
+    update_fullscreen_state();
+    update_fullscreen_state();
+    assert(fullscreen_unsets == 1 && maximize_unsets == 1);
+    cleanup();
+
+    /* A fixed window leaves fullscreen, then requests maximization
+     * before the compositor has acknowledged the first request. */
+    init();
+    surface.current.state = WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+    surface.fullscreen_requested = TRUE;
+    window.style = WS_VISIBLE | (WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME);
+    window.rects.window = window.rects.client = window.rects.visible = (RECT){0, 0, 800, 600};
+    update_fullscreen_state();
+    assert(fullscreen_unsets == 1 && pending_commits == 1);
+    assert(min_size.cx == 800 && min_size.cy == 600);
+    assert(max_size.cx == 800 && max_size.cy == 600);
+    window.style |= WS_MAXIMIZE;
+    update_fullscreen_state();
+    assert(maximize_sets == 1 && fullscreen_unsets == 1);
+    assert(!min_size.cx && !min_size.cy && !max_size.cx && !max_size.cy);
+    update_fullscreen_state();
+    assert(!min_size.cx && !min_size.cy && !max_size.cx && !max_size.cy);
+    cleanup();
+}
+
+static void flush_before_restore(void)
+{
+    /* A GDI flush can promote the configure before WindowPosChanged. */
+    reconfigure_accepted_contents();
+    assert(surface.current.serial == 4);
+    update_fullscreen_state();
+    assert(!fullscreen_sets && !fullscreen_unsets);
+    window.is_fullscreen = FALSE;
+}
+
+static void test_compositor_fullscreen(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < 5; i++)
+    {
+        init();
+        window.style = WS_POPUP;
+        window.rects.window = window.rects.client = window.rects.visible = (RECT){0, 0, 800, 600};
+        surface.current.serial = 1;
+        surface.xdg_surface = &proxy;
+        configure_rawpos = configure_expected_guard = TRUE;
+        contents_observer = reconfigure_accepted_contents;
+        accept_configure(3840, 2160, 2);
+        /* At the output origin the resize itself may look like an app request. */
+        window.is_fullscreen = i == 1;
+        update_fullscreen_state();
+        assert(!fullscreen_sets && !fullscreen_unsets);
+        assert(EqualRect(&window.rects.client, &outputs[0].rect));
+        accept_configure(3840, 2160, 3);
+        update_fullscreen_state();
+        assert(!fullscreen_sets && !fullscreen_unsets);
+
+        if (i >= 2)
+        {
+            if (i == 3) surface.current.state |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+            if (i == 4) window.style |= WS_THICKFRAME;
+            window.rects.window = window.rects.client = window.rects.visible = (RECT){0, 0, 960, 540};
+            update_fullscreen_state();
+            update_fullscreen_state();
+            assert(!fullscreen_sets && fullscreen_unsets == 1 && !maximize_unsets);
+            if (i == 4) assert(!pending_commits);
+            else
+            {
+                assert(pending_commits == 1);
+                assert(min_size.cx == 960 && min_size.cy == 540);
+                assert(max_size.cx == 960 && max_size.cy == 540);
+            }
+        }
+        configure_expected_guard = FALSE;
+        if (i == 1) rawpos_observer = flush_before_restore;
+        toplevel_configure(800, 600, i >= 3 ? XDG_TOPLEVEL_STATE_TILED_LEFT : XDG_TOPLEVEL_STATE_ACTIVATED);
+        surface.queued = surface.pending;
+        surface.queued.serial = 4;
+        wayland_configure_window(window.hwnd);
+        assert(surface.current.serial == 4 && !window.restoring_from_fullscreen && !surface.current.fullscreen_unset);
+        if (i >= 2) assert(EqualRect(&window.rects.client, &(RECT){0, 0, 960, 540}));
+        else assert(EqualRect(&window.rects.client, &(RECT){0, 0, 800, 600}));
+        cleanup();
+    }
+}
+
 static void setup_relocated_fullscreen_state(BOOL inferred, BOOL window_target, BOOL win32_fullscreen)
 {
     init();
@@ -2369,6 +2494,8 @@ int main(void)
     test_layout_refresh_and_removal();
     test_requested_output_does_not_follow_observation();
     test_real_configure_output_guard();
+    test_application_fullscreen_placement();
+    test_compositor_fullscreen();
     test_fullscreen_bars();
     test_fractional_fullscreen_configure();
     test_configure_membership_order();

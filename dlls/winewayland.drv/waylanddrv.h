@@ -525,6 +525,8 @@ struct wayland_surface_config
     uint32_t serial;
     BOOL processed;
     BOOL bounds_set;
+    BOOL compositor_fullscreen;
+    BOOL fullscreen_unset;
 };
 
 struct wayland_toplevel_size_limits
@@ -864,6 +866,7 @@ BOOL wayland_surface_reconfigure(struct wayland_surface *surface);
 BOOL wayland_surface_has_external_commit_owner(const struct wayland_surface *surface);
 void wayland_surface_mark_pending_commit(struct wayland_surface *surface);
 void wayland_surface_commit(struct wayland_surface *surface);
+void wayland_surface_get_surface_size(struct wayland_surface *surface, RECT rect, int *width, int *height);
 void wayland_surface_commit_pending_state(struct wayland_surface *surface);
 void wayland_surface_restack_clients(struct wayland_surface *surface);
 BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, RECT rect,
@@ -1065,6 +1068,7 @@ struct wayland_win_data
     /* Win32 output intent, including fullscreen supplied by win32u. */
     struct wayland_output *application_fullscreen_output;
     BOOL updating_output;
+    BOOL restoring_from_fullscreen;
     BOOL managed;
     BOOL frameless;
     RECT restore_rect;
