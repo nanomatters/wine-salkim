@@ -223,6 +223,14 @@ err:
     return STATUS_UNSUCCESSFUL;
 }
 
+static int dispatch_pending(struct wl_display *display, struct wl_event_queue *queue)
+{
+    int ret = wl_display_dispatch_queue_pending(display, queue);
+
+    if (ret > 0) wayland_pointer_dispatch_pending();
+    return ret;
+}
+
 static int dispatch_events(void)
 {
     struct wl_display *display = process_wayland.wl_display;
@@ -232,7 +240,7 @@ static int dispatch_events(void)
     int ret, count, i;
 
     while (wl_display_prepare_read_queue(display, queue))
-        if (wl_display_dispatch_queue_pending(display, queue) < 0) return -1;
+        if (dispatch_pending(display, queue) < 0) return -1;
 
     if (wl_display_flush(display) < 0)
     {
@@ -254,7 +262,7 @@ static int dispatch_events(void)
     /* Release the prepared read before dispatching anything that can take
      * driver locks or issue Wayland requests, including frame imports. */
     wayland_clipboard_cleanup_thread();
-    if (wl_display_dispatch_queue_pending(display, queue) < 0) return -1;
+    if (dispatch_pending(display, queue) < 0) return -1;
     wayland_output_recheck_hdr();
     if (!(fds[1].revents & POLLIN)) return 0;
 

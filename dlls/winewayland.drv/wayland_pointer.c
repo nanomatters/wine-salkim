@@ -279,7 +279,8 @@ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
 }
 
 static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor);
-static void pointer_flush_frame(BOOL motion_only);
+enum pointer_flush { FLUSH_FRAME, FLUSH_MOTION, FLUSH_PENDING };
+static void pointer_flush_frame(enum pointer_flush mode);
 
 static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
                                  uint32_t serial, struct wl_surface *wl_surface,
@@ -313,7 +314,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
      * window first appears beneath the pointer and won't get a separate
      * motion event. */
     pointer_handle_motion_internal(sx, sy);
-    pointer_flush_frame(FALSE);
+    pointer_flush_frame(FLUSH_FRAME);
 }
 
 static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
@@ -357,7 +358,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
 
     /* Win32 hit-tests the button at the last submitted cursor position.
      * Keep any incomplete axis pairs together until wl_pointer.frame. */
-    pointer_flush_frame(TRUE);
+    pointer_flush_frame(FLUSH_MOTION);
     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
 
     if (state == WL_POINTER_BUTTON_STATE_PRESSED)
@@ -467,7 +468,7 @@ static void pointer_handle_axis(void *user_data, struct wl_pointer *wl_pointer,
     TRACE("hwnd %p scroll %.3f\n", hwnd, scroll);
 }
 
-static void pointer_flush_frame(BOOL motion_only)
+static void pointer_flush_frame(enum pointer_flush mode)
 {
     struct wine_wayland_external_input_event event;
     INPUT absolute = {.type = INPUT_MOUSE}, relative = {.type = INPUT_MOUSE};
@@ -483,8 +484,12 @@ static void pointer_flush_frame(BOOL motion_only)
 
     pthread_mutex_lock(&pointer->mutex);
     flags = frame->flags;
-    if (motion_only) flags &= WAYLAND_POINTER_FRAME_ABSOLUTE | WAYLAND_POINTER_FRAME_RELATIVE;
-    if (!flags || !(hwnd = pointer->focused_hwnd))
+    if (mode == FLUSH_MOTION) flags &= WAYLAND_POINTER_FRAME_ABSOLUTE | WAYLAND_POINTER_FRAME_RELATIVE;
+    /* Relative motion can arrive without any wl_pointer events. Do not
+     * complete a partial wl_pointer frame at a display read boundary. */
+    if (!flags || !(hwnd = pointer->focused_hwnd) ||
+        (mode == FLUSH_PENDING && flags != WAYLAND_POINTER_FRAME_RELATIVE &&
+         wl_pointer_get_version(pointer->wl_pointer) >= WL_POINTER_FRAME_SINCE_VERSION))
     {
         pthread_mutex_unlock(&pointer->mutex);
         return;
@@ -583,7 +588,7 @@ static void pointer_flush_frame(BOOL motion_only)
         event.height = frame->external_height;
     }
     frame->flags &= ~flags;
-    if (!motion_only) frame->scroll = frame->horz_scroll = 0;
+    if (mode != FLUSH_MOTION) frame->scroll = frame->horz_scroll = 0;
     pthread_mutex_unlock(&pointer->mutex);
 
     consumed = external_input_active && event.flags && wayland_external_input_emit(&event);
@@ -620,7 +625,13 @@ static void pointer_flush_frame(BOOL motion_only)
 
 static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
 {
-    pointer_flush_frame(FALSE);
+    pointer_flush_frame(FLUSH_FRAME);
+}
+
+void wayland_pointer_dispatch_pending(void)
+{
+    /* Seats before v5 have no frame event, even for ordinary motion. */
+    pointer_flush_frame(FLUSH_PENDING);
 }
 
 static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer,

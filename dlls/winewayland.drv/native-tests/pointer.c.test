@@ -101,6 +101,62 @@ static void test_button(void)
     count = 0;
 }
 
+static uint32_t version = WL_POINTER_FRAME_SINCE_VERSION;
+uint32_t wl_proxy_get_version(struct wl_proxy *proxy) { return version; }
+int wayland_external_input_active;
+
+void wayland_surface_delta_to_screen(struct wayland_surface *s, const struct wayland_win_data *data,
+                                     double x, double y, double *sx, double *sy)
+{
+    assert(s == &surface);
+    *sx = x * 2;
+    *sy = y * 2;
+}
+
+void wayland_surface_delta_to_external_input(struct wayland_surface *s, const struct wayland_win_data *data,
+                                             double x, double y, double *sx, double *sy, LONG *width, LONG *height)
+{
+    *sx = x; *sy = y;
+    *width = 640; *height = 480;
+}
+
+static void test_pending(void)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_pointer_frame *frame = &pointer->frame;
+
+    wayland_pointer_reset_frame();
+    pointer->wl_pointer = (struct wl_pointer *)1;
+    pointer->relative_mode = TRUE;
+    relative_pointer_v1_relative_motion(NULL, NULL, 0, 0, 256, -512, 768, -256);
+    wayland_pointer_dispatch_pending();
+    assert(count == 2 && events[0].dx == 2 && events[0].dy == -4);
+    assert(events[1].dx == 3 && events[1].dy == -1);
+    pointer_handle_frame(NULL, NULL);
+    assert(count == 2);
+    count = 0;
+    pointer->relative_mode = FALSE;
+
+    /* A split read must not complete an unfinished wl_pointer frame. */
+    frame->flags = WAYLAND_POINTER_FRAME_ABSOLUTE;
+    pointer_handle_axis_discrete(NULL, NULL, WL_POINTER_AXIS_VERTICAL_SCROLL, 1);
+    wayland_pointer_dispatch_pending();
+    assert(count == 0);
+    pointer_handle_axis(NULL, NULL, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, 3840);
+    pointer_handle_frame(NULL, NULL);
+    assert(count == 2 && events[1].dwFlags == MOUSEEVENTF_WHEEL);
+    count = 0;
+    for (version = 3; version < WL_POINTER_FRAME_SINCE_VERSION; version++)
+    {
+        frame->flags = WAYLAND_POINTER_FRAME_ABSOLUTE;
+        pointer_handle_axis(NULL, NULL, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, 3840);
+        wayland_pointer_dispatch_pending();
+        assert(count == 2 && events[0].dwFlags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE));
+        assert(events[1].dwFlags == MOUSEEVENTF_WHEEL && (LONG)events[1].mouseData == -WHEEL_DELTA);
+        count = 0;
+    }
+}
+
 int main(void)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
@@ -110,6 +166,7 @@ int main(void)
     test_axis(WL_POINTER_AXIS_VERTICAL_SCROLL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, MOUSEEVENTF_WHEEL, -1);
     test_axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, WL_POINTER_AXIS_VERTICAL_SCROLL, MOUSEEVENTF_HWHEEL, 1);
     test_button();
+    test_pending();
     pthread_mutex_destroy(&pointer->mutex);
     return 0;
 }
