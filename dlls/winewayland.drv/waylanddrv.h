@@ -1135,6 +1135,7 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer);
 void wayland_pointer_deinit(void);
 void wayland_pointer_dispatch_pending(void);
 void wayland_pointer_clear_constraint(void);
+void wayland_pointer_clear_focus(void);
 
 
 /**********************************************************************

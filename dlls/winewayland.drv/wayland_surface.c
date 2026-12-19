@@ -1708,11 +1708,7 @@ static void wayland_hwnd_dmabuf_surface_destroy(struct wayland_hwnd_dmabuf_surfa
     {
         pthread_mutex_lock(&process_wayland.pointer.mutex);
         if (process_wayland.pointer.focused_wl_surface == surface->wl_surface)
-        {
-            process_wayland.pointer.focused_wl_surface = NULL;
-            process_wayland.pointer.focused_hwnd = NULL;
-            process_wayland.pointer.enter_serial = 0;
-        }
+            wayland_pointer_clear_focus();
         pthread_mutex_unlock(&process_wayland.pointer.mutex);
     }
 
@@ -2343,11 +2339,7 @@ static void wayland_surface_clear_input_state(struct wayland_surface *surface)
 {
     pthread_mutex_lock(&process_wayland.pointer.mutex);
     if (process_wayland.pointer.focused_wl_surface == surface->wl_surface)
-    {
-        process_wayland.pointer.focused_wl_surface = NULL;
-        process_wayland.pointer.focused_hwnd = NULL;
-        process_wayland.pointer.enter_serial = 0;
-    }
+        wayland_pointer_clear_focus();
     if (process_wayland.pointer.constraint_wl_surface == surface->wl_surface)
         wayland_pointer_clear_constraint();
     if (process_wayland.pointer.popup_serial_hwnd == surface->hwnd)

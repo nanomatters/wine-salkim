@@ -317,28 +317,36 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
     pointer_flush_frame(FLUSH_FRAME);
 }
 
+/* Called with the pointer mutex held. Implicit grabs end with the focus
+ * surface. A popup may still use the separate serial saved for its owner. */
+void wayland_pointer_clear_focus(void)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    pointer->focused_wl_surface = NULL;
+    pointer->focused_hwnd = NULL;
+    pointer->enter_serial = 0;
+    pointer->button_serial = 0;
+    pointer->button_count = 0;
+}
+
 static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
                                  uint32_t serial, struct wl_surface *wl_surface)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
+    HWND hwnd;
 
     InterlockedExchange(&process_wayland.input_serial, serial);
 
-    if (!wl_surface) return;
-
-    wayland_activation_clear_serial(WAYLAND_ACTIVATION_SERIAL_POINTER_FOCUS,
-                                    wl_surface_get_user_data(wl_surface));
-    TRACE("hwnd=%p\n", wl_surface_get_user_data(wl_surface));
-
     pthread_mutex_lock(&pointer->mutex);
-    if (pointer->focused_wl_surface == wl_surface)
-    {
-        pointer->focused_wl_surface = NULL;
-        pointer->focused_hwnd = NULL;
-        pointer->enter_serial = 0;
-        pointer->button_count = 0;
-    }
+    /* A leave queued for a destroyed proxy carries a NULL surface. */
+    hwnd = wl_surface ? wl_surface_get_user_data(wl_surface) : pointer->focused_hwnd;
+    if (!wl_surface || pointer->focused_wl_surface == wl_surface)
+        wayland_pointer_clear_focus();
     pthread_mutex_unlock(&pointer->mutex);
+
+    TRACE("hwnd=%p\n", hwnd);
+    wayland_activation_clear_serial(WAYLAND_ACTIVATION_SERIAL_POINTER_FOCUS, hwnd);
 }
 
 static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
@@ -922,9 +930,10 @@ void wayland_pointer_deinit(void)
     }
     wl_pointer_release(pointer->wl_pointer);
     pointer->wl_pointer = NULL;
-    pointer->focused_wl_surface = NULL;
-    pointer->focused_hwnd = NULL;
-    pointer->enter_serial = 0;
+    wayland_pointer_clear_focus();
+    pointer->popup_serial = 0;
+    pointer->popup_serial_hwnd = NULL;
+    pointer->popup_serial_time = 0;
     pthread_mutex_unlock(&pointer->mutex);
 }
 

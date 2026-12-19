@@ -201,6 +201,24 @@ static void test_raw_motion(void)
     wayland_external_input_active = pointer->external_input_active = FALSE;
 }
 
+void wayland_activation_clear_serial(enum wayland_activation_serial_kind kind, HWND hwnd) {}
+void *wl_proxy_get_user_data(struct wl_proxy *proxy) { return proxy; }
+
+static void test_lost_focus(void)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    pointer->focused_wl_surface = (struct wl_surface *)1;
+    pointer_handle_button(NULL, NULL, 21, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    pointer_handle_leave(NULL, NULL, 22, (struct wl_surface *)2);
+    assert(pointer->button_count == 1 && pointer->button_serial == 21);
+    pointer_handle_leave(NULL, NULL, 23, NULL);
+    assert(!pointer->button_count && !pointer->button_serial);
+    assert(!pointer->focused_hwnd && !pointer->focused_wl_surface);
+    /* Popup authorization belongs to the original owner across focus changes. */
+    assert(pointer->popup_serial == 21 && pointer->popup_serial_hwnd == (HWND)1);
+}
+
 int main(void)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
@@ -212,6 +230,7 @@ int main(void)
     test_button();
     test_pending();
     test_raw_motion();
+    test_lost_focus();
     pthread_mutex_destroy(&pointer->mutex);
     return 0;
 }
