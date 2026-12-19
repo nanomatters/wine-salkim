@@ -231,7 +231,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetVolume(IDirectSoundBuffer8 *ifac
 		oldVol = This->volpan.lVolume;
 		This->volpan.lVolume = vol;
 		if (vol != oldVol)
-			DSOUND_RecalcVolPan(&(This->volpan));
+			DSOUND_RecalcVolPan(&This->volpan, This->device->pwfx->nChannels);
 	}
 
 	ReleaseSRWLockExclusive(&This->lock);
@@ -622,7 +622,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetPan(IDirectSoundBuffer8 *iface, 
 
 	if (This->volpan.lPan != pan) {
 		This->volpan.lPan = pan;
-		DSOUND_RecalcVolPan(&(This->volpan));
+		DSOUND_RecalcVolPan(&This->volpan, This->device->pwfx->nChannels);
 	}
 
 	ReleaseSRWLockExclusive(&This->lock);
@@ -1137,7 +1137,7 @@ HRESULT secondarybuffer_create(DirectSoundDevice *device, const DSBUFFERDESC *ds
 		dsb->ds3db_need_recalc = FALSE;
 		DSOUND_Calc3DBuffer(dsb);
 	} else {
-		DSOUND_RecalcVolPan(&(dsb->volpan));
+		DSOUND_RecalcVolPan(&dsb->volpan, dsb->device->pwfx->nChannels);
 
 		/* calculate fragment size and write lead */
 		DSOUND_RecalcFormat(dsb);
@@ -1199,7 +1199,7 @@ void secondarybuffer_destroy(IDirectSoundBufferImpl *This)
 BOOL secondarybuffer_is_audible(IDirectSoundBufferImpl *This)
 {
     UINT i;
-    for (i = 0; i < This->device->pwfx->nChannels; i++) {
+    for (i = 0; i < min(This->device->pwfx->nChannels, DS_MAX_CHANNELS); i++) {
         if (This->volpan.dwTotalAmpFactor[i] != 0)
             return TRUE;
     }

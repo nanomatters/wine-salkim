@@ -71,7 +71,10 @@ static const struct
     DWORD speaker_mask;
 } speaker_configs[] =
 {
+    { IDS_AUDIO_SPEAKER_7POINT1, KSAUDIO_SPEAKER_7POINT1_SURROUND },
+    { IDS_AUDIO_SPEAKER_7POINT1_WIDE, KSAUDIO_SPEAKER_7POINT1 },
     { IDS_AUDIO_SPEAKER_5POINT1, KSAUDIO_SPEAKER_5POINT1 },
+    { IDS_AUDIO_SPEAKER_5POINT1_SIDE, KSAUDIO_SPEAKER_5POINT1_SURROUND },
     { IDS_AUDIO_SPEAKER_QUAD, KSAUDIO_SPEAKER_QUAD },
     { IDS_AUDIO_SPEAKER_STEREO, KSAUDIO_SPEAKER_STEREO },
     { IDS_AUDIO_SPEAKER_MONO, KSAUDIO_SPEAKER_MONO },
@@ -115,22 +118,14 @@ static BOOL load_device(IMMDevice *dev, struct DeviceInfo *info)
     hr = IPropertyStore_GetValue(ps,
             &PKEY_AudioEndpoint_PhysicalSpeakers, &pv);
 
-    info->speaker_config = -1;
     info->speaker_changed = FALSE;
-    if(SUCCEEDED(hr) && pv.vt == VT_UI4){
-        i = 0;
-        while (speaker_configs[i].speaker_mask) {
-            if ((speaker_configs[i].speaker_mask & pv.ulVal) == speaker_configs[i].speaker_mask) {
-                info->speaker_config = i;
-                break;
-            }
-            i++;
-        }
+    for (i = 0; speaker_configs[i].speaker_mask; ++i)
+    {
+        DWORD mask = speaker_configs[i].speaker_mask;
+        if (SUCCEEDED(hr) && pv.vt == VT_UI4 && (pv.ulVal & mask) == mask) break;
     }
-
-    /* fallback to stereo */
-    if(info->speaker_config == -1)
-        info->speaker_config = 2;
+    info->speaker_config = i;
+    PropVariantClear(&pv);
 
     IPropertyStore_Release(ps);
 

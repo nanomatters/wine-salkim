@@ -258,14 +258,20 @@ try:
     default('hotplug.surround')
     changed = snapshot(3, 1, before, {4: 3})
     assert request('speakers') == 'SPEAKERS 63f 1'
+    assert request('dsound') == 'DSOUND 8'  # 7.1 home theater
+    for mask, config in (('ff', 7), ('60f', 9), ('3f', 6), ('33', 3), ('4', 2)):
+        assert request('speakers 0x' + mask) == f'SPEAKERS {mask} 1'
+        assert request('dsound') == f'DSOUND {config}'
     # Keep an explicit selection even when an intermediate sink matches it.
     assert request('speakers 3') == 'SPEAKERS 3 1'
+    assert request('dsound') == 'DSOUND 4'
     default('hotplug.base')
     changed = snapshot(3, 1, changed, {4: 3})
     default('hotplug.surround')
     changed = snapshot(3, 1, changed, {4: 3})
     assert request('speakers') == 'SPEAKERS 3 1'
     assert request('speakers 0') == 'SPEAKERS 63f 1'
+    assert request('dsound') == 'DSOUND 8'
     default('hotplug.base')
     changed = snapshot(3, 1, changed, {4: 3})
     assert request('speakers') == 'SPEAKERS 3 2'

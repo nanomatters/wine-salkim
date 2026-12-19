@@ -160,6 +160,9 @@
 #define IDC_LIST_AUDIO_DEVICES          1318
 #define IDS_AUDIO_SPEAKER_CONFIG        1319
 #define IDS_AUDIO_SPEAKER_AUTO          1321
+#define IDS_AUDIO_SPEAKER_7POINT1       1322
+#define IDS_AUDIO_SPEAKER_7POINT1_WIDE  1323
+#define IDS_AUDIO_SPEAKER_5POINT1_SIDE  1324
 #define IDC_MIDI_DEVICE                 1320
 
 /* desktop integration tab */

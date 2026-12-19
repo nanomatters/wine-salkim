@@ -42,9 +42,10 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dsound);
 
-void DSOUND_RecalcVolPan(PDSVOLUMEPAN volpan)
+void DSOUND_RecalcVolPan(PDSVOLUMEPAN volpan, unsigned int channels)
 {
 	double temp;
+	unsigned int i;
 	TRACE("(%p)\n",volpan);
 
 	TRACE("Vol=%ld Pan=%ld\n", volpan->lVolume, volpan->lPan);
@@ -55,6 +56,12 @@ void DSOUND_RecalcVolPan(PDSVOLUMEPAN volpan)
 	volpan->dwTotalAmpFactor[0] = (ULONG) (pow(2.0, temp / 600.0) * 0xffff);
 	temp = (double) (volpan->lVolume + (volpan->lPan < 0 ? volpan->lPan : 0));
 	volpan->dwTotalAmpFactor[1] = (ULONG) (pow(2.0, temp / 600.0) * 0xffff);
+
+	/* Left/right pairs follow the fronts, except for centre and LFE. */
+	for (i = 2; i < min(channels, DS_MAX_CHANNELS); ++i)
+		volpan->dwTotalAmpFactor[i] = channels >= 6 && i < 4 ?
+			max(volpan->dwTotalAmpFactor[0], volpan->dwTotalAmpFactor[1]) :
+			volpan->dwTotalAmpFactor[i & 1];
 
 	TRACE("left = %lx, right = %lx\n", volpan->dwTotalAmpFactor[0], volpan->dwTotalAmpFactor[1]);
 }
@@ -154,6 +161,8 @@ void DSOUND_RecalcFormat(IDirectSoundBufferImpl *dsb)
 			dsb->put = put_mono2quad;
 		else if (ochannels == 6)
 			dsb->put = put_mono2surround51;
+		else if (ochannels == 8)
+			dsb->put = put_mono2surround71;
 	}
 	else if (ochannels == 1)
 	{
@@ -187,11 +196,6 @@ void DSOUND_RecalcFormat(IDirectSoundBufferImpl *dsb)
 		dsb->mix_channels = 4;
 		dsb->put = put_quad2stereo;
 		dsb->put_aux = putieee32_sum;
-	}
-	else if (ichannels == 1 && ochannels == 8)
-	{
-		dsb->mix_channels = 1;
-		dsb->put = put_mono2surround71;
 	}
 	else if (ichannels == 2 && ochannels == 8)
 	{

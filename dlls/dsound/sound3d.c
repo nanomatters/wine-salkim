@@ -207,7 +207,7 @@ void DSOUND_Calc3DBuffer(IDirectSoundBufferImpl *dsb)
 			TRACE("3D processing disabled\n");
 			/* this one is here only to eliminate annoying warning message */
 			dsb->volpan.lVolume = dsb->ds3db_lVolume;
-			DSOUND_RecalcVolPan (&dsb->volpan);
+			DSOUND_RecalcVolPan(&dsb->volpan, dsb->device->pwfx->nChannels);
 			dsb->freq = dsb->ds3db_freq;
 			DSOUND_RecalcFormat(dsb);
 			return;
@@ -219,7 +219,7 @@ void DSOUND_Calc3DBuffer(IDirectSoundBufferImpl *dsb)
 		if (dsb->dsbd.dwFlags & DSBCAPS_MUTE3DATMAXDISTANCE)
 		{
 			dsb->volpan.lVolume = DSBVOLUME_MIN;
-			DSOUND_RecalcVolPan (&dsb->volpan);		
+			DSOUND_RecalcVolPan(&dsb->volpan, dsb->device->pwfx->nChannels);
 			/* i guess mixing here would be a waste of power */
 			return;
 		}
@@ -331,10 +331,9 @@ void DSOUND_Calc3DBuffer(IDirectSoundBufferImpl *dsb)
 
 	DSOUND_RecalcFormat(dsb);
 
-	for (i = 0; i < dsb->device->pwfx->nChannels; i++)
-		dsb->volpan.dwTotalAmpFactor[i] = 0;
+	memset(dsb->volpan.dwTotalAmpFactor, 0, sizeof(dsb->volpan.dwTotalAmpFactor));
 
-	num_main_speakers = dsb->device->pwfx->nChannels;
+	num_main_speakers = dsb->device->num_speakers;
 
 	if (dsb->device->lfe_channel != -1) {
 		dsb->volpan.dwTotalAmpFactor[dsb->device->lfe_channel] = ingain;

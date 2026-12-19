@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <dsound.h>
 #include <propsys.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <setupapi.h>
@@ -382,6 +383,20 @@ int main(int argc, char **argv)
             printf("SNAPSHOT %u %u %ld %ld %ld %ld %ld %ld\n", device_count(eRender), device_count(eCapture),
                    adds, removes, defaults, states, properties, failures);
         else if (!strncmp(command, "speakers", 8)) speakers(command + 8);
+        else if (!strncmp(command, "dsound", 6))
+        {
+            IDirectSound *ds;
+            DWORD config = 0;
+
+            hr = DirectSoundCreate(NULL, &ds, NULL);
+            check(SUCCEEDED(hr));
+            if (SUCCEEDED(hr))
+            {
+                check(SUCCEEDED(IDirectSound_GetSpeakerConfig(ds, &config)));
+                IDirectSound_Release(ds);
+            }
+            printf("DSOUND %u\n", (unsigned int)DSSPEAKER_CONFIG(config));
+        }
         else if (!strncmp(command, "id ", 3))
         {
             command[strcspn(command, "\r\n")] = 0;

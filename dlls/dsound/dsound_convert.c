@@ -212,15 +212,11 @@ void put_stereo2surround51(const IDirectSoundBufferImpl *dsb, DWORD pos, DWORD c
 
 void put_mono2surround71(const IDirectSoundBufferImpl *dsb, DWORD pos, DWORD channel, float value)
 {
-    dsb->put_aux(dsb, pos, 2, value); /* Front centre */
+    BOOL spatial = (dsb->dsbd.dwFlags & DSBCAPS_CTRL3D) && dsb->ds3db_ds3db.dwMode != DS3DMODE_DISABLE;
+    unsigned int i;
 
-    dsb->put_aux(dsb, pos, 0, 0.0f); /* Mute front left */
-    dsb->put_aux(dsb, pos, 1, 0.0f); /* Mute front right */
-    dsb->put_aux(dsb, pos, 3, 0.0f); /* Mute LFE */
-    dsb->put_aux(dsb, pos, 4, 0.0f); /* Mute back left */
-    dsb->put_aux(dsb, pos, 5, 0.0f); /* Mute back right */
-    dsb->put_aux(dsb, pos, 6, 0.0f); /* Mute side left */
-    dsb->put_aux(dsb, pos, 7, 0.0f); /* Mute side right */
+    /* DSOUND_MixerVol applies the positional gains after conversion. */
+    for (i = 0; i < 8; ++i) dsb->put_aux(dsb, pos, i, spatial || i == 2 ? value : 0.0f);
 }
 
 void put_stereo2surround71(const IDirectSoundBufferImpl *dsb, DWORD pos, DWORD channel, float value)
@@ -259,22 +255,18 @@ void put_quad2surround71(const IDirectSoundBufferImpl *dsb, DWORD pos, DWORD cha
 
 void put_surround512surround71(const IDirectSoundBufferImpl *dsb, DWORD pos, DWORD channel, float value)
 {
-    if (channel == 0) { /* Front left */
-        dsb->put_aux(dsb, pos, 0, value); /* Front left */
+    if (channel >= 4)
+    {
+        const WAVEFORMATEXTENSIBLE *fmt = (const WAVEFORMATEXTENSIBLE *)dsb->pwfx;
+        BOOL side = DSSPEAKER_CONFIG(dsb->device->speaker_config) == DSSPEAKER_7POINT1_SURROUND &&
+                    fmt->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                    (fmt->dwChannelMask & SPEAKER_SIDE_LEFT);
 
-        dsb->put_aux(dsb, pos, 6, 0.0f); /* Mute side left */
-        dsb->put_aux(dsb, pos, 7, 0.0f); /* Mute side right */
-    } else if (channel == 1) { /* Front right */
-        dsb->put_aux(dsb, pos, 1, value); /* Front right */
-    } else if (channel == 2) { /* Front center */
-        dsb->put_aux(dsb, pos, 2, value); /* Front center */
-    } else if (channel == 3) { /* LFE */
-        dsb->put_aux(dsb, pos, 3, value); /* LFE */
-    } else if (channel == 4) { /* Rear left */
-        dsb->put_aux(dsb, pos, 4, value); /* Rear left */
-    } else if (channel == 5) { /* Rear right */
-        dsb->put_aux(dsb, pos, 5, value); /* Rear right */
+        dsb->put_aux(dsb, pos, channel, side ? 0.0f : value);
+        dsb->put_aux(dsb, pos, channel + 2, side ? value : 0.0f);
     }
+    else
+        dsb->put_aux(dsb, pos, channel, value);
 }
 
 void put_surround512stereo(const IDirectSoundBufferImpl *dsb, DWORD pos, DWORD channel, float value)

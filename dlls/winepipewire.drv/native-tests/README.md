@@ -35,7 +35,7 @@ Build the probe, for example:
 
 ```
 x86_64-w64-mingw32-gcc -x c -O2 -Wall hotplug-runtime.c.test \
-    -o /path/to/test-app/hotplug.exe -lole32 -luuid -lpropsys -lsetupapi
+    -o /path/to/test-app/hotplug.exe -lole32 -luuid -lpropsys -lsetupapi -ldsound
 ```
 
 Use a private installed Wine runtime rebuilt with both mmdevapi.dll and
@@ -59,7 +59,8 @@ The checks cover output/capture arrivals and removals, all default roles,
 callback re-entry, stable endpoint identity across reconnect, immutable old
 collections, explicit Wine default overrides, and private-server restart.
 Switching between stereo and 7.1 also checks speaker notifications, manual
-layout persistence, and restoring the automatic layout.
+layout persistence, restoring the automatic layout and DirectSound reporting
+for both 7.1 and 5.1 variants, quad, stereo and mono.
 It also checks that removed endpoints disappear from SetupAPI's present-device
 enumeration, including after a fresh process starts, and return under the same
 instance ID on reconnect. Eight simultaneous observers must agree on each new

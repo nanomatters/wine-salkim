@@ -38,35 +38,40 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dsound);
 
-static DWORD speaker_config_to_channel_mask(DWORD speaker_config)
+/* Most specific first. Panning walks speakers in azimuth order, whereas
+ * samples in WAVEFORMATEXTENSIBLE follow the set bits of the channel mask.
+ * The LFE channel is outside the panning ring. */
+struct speaker_layout
 {
-    switch (DSSPEAKER_CONFIG(speaker_config)) {
-        case DSSPEAKER_MONO:
-            return SPEAKER_FRONT_LEFT;
+    DWORD config, mask;
+    unsigned int channels;
+    short angle[DS_MAX_CHANNELS];
+    BYTE index[DS_MAX_CHANNELS];
+};
 
-        case DSSPEAKER_STEREO:
-        case DSSPEAKER_HEADPHONE:
-            return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+static const struct speaker_layout speaker_layouts[] =
+{
+    { DSSPEAKER_7POINT1_SURROUND, KSAUDIO_SPEAKER_7POINT1_SURROUND, 8,
+      {-150, -90, -30, 0, 30, 90, 150}, {4, 6, 0, 2, 1, 7, 5} },
+    { DSSPEAKER_7POINT1_WIDE, KSAUDIO_SPEAKER_7POINT1, 8,
+      {-135, -60, -30, 0, 30, 60, 135}, {4, 0, 6, 2, 7, 1, 5} },
+    { DSSPEAKER_5POINT1_BACK, KSAUDIO_SPEAKER_5POINT1, 6,
+      {-135, -45, 0, 45, 135}, {4, 0, 2, 1, 5} },
+    { DSSPEAKER_5POINT1_SURROUND, KSAUDIO_SPEAKER_5POINT1_SURROUND, 6,
+      {-90, -30, 0, 30, 90}, {4, 0, 2, 1, 5} },
+    { DSSPEAKER_QUAD, KSAUDIO_SPEAKER_QUAD, 4, {-135, -45, 45, 135}, {2, 0, 1, 3} },
+    { DSSPEAKER_COMBINED(DSSPEAKER_STEREO, DSSPEAKER_GEOMETRY_WIDE),
+      KSAUDIO_SPEAKER_STEREO, 2, {-90, 90}, {0, 1} },
+    { DSSPEAKER_MONO, KSAUDIO_SPEAKER_MONO, 1, {0}, {0} },
+};
 
-        case DSSPEAKER_QUAD:
-            return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
-
-        case DSSPEAKER_5POINT1_BACK:
-            return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
-    }
-
-    WARN("unknown speaker_config %lu\n", speaker_config);
-    return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-}
-
-static DWORD DSOUND_FindSpeakerConfig(IMMDevice *mmdevice, int channels)
+static DWORD get_physical_speakers(IMMDevice *mmdevice)
 {
     IPropertyStore *store;
     HRESULT hr;
     PROPVARIANT pv;
     ULONG phys_speakers;
-
-    const DWORD def = DSSPEAKER_COMBINED(DSSPEAKER_STEREO, DSSPEAKER_GEOMETRY_WIDE);
+    const DWORD def = KSAUDIO_SPEAKER_STEREO;
 
     hr = IMMDevice_OpenPropertyStore(mmdevice, STGM_READ, &store);
     if (FAILED(hr)) {
@@ -94,94 +99,26 @@ static DWORD DSOUND_FindSpeakerConfig(IMMDevice *mmdevice, int channels)
     PropVariantClear(&pv);
     IPropertyStore_Release(store);
 
-    if ((channels >= 6 || channels == 0) && (phys_speakers & KSAUDIO_SPEAKER_5POINT1) == KSAUDIO_SPEAKER_5POINT1)
-        return DSSPEAKER_5POINT1_BACK;
-    else if ((channels >= 6 || channels == 0) && (phys_speakers & KSAUDIO_SPEAKER_5POINT1_SURROUND) == KSAUDIO_SPEAKER_5POINT1_SURROUND)
-        return DSSPEAKER_5POINT1_SURROUND;
-    else if ((channels >= 4 || channels == 0) && (phys_speakers & KSAUDIO_SPEAKER_QUAD) == KSAUDIO_SPEAKER_QUAD)
-        return DSSPEAKER_QUAD;
-    else if ((channels >= 2 || channels == 0) && (phys_speakers & KSAUDIO_SPEAKER_STEREO) == KSAUDIO_SPEAKER_STEREO)
-        return DSSPEAKER_COMBINED(DSSPEAKER_STEREO, DSSPEAKER_GEOMETRY_WIDE);
-    else if ((phys_speakers & KSAUDIO_SPEAKER_MONO) == KSAUDIO_SPEAKER_MONO)
-        return DSSPEAKER_MONO;
-
-    return def;
+    return phys_speakers;
 }
 
-static void DSOUND_ParseSpeakerConfig(DirectSoundDevice *device)
+static const struct speaker_layout *find_speaker_layout(DWORD mask, unsigned int channels)
 {
-    switch (DSSPEAKER_CONFIG(device->speaker_config)) {
-        case DSSPEAKER_MONO:
-            device->speaker_angles[0] = M_PI/180.0f * 0.0f;
-            device->speaker_num[0] = 0;
-            device->num_speakers = 1;
-            device->lfe_channel = -1;
-        break;
+    const struct speaker_layout *fallback = NULL;
+    unsigned int i;
 
-        case DSSPEAKER_STEREO:
-        case DSSPEAKER_HEADPHONE:
-            device->speaker_angles[0] = M_PI/180.0f * -90.0f;
-            device->speaker_angles[1] = M_PI/180.0f *  90.0f;
-            device->speaker_num[0] = 0; /* Left */
-            device->speaker_num[1] = 1; /* Right */
-            device->num_speakers = 2;
-            device->lfe_channel = -1;
-        break;
-
-        case DSSPEAKER_QUAD:
-            device->speaker_angles[0] = M_PI/180.0f * -135.0f;
-            device->speaker_angles[1] = M_PI/180.0f *  -45.0f;
-            device->speaker_angles[2] = M_PI/180.0f *   45.0f;
-            device->speaker_angles[3] = M_PI/180.0f *  135.0f;
-            device->speaker_num[0] = 2; /* Rear left */
-            device->speaker_num[1] = 0; /* Front left */
-            device->speaker_num[2] = 1; /* Front right */
-            device->speaker_num[3] = 3; /* Rear right */
-            device->num_speakers = 4;
-            device->lfe_channel = -1;
-        break;
-
-        case DSSPEAKER_5POINT1_BACK:
-            device->speaker_angles[0] = M_PI/180.0f * -135.0f;
-            device->speaker_angles[1] = M_PI/180.0f *  -45.0f;
-            device->speaker_angles[2] = M_PI/180.0f *    0.0f;
-            device->speaker_angles[3] = M_PI/180.0f *   45.0f;
-            device->speaker_angles[4] = M_PI/180.0f *  135.0f;
-            device->speaker_angles[5] = 9999.0f;
-            device->speaker_num[0] = 4; /* Rear left */
-            device->speaker_num[1] = 0; /* Front left */
-            device->speaker_num[2] = 2; /* Front centre */
-            device->speaker_num[3] = 1; /* Front right */
-            device->speaker_num[4] = 5; /* Rear right */
-            device->speaker_num[5] = 3; /* LFE */
-            device->num_speakers = 6;
-            device->lfe_channel = 3;
-        break;
-
-        case DSSPEAKER_5POINT1_SURROUND:
-            device->speaker_angles[0] = M_PI/180.0f *  -90.0f;
-            device->speaker_angles[1] = M_PI/180.0f *  -30.0f;
-            device->speaker_angles[2] = M_PI/180.0f *    0.0f;
-            device->speaker_angles[3] = M_PI/180.0f *   30.0f;
-            device->speaker_angles[4] = M_PI/180.0f *   90.0f;
-            device->speaker_angles[5] = 9999.0f;
-            device->speaker_num[0] = 4; /* Rear left */
-            device->speaker_num[1] = 0; /* Front left */
-            device->speaker_num[2] = 2; /* Front centre */
-            device->speaker_num[3] = 1; /* Front right */
-            device->speaker_num[4] = 5; /* Rear right */
-            device->speaker_num[5] = 3; /* LFE */
-            device->num_speakers = 6;
-            device->lfe_channel = 3;
-        break;
-
-        default:
-            WARN("unknown speaker_config %lu\n", device->speaker_config);
+    for (i = 0; i < ARRAY_SIZE(speaker_layouts); ++i)
+    {
+        const struct speaker_layout *layout = &speaker_layouts[i];
+        if (layout->channels > channels) continue;
+        if ((mask & layout->mask) == layout->mask) return layout;
+        if (layout->channels == min(channels, 2)) fallback = layout;
     }
+    return fallback;
 }
 
-static HRESULT DSOUND_WaveFormat(DirectSoundDevice *device, IAudioClient *client,
-				 BOOL forcewave, WAVEFORMATEX **wfx)
+static HRESULT DSOUND_WaveFormat(DirectSoundDevice *device, IAudioClient *client, BOOL forcewave,
+                                 WAVEFORMATEX **wfx, const struct speaker_layout **layout)
 {
     WAVEFORMATEX *w;
     HRESULT hr;
@@ -193,21 +130,18 @@ static HRESULT DSOUND_WaveFormat(DirectSoundDevice *device, IAudioClient *client
         if (FAILED(hr))
             return hr;
 
-        wfe = *mixwfe;
+        wfe.Format = mixwfe->Format;
         CoTaskMemFree(mixwfe);
 
         wfe.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        wfe.Format.cbSize = sizeof(wfe) - sizeof(wfe.Format);
         wfe.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
         wfe.Samples.wValidBitsPerSample = wfe.Format.wBitsPerSample = 32;
 
-        if (device->num_speakers == 0 || wfe.Format.nChannels < device->num_speakers) {
-            device->speaker_config = DSOUND_FindSpeakerConfig(device->mmdevice, wfe.Format.nChannels);
-            DSOUND_ParseSpeakerConfig(device);
-        } else if (wfe.Format.nChannels > device->num_speakers) {
-            wfe.Format.nChannels = device->num_speakers;
-            wfe.dwChannelMask = speaker_config_to_channel_mask(device->speaker_config);
-        }
-
+        *layout = find_speaker_layout(get_physical_speakers(device->mmdevice), wfe.Format.nChannels);
+        if (!*layout) return DSERR_BADFORMAT;
+        wfe.Format.nChannels = (*layout)->channels;
+        wfe.dwChannelMask = (*layout)->mask;
         wfe.Format.nBlockAlign = wfe.Format.nChannels * wfe.Format.wBitsPerSample / 8;
         wfe.Format.nAvgBytesPerSec = wfe.Format.nSamplesPerSec * wfe.Format.nBlockAlign;
 
@@ -268,7 +202,8 @@ static void DSOUND_ReleaseDevice(DirectSoundDevice *device)
     }
 }
 
-static HRESULT DSOUND_PrimaryOpen(DirectSoundDevice *device, WAVEFORMATEX *wfx, DWORD frames, BOOL forcewave)
+static HRESULT DSOUND_PrimaryOpen(DirectSoundDevice *device, WAVEFORMATEX *wfx, DWORD frames, BOOL forcewave,
+                                  const struct speaker_layout *layout)
 {
     IDirectSoundBufferImpl** dsb = device->buffers;
     LPBYTE newbuf;
@@ -307,6 +242,17 @@ static HRESULT DSOUND_PrimaryOpen(DirectSoundDevice *device, WAVEFORMATEX *wfx, 
     device->buflen = new_buflen;
     free(device->pwfx);
     device->pwfx = wfx;
+    if (layout)
+    {
+        device->speaker_config = layout->config;
+        device->num_speakers = layout->channels;
+        device->lfe_channel = (layout->mask & SPEAKER_LOW_FREQUENCY) ? 3 : -1;
+        for (i = 0; i < device->num_speakers; ++i)
+        {
+            device->speaker_angles[i] = layout->angle[i] * (M_PI / 180.0);
+            device->speaker_num[i] = layout->index[i];
+        }
+    }
 
     device->writelead = (wfx->nSamplesPerSec / 100) * wfx->nBlockAlign;
 
@@ -322,6 +268,10 @@ static HRESULT DSOUND_PrimaryOpen(DirectSoundDevice *device, WAVEFORMATEX *wfx, 
     for (i = 0; i < device->nrofbuffers; i++) {
         AcquireSRWLockExclusive(&dsb[i]->lock);
         DSOUND_RecalcFormat(dsb[i]);
+        if (dsb[i]->dsbd.dwFlags & DSBCAPS_CTRL3D)
+            DSOUND_Calc3DBuffer(dsb[i]);
+        else
+            DSOUND_RecalcVolPan(&dsb[i]->volpan, wfx->nChannels);
         ReleaseSRWLockExclusive(&dsb[i]->lock);
     }
 
@@ -339,7 +289,7 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
     IAudioStreamVolume *volume = NULL;
     DWORD frag_frames;
     WAVEFORMATEX *wfx = NULL;
-    DWORD oldspeakerconfig = device->speaker_config;
+    const struct speaker_layout *layout = NULL;
 
     TRACE("(%p, %d)\n", device, forcewave);
 
@@ -350,7 +300,7 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
         return hres;
     }
 
-    hres = DSOUND_WaveFormat(device, client, forcewave, &wfx);
+    hres = DSOUND_WaveFormat(device, client, forcewave, &wfx, &layout);
     if (FAILED(hres)) {
         IAudioClient_Release(client);
         return hres;
@@ -361,9 +311,8 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             800000, 0, wfx, NULL);
     if(FAILED(hres)){
-        IAudioClient_Release(client);
         ERR("Initialize failed: %08lx\n", hres);
-        return hres;
+        goto err;
     }
 
     hres = IAudioClient_SetEventHandle(client, device->sleepev);
@@ -404,7 +353,7 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
 
     TRACE("period %lu ms frag_frames %lu buf_frames %u\n", period_ms, frag_frames, aclen_frames);
 
-    hres = DSOUND_PrimaryOpen(device, wfx, aclen_frames, forcewave);
+    hres = DSOUND_PrimaryOpen(device, wfx, aclen_frames, forcewave, layout);
     if(FAILED(hres))
         goto err;
 
@@ -425,8 +374,6 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
 err_service:
     WARN("GetService failed: %08lx\n", hres);
 err:
-    device->speaker_config = oldspeakerconfig;
-    DSOUND_ParseSpeakerConfig(device);
     if (volume)
         IAudioStreamVolume_Release(volume);
     if (render)
@@ -622,7 +569,7 @@ static HRESULT WINAPI PrimaryBufferImpl_SetVolume(IDirectSoundBuffer8 *iface, LO
 	DSOUND_AmpFactorToVolPan(&device->volpan);
 	if (vol != device->volpan.lVolume) {
 		device->volpan.lVolume=vol;
-		DSOUND_RecalcVolPan(&device->volpan);
+		DSOUND_RecalcVolPan(&device->volpan, device->pwfx->nChannels);
 
 		for (i = 0; i < DS_MAX_CHANNELS; i++) {
 			if (device->pwfx->nChannels > i){
@@ -978,7 +925,7 @@ static HRESULT WINAPI PrimaryBufferImpl_SetPan(IDirectSoundBuffer8 *iface, LONG 
 	DSOUND_AmpFactorToVolPan(&device->volpan);
 	if (pan != device->volpan.lPan) {
 		device->volpan.lPan=pan;
-		DSOUND_RecalcVolPan(&device->volpan);
+		DSOUND_RecalcVolPan(&device->volpan, device->pwfx->nChannels);
 
 		for (i = 0; i < DS_MAX_CHANNELS; i++) {
 			if (device->pwfx->nChannels > i) {
