@@ -105,6 +105,64 @@ static WCHAR *read_edit(HWND hwnd, DWORD *start, DWORD *end, DWORD *length)
     return text;
 }
 
+char *wayland_edit_selection(HWND hwnd)
+{
+    HWND edit = focused_edit(hwnd);
+    DWORD start = 0, end = 0, len, bytes;
+    WCHAR *text;
+    char *result = NULL;
+
+    if (!edit || (NtUserGetWindowLongW(edit, GWL_STYLE) & ES_PASSWORD)) return NULL;
+    edit_message(edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    if (start >= end) return NULL;
+    if (!(text = read_edit(edit, &start, &end, &len))) return NULL;
+    if (start < end && (result = malloc(3 * (end - start) + 1)))
+    {
+        if (RtlUnicodeToUTF8N(result, 3 * (end - start), &bytes, text + start, (end - start) * sizeof(WCHAR)))
+        {
+            free(result);
+            result = NULL;
+        }
+        else result[bytes] = 0;
+    }
+    free(text);
+    return result;
+}
+
+HWND wayland_edit_paste_target(HWND hwnd)
+{
+    HWND edit = focused_edit(hwnd);
+    POINT pt;
+
+    if (!edit || !NtUserGetCursorPos(&pt) || NtUserWindowFromPoint(pt.x, pt.y) != edit ||
+        (NtUserGetWindowLongW(edit, GWL_STYLE) & (ES_READONLY | ES_PASSWORD | WS_DISABLED)) ||
+        edit_message(edit, EM_GETPASSWORDCHAR, 0, 0)) return NULL;
+    return edit;
+}
+
+void wayland_edit_paste(HWND edit, const char *bytes, size_t size)
+{
+    DWORD count;
+    WCHAR *text;
+    POINT pt;
+
+    if (memchr(bytes, 0, size) || !NtUserGetCursorPos(&pt) ||
+        !(text = malloc((size + 1) * sizeof(WCHAR)))) return;
+    if (!RtlUTF8ToUnicodeN(text, size * sizeof(WCHAR), &count, bytes, size))
+    {
+        LRESULT index;
+        text[count / sizeof(WCHAR)] = 0;
+        NtUserMapWindowPoints(0, edit, &pt, 1, 0);
+        index = edit_message(edit, EM_CHARFROMPOS, 0, MAKELPARAM(pt.x, pt.y));
+        if (index != -1)
+        {
+            edit_message(edit, EM_SETSEL, LOWORD(index), LOWORD(index));
+            edit_message(edit, EM_REPLACESEL, TRUE, (LPARAM)text);
+        }
+    }
+    free(text);
+}
+
 static BOOL edit_context(struct wayland_edit_context *ctx, const WCHAR *text, DWORD len)
 {
     DWORD anchor, selected, bytes, begin, end;
@@ -441,6 +499,8 @@ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect)
     double left, top, right, bottom;
 
     TRACE("hwnd %p, rect %s.\n", hwnd, wine_dbgstr_rect(&rect));
+
+    if (process_wayland.primary_manager) wayland_primary_queue(hwnd);
 
     /* win_data_mutex before text_input->mutex, matching text_input_enter.
      * The reverse order deadlocks against the event thread. */

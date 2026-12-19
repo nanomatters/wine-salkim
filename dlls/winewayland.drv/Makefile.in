@@ -23,6 +23,7 @@ SOURCES = \
 	opengl.c \
 	pointer-constraints-unstable-v1.xml \
 	pointer-warp-v1.xml \
+	primary-selection-unstable-v1.xml \
 	presentation-time.xml \
 	relative-pointer-unstable-v1.xml \
 	text-input-unstable-v3.xml \
@@ -33,10 +34,12 @@ SOURCES = \
 	wayland.c \
 	wayland_data_device.c \
 	wayland_data_formats.c \
+	wayland_data_transfer.c \
 	wayland_external_input.c \
 	wayland_keyboard.c \
 	wayland_output.c \
 	wayland_pointer.c \
+	wayland_primary.c \
 	wayland_surface.c \
 	wayland_text_input.c \
 	wayland_touch.c \

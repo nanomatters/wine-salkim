@@ -6,6 +6,7 @@
 #include "../waylanddrv.h"
 #include <assert.h>
 
+#define NtUserPostMessage(hwnd, msg, wp, lp) abort()
 #define NtUserSendHardwareInput(hwnd, flags, input, xy) send_mouse(hwnd, flags, input)
 static void send_mouse(HWND hwnd, UINT flags, const INPUT *input);
 #include "../wayland_pointer.c"

@@ -1,0 +1,45 @@
+/* Exercise both immediate sends and transfers larger than the pipe buffer. */
+#include "config.h"
+#include <assert.h>
+#include <time.h>
+#include "../wayland_data_transfer.c"
+
+unsigned long long wayland_time_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000ull + ts.tv_nsec / 1000000;
+}
+
+int main(void)
+{
+    static const size_t sizes[] = {7, 4096, 4097, 1048576};
+    size_t i, j, len;
+    int fds[2];
+
+    for (i = 0; i < ARRAY_SIZE(sizes); ++i)
+    {
+        unsigned char *in = malloc(sizes[i]), *out;
+        assert(in && !pipe(fds));
+        assert(fcntl(fds[1], F_SETPIPE_SZ, 4096) >= 4096);
+        for (j = 0; j < sizes[i]; ++j) in[j] = j;
+        wayland_send_data(fds[1], in, sizes[i]);
+        free(in);
+        out = wayland_receive_data(fds[0], &len);
+        assert(out && len == sizes[i]);
+        for (j = 0; j < len; ++j) assert(out[j] == (unsigned char)j);
+        free(out);
+        close(fds[0]);
+    }
+
+    assert(!pipe(fds));
+    wayland_send_data(fds[1], NULL, MAX_OFFER_SIZE + 1);
+    assert(!wayland_receive_data(fds[0], &len));
+    close(fds[0]);
+    assert(!pipe(fds));
+    assert(write(fds[1], "incomplete", 10) == 10);
+    assert(!wayland_receive_data(fds[0], &len));
+    close(fds[0]);
+    close(fds[1]);
+    return 0;
+}

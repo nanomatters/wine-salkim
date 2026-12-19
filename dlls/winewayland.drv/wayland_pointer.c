@@ -444,7 +444,11 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
 
     if (!external_input_active || !wayland_external_input_emit(&event))
+    {
         NtUserSendHardwareInput(hwnd, 0, &input, 0);
+        if (process_wayland.primary_manager && input.mi.dwFlags == MOUSEEVENTF_MIDDLEDOWN)
+            NtUserPostMessage(hwnd, WM_WAYLAND_PRIMARY_PASTE, serial, 0);
+    }
 }
 
 static void pointer_handle_axis(void *user_data, struct wl_pointer *wl_pointer,

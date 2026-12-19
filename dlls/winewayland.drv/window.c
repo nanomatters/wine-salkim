@@ -2725,6 +2725,12 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_WAYLAND_CONFIGURE:
         wayland_configure_window(hwnd);
         return 0;
+    case WM_WAYLAND_PRIMARY_SELECTION:
+        wayland_primary_update(hwnd, wp);
+        return 0;
+    case WM_WAYLAND_PRIMARY_PASTE:
+        wayland_primary_paste(hwnd, wp);
+        return 0;
     case WM_WAYLAND_EDIT_CONTEXT:
         wayland_text_input_context(hwnd, wp, lp);
         return 0;

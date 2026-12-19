@@ -98,6 +98,8 @@ enum wayland_window_message
     WM_WAYLAND_CLIPBOARD_EXPORT,
     WM_WAYLAND_OUTPUT_CHANGE,
     WM_WAYLAND_EDIT_CONTEXT,
+    WM_WAYLAND_PRIMARY_SELECTION,
+    WM_WAYLAND_PRIMARY_PASTE,
 };
 
 #define WAYLAND_ACTIVATION_TOKEN_MAGIC 0x54434158 /* XACT */
@@ -386,6 +388,7 @@ struct wayland
     struct wp_fractional_scale_manager_v1 *wp_fractional_scale_manager_v1;
     struct zwp_pointer_constraints_v1 *zwp_pointer_constraints_v1;
     struct zwp_relative_pointer_manager_v1 *zwp_relative_pointer_manager_v1;
+    struct zwp_primary_selection_device_manager_v1 *primary_manager;
     struct zwp_text_input_manager_v3 *zwp_text_input_manager_v3;
     struct zwlr_data_control_manager_v1 *zwlr_data_control_manager_v1;
     struct ext_data_control_manager_v1 *ext_data_control_manager_v1;
@@ -1174,6 +1177,16 @@ void wayland_touch_deinit(void);
  */
 
 void wayland_text_input_context(HWND hwnd, UINT generation, UINT lengths);
+char *wayland_edit_selection(HWND hwnd);
+HWND wayland_edit_paste_target(HWND hwnd);
+void wayland_edit_paste(HWND edit, const char *bytes, size_t size);
+void wayland_primary_init(void);
+void wayland_primary_deinit(void);
+void wayland_primary_queue(HWND hwnd);
+void wayland_primary_update(HWND hwnd, uint32_t serial);
+void wayland_primary_paste(HWND hwnd, uint32_t serial);
+void wayland_send_data(int fd, const void *bytes, size_t size);
+void *wayland_receive_data(int fd, size_t *size);
 void wayland_text_input_init(void);
 void wayland_text_input_deinit(void);
 
