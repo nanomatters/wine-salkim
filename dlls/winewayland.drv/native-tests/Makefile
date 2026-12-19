@@ -75,3 +75,14 @@ presentation-check: timing-check
 timing-check:
 	python3 managed-present-timing.py --build-dir $(BUILD_DIR)/managed-timing --cc '$(CC)' \
 	    --cflags '$(CFLAGS)'
+
+# Exercise the driver's actual Wayland callbacks with generated protocol headers.
+.PHONY: touch-check
+touch-check:
+	mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -DWINE_UNIX_LIB -DWINE_NO_DEBUG_MSGS \
+	    -DWINE_NO_TRACE_MSGS -Wno-unused-but-set-variable -Wno-unused-const-variable \
+	    -ffunction-sections -fdata-sections -I$(WINE_OBJDIR)/include -I$(WINE_SRCDIR)/include \
+	    -I$(WINE_OBJDIR)/dlls/winewayland.drv $(shell pkg-config --cflags libdrm wayland-client) \
+	    -x c touch.c.test -x none $(LDFLAGS) -Wl,--gc-sections -lwayland-client -lm -o $(BUILD_DIR)/touch
+	$(BUILD_DIR)/touch
