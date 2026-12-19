@@ -1,0 +1,73 @@
+/* Drive real pointer callbacks and record the events passed to win32u. */
+#include "config.h"
+#include <linux/input.h>
+#undef SW_MAX
+#define OEMRESOURCE
+#include "../waylanddrv.h"
+#include <assert.h>
+
+#define NtUserSendHardwareInput(hwnd, flags, input, xy) send_mouse(hwnd, flags, input)
+static void send_mouse(HWND hwnd, UINT flags, const INPUT *input);
+#include "../wayland_pointer.c"
+
+struct wayland process_wayland;
+static unsigned int count;
+static MOUSEINPUT events[8];
+
+unsigned long long wayland_time_ms(void) { return 0; }
+BOOL wayland_external_input_emit(const struct wine_wayland_external_input_event *event) { return FALSE; }
+
+static void send_mouse(HWND hwnd, UINT flags, const INPUT *input)
+{
+    assert(input->type == INPUT_MOUSE && count < ARRAY_SIZE(events));
+    events[count++] = input->mi;
+}
+
+static void test_axis(UINT axis, UINT other, UINT message, int sign)
+{
+    unsigned int i;
+
+    wayland_pointer_reset_frame();
+    /* Keep a fractional touchpad movement on the other axis. */
+    pointer_handle_axis(NULL, NULL, 0, other, wl_fixed_from_int(10));
+    pointer_handle_frame(NULL, NULL);
+    assert(!count);
+    for (i = 0; i < 300; ++i)
+    {
+        pointer_handle_axis_discrete(NULL, NULL, axis, 1);
+        pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(15));
+        pointer_handle_frame(NULL, NULL);
+        assert(count == 1 && events[0].dwFlags == message);
+        assert((LONG)events[0].mouseData == sign * WHEEL_DELTA);
+        count = 0;
+    }
+    /* A wheel need never send axis_stop before the user switches devices. */
+    pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(1));
+    pointer_handle_frame(NULL, NULL);
+    assert(!count);
+    pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(14));
+    pointer_handle_axis(NULL, NULL, 0, other, wl_fixed_from_int(5));
+    pointer_handle_frame(NULL, NULL);
+    assert(count == 2 && (LONG)events[0].mouseData == -WHEEL_DELTA);
+    assert((LONG)events[1].mouseData == WHEEL_DELTA);
+    count = 0;
+
+    pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(14));
+    pointer_handle_axis_stop(NULL, NULL, 0, axis);
+    pointer_handle_frame(NULL, NULL);
+    pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(1));
+    pointer_handle_frame(NULL, NULL);
+    assert(!count);
+}
+
+int main(void)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    pthread_mutex_init(&pointer->mutex, NULL);
+    pointer->focused_hwnd = (HWND)1;
+    test_axis(WL_POINTER_AXIS_VERTICAL_SCROLL, WL_POINTER_AXIS_HORIZONTAL_SCROLL, MOUSEEVENTF_WHEEL, -1);
+    test_axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, WL_POINTER_AXIS_VERTICAL_SCROLL, MOUSEEVENTF_HWHEEL, 1);
+    pthread_mutex_destroy(&pointer->mutex);
+    return 0;
+}

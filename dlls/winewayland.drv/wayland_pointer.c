@@ -542,7 +542,7 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
     else if (frame->flags & WAYLAND_POINTER_FRAME_AXIS)
     {
         /* many apps cannot handle high resolution scrolling */
-        wheel.mi.mouseData = trunc(frame->axis / WHEEL_DELTA) * WHEEL_DELTA;
+        wheel.mi.mouseData = (int)(frame->axis / WHEEL_DELTA) * WHEEL_DELTA;
         frame->axis -= (int)wheel.mi.mouseData;
         have_wheel = wheel.mi.mouseData != 0;
     }
@@ -556,16 +556,17 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
     else if (frame->flags & WAYLAND_POINTER_FRAME_AXIS_HORZ)
     {
         /* many apps cannot handle high resolution scrolling */
-        horizontal_wheel.mi.mouseData = trunc(frame->horz_axis / WHEEL_DELTA) * WHEEL_DELTA;
+        horizontal_wheel.mi.mouseData = (int)(frame->horz_axis / WHEEL_DELTA) * WHEEL_DELTA;
         frame->horz_axis -= (int)horizontal_wheel.mi.mouseData;
         have_horizontal_wheel = horizontal_wheel.mi.mouseData != 0;
     }
     horizontal_wheel.mi.dwFlags = MOUSEEVENTF_HWHEEL;
 
-    if (frame->flags & WAYLAND_POINTER_FRAME_AXIS_STOP)
+    /* The discrete value describes the same movement as the paired axis event. */
+    if (frame->flags & (WAYLAND_POINTER_FRAME_AXIS_STOP | WAYLAND_POINTER_FRAME_DISCRETE_WHEEL))
         frame->axis = 0.0;
 
-    if (frame->flags & WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP)
+    if (frame->flags & (WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP | WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ))
         frame->horz_axis = 0.0;
 
     if (external_input_active)
