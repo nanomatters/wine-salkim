@@ -103,13 +103,17 @@ zero swaps taking 900 ms or longer in each case.
 
 ## Hosted GDI and Direct3D presentation
 
-Run on an unobstructed Wayland desktop with DXVK and presentation feedback.
+Run on an unobstructed Wayland desktop with DXVK, presentation feedback
+and a libwayland that prints queue names in the client trace.
 The blue owner starts a second process. Its popup should turn green, then
 cyan, with a white GDI control. It should return to white before it closes.
 Run once with GDI painting a layered popup first and once with DXGI
 presenting before an ordinary popup is shown. DXGI can report success even
 when no frames reach the owner, so check both channels and verify that
-presentation continues past the import cache timeout.
+presentation continues past the import cache timeout. The owner speeds up
+after a second. Between successive feedback requests for the popup, only
+the frame requesting feedback should commit its surface. Extra commits
+can discard that feedback before the compositor displays the frame.
 
 ```sh
 x86_64-w64-mingw32-gcc -O2 -x c hosted-presentation.c.test -x none \
@@ -117,14 +121,22 @@ x86_64-w64-mingw32-gcc -O2 -x c hosted-presentation.c.test -x none \
 for option in "" GPU_FIRST=1; do
     log="/tmp/hosted-presentation-${option:-gdi}.log"
     env -u DISPLAY -u GPU_FIRST $option WINE_GRAPHICS_DRIVER=wayland \
-        WINEDEBUG=-all,+timestamp,+waylanddrv,+dmabuf DXVK_LOG_PATH=none \
+        WAYLAND_DEBUG=client WINEDEBUG=-all,+timestamp,+waylanddrv,+dmabuf DXVK_LOG_PATH=none \
         wine /tmp/hosted-presentation.exe 2>"$log" || exit 1
     awk -F: '
         /claimed gdi overlay socket/ { gdi = 1 }
         /claimed dmabuf socket/ { gpu = 1 }
-        /feedback-return .*discarded=0 error=0/ { if (!first) first = $1; last = $1 }
+        /\{hosted-presentation\.exe\}.*wp_presentation[#@][0-9]+\.feedback\(/ {
+            if (popup && commits != 1) bad++
+            match($0, /wl_surface[#@][0-9]+/)
+            popup = substr($0, RSTART, RLENGTH)
+            commits = 0
+            requests++
+        }
+        /\{hosted-presentation\.exe\}/ && popup && index($0, popup ".commit(") { commits++ }
+        /^[0-9]+\.[0-9]+:.*feedback-return .*discarded=0 error=0/ { if (!first) first = $1; last = $1 }
         /Got VK_ERROR_OUT_OF_DATE_KHR/ { rejected++ }
-        END { exit !(gdi && gpu && last - first > 1.5 && !rejected) }
+        END { exit !(gdi && gpu && last - first > 1.5 && !rejected && requests > 1 && !bad) }
     ' "$log" || exit 1
 done
 ```

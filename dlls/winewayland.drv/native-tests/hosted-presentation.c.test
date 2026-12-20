@@ -104,7 +104,8 @@ int main(int argc, char **argv)
                   "start popup");
             CloseHandle(process.hThread);
         }
-        pump(30);
+        /* Speed up the owner once the popup is presenting at a steady rate. */
+        pump(!owner && GetTickCount() - start >= 1000 ? 5 : 30);
         check(GetTickCount() - start < 30000, "popup timeout");
     } while (owner ? GetTickCount() - start < 2200 : WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT);
 

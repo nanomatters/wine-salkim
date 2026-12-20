@@ -356,6 +356,11 @@ struct wayland_hwnd_dmabuf_slice_buffer
     struct wayland_hwnd_dmabuf_buffer *buffer;
 };
 
+struct wayland_hwnd_dmabuf_source
+{
+    wl_fixed_t x, y, width, height;
+};
+
 struct wayland_hwnd_dmabuf_slice_geometry
 {
     int x, y;
@@ -422,8 +427,10 @@ struct wayland_hwnd_dmabuf_surface
     unsigned long long last_seen_ms; /* tick when last present in the producer list */
     int committed_width, committed_height;
     RECT host_visible_rect;
+    struct wayland_hwnd_dmabuf_source host_source;
     int host_dest_width, host_dest_height;
     int host_client_x, host_client_y;
+    BOOL input_transparent;
     UINT32 effective_alpha_multiplier;
     UINT32 alpha_multiplier;
     UINT input_dpi;
@@ -465,6 +472,7 @@ enum wayland_hwnd_dmabuf_configure_result
     WAYLAND_HWNDDMABUF_CONFIGURE_FAILED,
     WAYLAND_HWNDDMABUF_CONFIGURE_NOT_APPLICABLE,
     WAYLAND_HWNDDMABUF_CONFIGURE_NOOP,
+    WAYLAND_HWNDDMABUF_CONFIGURE_PARENT_ONLY,
     WAYLAND_HWNDDMABUF_CONFIGURE_UPDATED,
 };
 
@@ -634,12 +642,18 @@ static BOOL wayland_hwnd_dmabuf_color_surface_take_pending_commit(
     return surface && InterlockedExchange(&surface->pending_commit, FALSE);
 }
 
-static void wayland_hwnd_dmabuf_surface_commit_pending_color(
-        struct wayland_hwnd_dmabuf_surface *surface)
+static void wayland_hwnd_dmabuf_surface_commit_configuration(
+        struct wayland_hwnd_dmabuf_surface *surface,
+        enum wayland_hwnd_dmabuf_configure_result result)
 {
     struct wayland_hwnd_dmabuf_slice *slice;
 
-    if (surface->sliced)
+    if (result == WAYLAND_HWNDDMABUF_CONFIGURE_UPDATED)
+    {
+        wayland_hwnd_dmabuf_color_surface_take_pending_commit(surface->color_surface);
+        wl_surface_commit(surface->wl_surface);
+    }
+    else if (surface->sliced)
     {
         wl_list_for_each(slice, &surface->slices, link)
         {
@@ -4268,6 +4282,7 @@ static struct wayland_hwnd_dmabuf_surface *wayland_hwnd_dmabuf_surface_create(
     if (!empty_region) goto err;
     wl_surface_set_input_region(surface->wl_surface, empty_region);
     wl_region_destroy(empty_region);
+    surface->input_transparent = TRUE;
 
     if (!(surface->wp_viewport = wp_viewporter_get_viewport(process_wayland.wp_viewporter,
                                                             surface->wl_surface))) goto err;
@@ -4680,7 +4695,7 @@ static BOOL wayland_hwnd_dmabuf_surface_compute_hosted_geometry(
     return TRUE;
 }
 
-static void wayland_hwnd_dmabuf_surface_sync_input_region(
+static BOOL wayland_hwnd_dmabuf_surface_sync_input_region(
         struct wayland_hwnd_dmabuf_surface *surface,
         const hwnd_dmabuf_frame_info_t *info)
 {
@@ -4688,20 +4703,21 @@ static void wayland_hwnd_dmabuf_surface_sync_input_region(
                        (info->ex_style & WS_EX_LAYERED);
     struct wl_region *region;
 
-    if (surface->host_surface && !transparent)
+    if (surface->input_transparent == transparent) return FALSE;
+    if (transparent)
     {
-        wl_surface_set_input_region(surface->wl_surface, NULL);
-        return;
+        if (!(region = wl_compositor_create_region(process_wayland.wl_compositor))) return FALSE;
+        wl_surface_set_input_region(surface->wl_surface, region);
+        wl_region_destroy(region);
     }
-
-    if (!(region = wl_compositor_create_region(process_wayland.wl_compositor))) return;
-    wl_surface_set_input_region(surface->wl_surface, region);
-    wl_region_destroy(region);
+    else wl_surface_set_input_region(surface->wl_surface, NULL);
+    surface->input_transparent = transparent;
+    return TRUE;
 }
 
-static void wayland_hwnd_dmabuf_surface_apply_geometry(struct wayland_hwnd_dmabuf_surface *surface,
-                                                       const struct wayland_hwnd_dmabuf_geometry *geometry,
-                                                       struct wl_surface *sibling)
+static void wayland_hwnd_dmabuf_surface_place(struct wayland_hwnd_dmabuf_surface *surface,
+                                             const struct wayland_hwnd_dmabuf_geometry *geometry,
+                                             struct wl_surface *sibling)
 {
     wayland_hwnd_dmabuf_surface_clear_slices(surface);
     wl_subsurface_set_position(surface->wl_subsurface, geometry->x, geometry->y);
@@ -4717,14 +4733,6 @@ static void wayland_hwnd_dmabuf_surface_apply_geometry(struct wayland_hwnd_dmabu
     }
     else
         wl_subsurface_place_below(surface->wl_subsurface, sibling);
-    wp_viewport_set_source(surface->wp_viewport,
-                           wl_fixed_from_double(geometry->source_x),
-                           wl_fixed_from_double(geometry->source_y),
-                           wl_fixed_from_double(geometry->source_width),
-                           wl_fixed_from_double(geometry->source_height));
-    wp_viewport_set_destination(surface->wp_viewport, geometry->width, geometry->height);
-    wayland_hwnd_dmabuf_surface_set_opaque(surface, geometry->width, geometry->height);
-    surface->stack_bottom = surface->wl_surface;
     wayland_surface_mark_pending_commit(surface->parent);
 }
 
@@ -5000,7 +5008,9 @@ static enum wayland_hwnd_dmabuf_configure_result wayland_hwnd_dmabuf_surface_con
         struct wayland_hwnd_dmabuf_frame_sync *frame_sync)
 {
     struct wayland_hwnd_dmabuf_geometry geometry;
+    struct wayland_hwnd_dmabuf_source source;
     enum wayland_hwnd_dmabuf_configure_result ret;
+    UINT32 old_alpha = surface->effective_alpha_multiplier;
     BOOL alpha_changed;
     BOOL slicing = window_slicing_enabled();
 
@@ -5039,22 +5049,41 @@ static enum wayland_hwnd_dmabuf_configure_result wayland_hwnd_dmabuf_surface_con
         !wayland_hwnd_dmabuf_surface_compute_geometry(parent, surface, info, &geometry))
         return WAYLAND_HWNDDMABUF_CONFIGURE_FAILED;
 
-    wayland_hwnd_dmabuf_surface_apply_geometry(surface, &geometry, sibling);
+    wayland_hwnd_dmabuf_surface_place(surface, &geometry, sibling);
+    source.x = wl_fixed_from_double(geometry.source_x);
+    source.y = wl_fixed_from_double(geometry.source_y);
+    source.width = wl_fixed_from_double(geometry.source_width);
+    source.height = wl_fixed_from_double(geometry.source_height);
     if (surface->host_surface)
     {
         RECT window = wine_server_get_rect(info->window);
         RECT client = wine_server_get_rect(info->client);
+        BOOL input_changed = wayland_hwnd_dmabuf_surface_sync_input_region(surface, info);
+        BOOL viewport_changed = memcmp(&surface->host_source, &source, sizeof(source)) ||
+                                surface->host_dest_width != geometry.width ||
+                                surface->host_dest_height != geometry.height;
 
         pthread_mutex_lock(&hwnd_dmabuf_input_mutex);
         surface->host_visible_rect = geometry.host_visible_rect;
+        surface->host_source = source;
         surface->host_dest_width = geometry.width;
         surface->host_dest_height = geometry.height;
         surface->input_dpi = info->dpi;
         pthread_mutex_unlock(&hwnd_dmabuf_input_mutex);
         surface->host_client_x = client.left - window.left;
         surface->host_client_y = client.top - window.top;
-        wayland_hwnd_dmabuf_surface_sync_input_region(surface, info);
+
+        /* The parent commits position and stacking. Recommitting an unchanged
+         * popup can discard feedback for its last buffer. A popup with children
+         * still needs to latch their placement. */
+        if (!attach_frame && surface->current_committed && wl_list_empty(&surface->children) &&
+            !viewport_changed && !input_changed && !alpha_changed &&
+            old_alpha == surface->effective_alpha_multiplier)
+            return WAYLAND_HWNDDMABUF_CONFIGURE_PARENT_ONLY;
     }
+    wp_viewport_set_source(surface->wp_viewport, source.x, source.y, source.width, source.height);
+    wp_viewport_set_destination(surface->wp_viewport, geometry.width, geometry.height);
+    wayland_hwnd_dmabuf_surface_set_opaque(surface, geometry.width, geometry.height);
     return WAYLAND_HWNDDMABUF_CONFIGURE_UPDATED;
 }
 
@@ -6463,15 +6492,8 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
                             FALSE, NULL)) !=
                     WAYLAND_HWNDDMABUF_CONFIGURE_FAILED)
                 {
-                    if (configure_result == WAYLAND_HWNDDMABUF_CONFIGURE_UPDATED)
-                    {
-                        wayland_hwnd_dmabuf_color_surface_take_pending_commit(
-                            dmabuf_surface->color_surface);
-                        wl_surface_commit(dmabuf_surface->wl_surface);
-                        any_new = TRUE;
-                    }
-                    else
-                        wayland_hwnd_dmabuf_surface_commit_pending_color(dmabuf_surface);
+                    wayland_hwnd_dmabuf_surface_commit_configuration(dmabuf_surface, configure_result);
+                    if (configure_result != WAYLAND_HWNDDMABUF_CONFIGURE_NOOP) any_new = TRUE;
                     if (container && !host_surface)
                         container->stack_bottom = dmabuf_surface->stack_bottom;
                     else if (!host_surface)
@@ -6533,7 +6555,7 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
             continue;
         }
 
-        if (configure_result == WAYLAND_HWNDDMABUF_CONFIGURE_UPDATED)
+        if (configure_result != WAYLAND_HWNDDMABUF_CONFIGURE_NOOP)
         {
             if (attached_frame && !dmabuf_surface->sliced)
             {
@@ -6558,8 +6580,6 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
                 wayland_hwnd_dmabuf_color_surface_sync(
                     &dmabuf_surface->color_surface, dmabuf_surface->wl_surface,
                     &dmabuf_surface->current->desc);
-            wayland_hwnd_dmabuf_color_surface_take_pending_commit(
-                dmabuf_surface->color_surface);
             if (have_commit_sync) wayland_hwnd_dmabuf_commit_sync(&commit_sync);
             if (attached_frame && !dmabuf_surface->sliced)
             {
@@ -6567,24 +6587,21 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
                 wayland_hwnd_dmabuf_prepare_presentation(
                     dmabuf_surface, &wl_surface, 1);
             }
-            wl_surface_commit(dmabuf_surface->wl_surface);
-            if (attached_frame && !dmabuf_surface->sliced)
+            any_new = TRUE;
+        }
+        wayland_hwnd_dmabuf_surface_commit_configuration(dmabuf_surface, configure_result);
+        if (attached_frame)
+        {
+            if (!dmabuf_surface->sliced)
             {
                 TRACE_(dmabuf)("commit-child hwnd=%p producer=%s frame=%u\n",
                                dmabuf_surface->hwnd,
                                wine_dbgstr_longlong(dmabuf_surface->current->desc.producer_unique_id),
                                dmabuf_surface->current->desc.frame_seq);
                 wayland_hwnd_dmabuf_consume_acquire_fence(dmabuf_surface->current);
+                if (frame_sync.backend != WAYLAND_HWNDDMABUF_SYNC_SYNCOBJ)
+                    wayland_hwnd_dmabuf_buffer_add_commit_ref(dmabuf_surface->current);
             }
-            any_new = TRUE;
-        }
-        else
-            wayland_hwnd_dmabuf_surface_commit_pending_color(dmabuf_surface);
-        if (attached_frame)
-        {
-            if (!dmabuf_surface->sliced &&
-                frame_sync.backend != WAYLAND_HWNDDMABUF_SYNC_SYNCOBJ)
-                wayland_hwnd_dmabuf_buffer_add_commit_ref(dmabuf_surface->current);
             dmabuf_surface->current_committed = TRUE;
         }
         if (container && !host_surface)
