@@ -3422,6 +3422,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     struct relocated_section
     {
         DWORD rva, offset, size;
+        unsigned int dirty_pages;
     } *relocated = NULL;
     unsigned int relocated_count = 0;
     SIZE_T previous_end;
@@ -3567,12 +3568,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (!sec[i].PointerToRawData || !file_size) continue;
 
         end = file_start + file_size;
-        /* Share raw data now, or defer sharing until after PE32 fixups. */
-        if ((share_sections || share_relocated) &&
+        /* Aligned sections already share the file's pages until a fixup writes to them. */
+        if ((share_relocated || (share_sections && (file_start & host_page_mask))) &&
             (sec[i].Characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE)) &&
             !(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) && file_size >= 1024 * 1024 &&
-            (file_start & host_page_mask) && !(sec[i].VirtualAddress & host_page_mask) &&
-            end >= file_start && end <= st.st_size)
+            !(sec[i].VirtualAddress & host_page_mask) && end >= file_start && end <= st.st_size)
         {
             if (share_sections)
             {
@@ -3590,7 +3590,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                 if (!relocated) relocated = malloc( nt->FileHeader.NumberOfSections * sizeof(*relocated) );
                 /* Leave partial pages private since a fixup can extend into the zero padding. */
                 if (relocated) relocated[relocated_count++] = (struct relocated_section)
-                        { sec[i].VirtualAddress, file_start, file_size & ~page_mask };
+                        { sec[i].VirtualAddress, file_start, file_size & ~page_mask, 0 };
             }
         }
 
@@ -3654,18 +3654,37 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         {
             IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
             IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
+            unsigned int j = 0;
+            DWORD last_page = 0;
 
             while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
-                rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
+            {
+                USHORT *entry = (USHORT *)(rel + 1);
+                DWORD rva = rel->VirtualAddress;
+
+                rel = process_relocation_block( ptr + rva, rel, delta );
+                if (!rel || j == relocated_count || rva <= last_page) continue;
+
+                /* Count each page at most once. Padding entries don't dirty the page. */
+                while (j < relocated_count && rva >= relocated[j].rva + relocated[j].size) ++j;
+                if (j == relocated_count || rva < relocated[j].rva || (relocated[j].offset & host_page_mask)) continue;
+                while (entry < (USHORT *)rel && (*entry >> 12) == IMAGE_REL_BASED_ABSOLUTE) ++entry;
+                if (entry == (USHORT *)rel) continue;
+                last_page = rva | page_mask;
+                relocated[j].dirty_pages++;
+            }
 
             if (share_relocated && rel)
             {
-                unsigned int j;
-
                 for (j = 0; j < relocated_count; ++j)
                 {
-                    NTSTATUS ret = map_image_section_copy( mapping, ptr + relocated[j].rva, fd,
-                                                           relocated[j].offset, relocated[j].size, relocated[j].rva );
+                    NTSTATUS ret;
+
+                    /* For aligned data, two private sets of fixups must cost more than one full copy. */
+                    if (!(relocated[j].offset & host_page_mask) &&
+                        2 * relocated[j].dirty_pages <= (relocated[j].size >> page_shift)) continue;
+                    ret = map_image_section_copy( mapping, ptr + relocated[j].rva, fd,
+                                                  relocated[j].offset, relocated[j].size, relocated[j].rva );
                     if (ret && ret != STATUS_NOT_SUPPORTED)
                     {
                         status = ret;
