@@ -4246,6 +4246,69 @@ BOOLEAN WINAPI KeAreAllApcsDisabled(void)
     return !!KeGetCurrentThread()->guarded_region;
 }
 
+/* Wine starts with the desktop in control of the display. Boot video
+ * ownership is local to the driver host and never changes the host mode. */
+typedef BOOLEAN (WINAPI *inbv_reset_proc)(ULONG columns, ULONG rows);
+static SRWLOCK inbv_lock = SRWLOCK_INIT;
+static inbv_reset_proc inbv_reset;
+static BOOL inbv_lost = TRUE, inbv_resetting;
+
+void WINAPI InbvNotifyDisplayOwnershipLost( inbv_reset_proc reset )
+{
+    TRACE( "%p\n", reset );
+
+    AcquireSRWLockExclusive( &inbv_lock );
+    inbv_lost = TRUE;
+    inbv_reset = reset;
+    ReleaseSRWLockExclusive( &inbv_lock );
+}
+
+BOOLEAN WINAPI InbvCheckDisplayOwnership(void)
+{
+    BOOLEAN owned;
+
+    AcquireSRWLockShared( &inbv_lock );
+    owned = !inbv_lost && !inbv_resetting;
+    ReleaseSRWLockShared( &inbv_lock );
+    return owned;
+}
+
+void WINAPI InbvAcquireDisplayOwnership(void)
+{
+    inbv_reset_proc reset;
+    HMODULE module;
+    BOOL referenced;
+
+    TRACE( "\n" );
+
+    AcquireSRWLockExclusive( &inbv_lock );
+    if (!inbv_lost || inbv_resetting)
+    {
+        ReleaseSRWLockExclusive( &inbv_lock );
+        return;
+    }
+    inbv_lost = FALSE;
+    reset = inbv_reset;
+    inbv_resetting = !!reset;
+    ReleaseSRWLockExclusive( &inbv_lock );
+    if (!reset) return;
+
+    /* Hold the driver image while calling it. Both the loader and the
+     * callback can re-enter us, so neither may run under inbv_lock. */
+    referenced = GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (void *)reset, &module );
+    AcquireSRWLockExclusive( &inbv_lock );
+    if (inbv_lost || inbv_reset != reset) reset = NULL; /* replaced or unloaded */
+    else inbv_reset = NULL;
+    ReleaseSRWLockExclusive( &inbv_lock );
+
+    if (reset && referenced) reset( 80, 50 );
+
+    AcquireSRWLockExclusive( &inbv_lock );
+    inbv_resetting = FALSE;
+    ReleaseSRWLockExclusive( &inbv_lock );
+    if (referenced) FreeLibrary( module );
+}
+
 /***********************************************************************
  *           KeBugCheck    (NTOSKRNL.@)
  */
@@ -4497,6 +4560,14 @@ static void WINAPI ldr_notify_callback(ULONG reason, LDR_DLL_NOTIFICATION_DATA *
     char *base;
     HMODULE module;
 
+    if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED)
+    {
+        AcquireSRWLockExclusive( &inbv_lock );
+        if ((ULONG_PTR)inbv_reset - (ULONG_PTR)data->Unloaded.DllBase < data->Unloaded.SizeOfImage)
+            inbv_reset = NULL;
+        ReleaseSRWLockExclusive( &inbv_lock );
+        return;
+    }
     if (reason != LDR_DLL_NOTIFICATION_REASON_LOADED) return;
     TRACE( "loading %s\n", debugstr_us(data->Loaded.BaseDllName));
 

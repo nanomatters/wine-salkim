@@ -314,14 +314,14 @@
 @ stub HalDispatchTable
 @ stub HalPrivateDispatchTable
 @ stub HeadlessDispatch
-@ stub InbvAcquireDisplayOwnership
-@ stub InbvCheckDisplayOwnership
+@ stdcall InbvAcquireDisplayOwnership()
+@ stdcall InbvCheckDisplayOwnership()
 @ stub InbvDisplayString
 @ stub InbvEnableBootDriver
 @ stub InbvEnableDisplayString
 @ stub InbvInstallDisplayStringFilter
 @ stub InbvIsBootDriverInstalled
-@ stub InbvNotifyDisplayOwnershipLost
+@ stdcall InbvNotifyDisplayOwnershipLost(ptr)
 @ stub InbvResetDisplay
 @ stub InbvSetScrollRegion
 @ stub InbvSetTextColor

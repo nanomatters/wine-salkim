@@ -3466,6 +3466,67 @@ static void test_driver_init_exception(void)
     FreeLibrary(module);
 }
 
+static BOOLEAN (WINAPI *pInbvCheckDisplayOwnership)(void);
+static void (WINAPI *pInbvNotifyDisplayOwnershipLost)(BOOLEAN (WINAPI *)(ULONG, ULONG));
+static unsigned int display_resets;
+
+static BOOLEAN WINAPI reset_display(ULONG columns, ULONG rows)
+{
+    ++display_resets;
+    ok(columns == 80 && rows == 50, "Unexpected text mode %lux%lu.\n", columns, rows);
+    ok(!pInbvCheckDisplayOwnership(), "Already owned during reset.\n");
+    return FALSE;
+}
+
+static BOOLEAN WINAPI lose_display_during_reset(ULONG columns, ULONG rows)
+{
+    pInbvNotifyDisplayOwnershipLost(reset_display);
+    return TRUE;
+}
+
+static void test_display_ownership(void)
+{
+    void (WINAPI *acquire)(void);
+    HMODULE module;
+
+    /* Exercise Wine's driver host in this process, never the system display. */
+    if (!winetest_platform_is_wine) return;
+    module = LoadLibraryW(L"ntoskrnl.exe");
+    ok(!!module, "Failed to load ntoskrnl.exe, error %lu.\n", GetLastError());
+    if (!module) return;
+    acquire = (void *)GetProcAddress(module, "InbvAcquireDisplayOwnership");
+    pInbvCheckDisplayOwnership = (void *)GetProcAddress(module, "InbvCheckDisplayOwnership");
+    pInbvNotifyDisplayOwnershipLost = (void *)GetProcAddress(module, "InbvNotifyDisplayOwnershipLost");
+    ok(acquire && pInbvCheckDisplayOwnership && pInbvNotifyDisplayOwnershipLost, "Missing Inbv exports.\n");
+    if (acquire && pInbvCheckDisplayOwnership && pInbvNotifyDisplayOwnershipLost)
+    {
+        ok(!pInbvCheckDisplayOwnership(), "Unexpected initial ownership.\n");
+        acquire();
+        ok(pInbvCheckDisplayOwnership(), "Failed to acquire without a callback.\n");
+
+        pInbvNotifyDisplayOwnershipLost(reset_display);
+        ok(!pInbvCheckDisplayOwnership(), "Still owned after notification.\n");
+        acquire();
+        ok(pInbvCheckDisplayOwnership(), "Failed to acquire after reset.\n");
+        acquire();
+        ok(display_resets == 1, "Got %u resets.\n", display_resets);
+
+        pInbvNotifyDisplayOwnershipLost(reset_display);
+        pInbvNotifyDisplayOwnershipLost(NULL);
+        acquire();
+        ok(pInbvCheckDisplayOwnership(), "Failed to acquire after clearing callback.\n");
+        ok(display_resets == 1, "Called the superseded callback.\n");
+
+        pInbvNotifyDisplayOwnershipLost(lose_display_during_reset);
+        acquire();
+        ok(!pInbvCheckDisplayOwnership(), "Lost notification during reset.\n");
+        acquire();
+        ok(pInbvCheckDisplayOwnership(), "Failed to reacquire.\n");
+        ok(display_resets == 2, "Got %u resets.\n", display_resets);
+    }
+    FreeLibrary(module);
+}
+
 START_TEST(ntoskrnl)
 {
     WCHAR filename[MAX_PATH], filename2[MAX_PATH], filename3[MAX_PATH], info_filename[MAX_PATH];
@@ -3483,6 +3544,7 @@ START_TEST(ntoskrnl)
     pDevCloseObjectQuery = (void *)GetProcAddress(cfgmgr32, "DevCloseObjectQuery");
 
     test_driver_init_exception();
+    test_display_ownership();
 
     if (IsWow64Process(GetCurrentProcess(), &is_wow64) && is_wow64)
     {
