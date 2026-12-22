@@ -76,6 +76,10 @@
 #endif
 
 static void (WINAPI *pGetCurrentThreadStackLimits)(PULONG_PTR,PULONG_PTR);
+static DWORD (WINAPI *pEnableThreadProfiling)(HANDLE,DWORD,DWORD64,HANDLE *);
+static DWORD (WINAPI *pDisableThreadProfiling)(HANDLE);
+static DWORD (WINAPI *pQueryThreadProfiling)(HANDLE,PBOOLEAN);
+static DWORD (WINAPI *pReadThreadProfilingData)(HANDLE,DWORD,PPERFORMANCE_DATA);
 static BOOL (WINAPI *pGetThreadPriorityBoost)(HANDLE,PBOOL);
 static BOOL (WINAPI *pGetProcessPriorityBoost)(HANDLE,PBOOL);
 static HANDLE (WINAPI *pOpenThread)(DWORD,BOOL,DWORD);
@@ -869,6 +873,45 @@ static VOID test_GetThreadTimes(void)
      if(access_thread!=NULL) {
        ok(CloseHandle(access_thread)!=0,"CloseHandle Failed\n");
      }
+}
+
+static void test_thread_profiling(void)
+{
+    PERFORMANCE_DATA data, before;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    BOOLEAN enabled = 0xcc;
+    DWORD ret;
+
+    if (!pEnableThreadProfiling || !pDisableThreadProfiling || !pQueryThreadProfiling || !pReadThreadProfilingData)
+    {
+        win_skip("Thread profiling functions are unavailable.\n");
+        return;
+    }
+
+    ret = pQueryThreadProfiling(GetCurrentThread(), &enabled);
+    if (ret != ERROR_CALL_NOT_IMPLEMENTED)
+    {
+        ok(ret == ERROR_SUCCESS, "QueryThreadProfiling returned %lu.\n", ret);
+        ok(enabled == FALSE || enabled == TRUE, "Unexpected profiling state %u.\n", enabled);
+        return;
+    }
+
+    /* Unsupported profiling must fail with a return code and leave outputs untouched. */
+    ok(enabled == 0xcc, "Unexpected profiling state %u.\n", enabled);
+    ret = pEnableThreadProfiling(GetCurrentThread(), THREAD_PROFILING_FLAG_DISPATCH, 0, &handle);
+    ok(ret == ERROR_CALL_NOT_IMPLEMENTED, "EnableThreadProfiling returned %lu.\n", ret);
+    ok(handle == INVALID_HANDLE_VALUE, "Unexpected profiling handle %p.\n", handle);
+
+    memset(&data, 0xcc, sizeof(data));
+    data.Size = sizeof(data);
+    data.Version = PERFORMANCE_DATA_VERSION;
+    before = data;
+    ret = pReadThreadProfilingData(NULL, READ_THREAD_PROFILING_FLAG_DISPATCHING, &data);
+    ok(ret == ERROR_CALL_NOT_IMPLEMENTED, "ReadThreadProfilingData returned %lu.\n", ret);
+    ok(!memcmp(&data, &before, sizeof(data)), "Profiling data was modified.\n");
+
+    ret = pDisableThreadProfiling(NULL);
+    ok(ret == ERROR_CALL_NOT_IMPLEMENTED, "DisableThreadProfiling returned %lu.\n", ret);
 }
 
 static DWORD CALLBACK test_thread_processor_dummy_thread(void *dummy)
@@ -2772,6 +2815,10 @@ static void init_funcs(void)
 
 #define X(f) p##f = (void*)GetProcAddress(hKernel32, #f)
     X(GetCurrentThreadStackLimits);
+    X(EnableThreadProfiling);
+    X(DisableThreadProfiling);
+    X(QueryThreadProfiling);
+    X(ReadThreadProfilingData);
     X(GetThreadPriorityBoost);
     X(GetProcessPriorityBoost);
     X(OpenThread);
@@ -2988,6 +3035,7 @@ START_TEST(thread)
    test_GetCurrentThreadStackLimits();
    test_SetThreadStackGuarantee();
    test_GetThreadTimes();
+   test_thread_profiling();
    test_thread_processor();
    test_GetThreadExitCode();
 #ifdef __i386__
