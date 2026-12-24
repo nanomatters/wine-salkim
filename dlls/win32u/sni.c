@@ -533,20 +533,30 @@ static void append_property( DBusMessageIter *iter, const struct sni_icon *icon,
     else append_variant_string( iter, empty );
 }
 
+/* Introspection and GetAll must describe the same item. */
+#define SNI_PROPERTIES(X) \
+    X( Category,   "s" ) \
+    X( Id,         "s" ) \
+    X( Title,      "s" ) \
+    X( Status,     "s" ) \
+    X( IconName,   "s" ) \
+    X( IconPixmap, "a(iiay)" ) \
+    X( ToolTip,    "(sa(iiay)ss)" ) \
+    X( ItemIsMenu, "b" ) \
+    X( WindowId,   "i" ) \
+    X( Menu,       "o" )
+
+#define PROPERTY_NAME(name, type) #name,
+static const char * const sni_properties[] = { SNI_PROPERTIES(PROPERTY_NAME) };
+#undef PROPERTY_NAME
+
+#define PROPERTY_XML(name, type) "  <property name=\"" #name "\" type=\"" type "\" access=\"read\"/>\n"
 static const char *sni_introspect_xml =
     "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n"
     " \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n"
     "<node>\n"
-    " <interface name=\"org.kde.StatusNotifierItem\">\n"
-    "  <property name=\"Category\" type=\"s\" access=\"read\"/>\n"
-    "  <property name=\"Id\" type=\"s\" access=\"read\"/>\n"
-    "  <property name=\"Title\" type=\"s\" access=\"read\"/>\n"
-    "  <property name=\"Status\" type=\"s\" access=\"read\"/>\n"
-    "  <property name=\"IconName\" type=\"s\" access=\"read\"/>\n"
-    "  <property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/>\n"
-    "  <property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/>\n"
-    "  <property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/>\n"
-    "  <property name=\"Menu\" type=\"o\" access=\"read\"/>\n"
+    " <interface name=\"" SNI_ITEM_IFACE "\">\n"
+    SNI_PROPERTIES(PROPERTY_XML)
     "  <method name=\"Activate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>\n"
     "  <method name=\"SecondaryActivate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>\n"
     "  <method name=\"ContextMenu\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>\n"
@@ -557,6 +567,8 @@ static const char *sni_introspect_xml =
     "  <signal name=\"NewStatus\"><arg name=\"status\" type=\"s\"/></signal>\n"
     " </interface>\n"
     "</node>\n";
+#undef PROPERTY_XML
+#undef SNI_PROPERTIES
 
 static void notify_owner( struct sni_icon *icon, UINT msg, int x, int y )
 {
@@ -730,8 +742,6 @@ static DBusHandlerResult sni_object_handler( DBusConnection *conn, DBusMessage *
     }
     else if (!strcmp( iface, DBUS_PROPS_IFACE ) && !strcmp( member, "GetAll" ) && icon)
     {
-        static const char *props[] = { "Category", "Id", "Title", "Status", "IconName",
-                                       "IconPixmap", "ToolTip", "ItemIsMenu", "WindowId", "Menu" };
         DBusMessageIter ret, dict;
         unsigned int i;
         if ((reply = p_dbus_message_new_method_return( msg )))
@@ -739,13 +749,13 @@ static DBusHandlerResult sni_object_handler( DBusConnection *conn, DBusMessage *
             p_dbus_message_iter_init_append( reply, &ret );
             if (p_dbus_message_iter_open_container( &ret, DBUS_TYPE_ARRAY, "{sv}", &dict ))
             {
-                for (i = 0; i < ARRAY_SIZE(props); i++)
+                for (i = 0; i < ARRAY_SIZE(sni_properties); i++)
                 {
                     DBusMessageIter e;
                     if (!p_dbus_message_iter_open_container( &dict, DBUS_TYPE_DICT_ENTRY, NULL, &e ))
                         continue;
-                    p_dbus_message_iter_append_basic( &e, DBUS_TYPE_STRING, &props[i] );
-                    append_property( &e, icon, props[i] );
+                    p_dbus_message_iter_append_basic( &e, DBUS_TYPE_STRING, &sni_properties[i] );
+                    append_property( &e, icon, sni_properties[i] );
                     p_dbus_message_iter_close_container( &dict, &e );
                 }
                 p_dbus_message_iter_close_container( &ret, &dict );
