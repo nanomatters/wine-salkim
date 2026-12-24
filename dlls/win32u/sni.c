@@ -100,14 +100,16 @@ WINE_DEFAULT_DEBUG_CHANNEL(systray);
     DO_FUNC(dbus_message_get_interface); \
     DO_FUNC(dbus_message_get_member); \
     DO_FUNC(dbus_message_get_path); \
+    DO_FUNC(dbus_message_get_type); \
+    DO_FUNC(dbus_message_has_signature); \
     DO_FUNC(dbus_message_iter_append_basic); \
     DO_FUNC(dbus_message_iter_close_container); \
-    DO_FUNC(dbus_message_iter_get_arg_type); \
     DO_FUNC(dbus_message_iter_get_basic); \
     DO_FUNC(dbus_message_iter_init); \
     DO_FUNC(dbus_message_iter_init_append); \
     DO_FUNC(dbus_message_iter_next); \
     DO_FUNC(dbus_message_iter_open_container); \
+    DO_FUNC(dbus_message_new_error); \
     DO_FUNC(dbus_message_new_method_call); \
     DO_FUNC(dbus_message_new_method_return); \
     DO_FUNC(dbus_message_new_signal); \
@@ -439,116 +441,45 @@ static void append_pixmap( DBusMessageIter *array, const struct sni_icon *icon )
     p_dbus_message_iter_close_container( array, &st );
 }
 
-/* append the a(iiay) IconPixmap value (variant content) */
+/* An absent image is an empty array of pixmaps. */
 static void append_icon_pixmap( DBusMessageIter *iter, const struct sni_icon *icon )
 {
     DBusMessageIter array;
     if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_ARRAY, "(iiay)", &array )) return;
-    if (icon->icon_bits && icon->icon_w && icon->icon_h) append_pixmap( &array, icon );
+    if (icon && icon->icon_bits && icon->icon_w && icon->icon_h) append_pixmap( &array, icon );
     p_dbus_message_iter_close_container( iter, &array );
 }
 
-static void append_variant_string( DBusMessageIter *iter, const char *s )
-{
-    DBusMessageIter var;
-    if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_VARIANT, "s", &var )) return;
-    p_dbus_message_iter_append_basic( &var, DBUS_TYPE_STRING, &s );
-    p_dbus_message_iter_close_container( iter, &var );
-}
-
-static void append_variant_bool( DBusMessageIter *iter, BOOL b )
-{
-    DBusMessageIter var;
-    dbus_bool_t v = !!b;
-    if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_VARIANT, "b", &var )) return;
-    p_dbus_message_iter_append_basic( &var, DBUS_TYPE_BOOLEAN, &v );
-    p_dbus_message_iter_close_container( iter, &var );
-}
-
-/* append the ToolTip property value: (s a(iiay) s s) = icon-name, icon, title, text */
-static void append_variant_tooltip( DBusMessageIter *iter, const struct sni_icon *icon )
-{
-    DBusMessageIter var, st;
-    const char *empty = "";
-    const char *title = icon->tip;
-    if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_VARIANT, "(sa(iiay)ss)", &var )) return;
-    if (p_dbus_message_iter_open_container( &var, DBUS_TYPE_STRUCT, NULL, &st ))
-    {
-        DBusMessageIter array;
-        p_dbus_message_iter_append_basic( &st, DBUS_TYPE_STRING, &empty );  /* icon name */
-        if (p_dbus_message_iter_open_container( &st, DBUS_TYPE_ARRAY, "(iiay)", &array ))
-            p_dbus_message_iter_close_container( &st, &array );             /* empty icon */
-        p_dbus_message_iter_append_basic( &st, DBUS_TYPE_STRING, &title );  /* title */
-        p_dbus_message_iter_append_basic( &st, DBUS_TYPE_STRING, &empty );  /* text */
-        p_dbus_message_iter_close_container( &var, &st );
-    }
-    p_dbus_message_iter_close_container( iter, &var );
-}
-
-/* write the value of a single named property into iter (already a variant slot) */
-static void append_property( DBusMessageIter *iter, const struct sni_icon *icon, const char *name )
-{
-    const char *category = "ApplicationStatus";
-    const char *status = icon->hidden ? "Passive" : "Active";
-    const char *empty = "";
-    int window_id = 0;
-
-    if (!strcmp( name, "Category" ))      append_variant_string( iter, category );
-    else if (!strcmp( name, "Id" ))       append_variant_string( iter, icon->id_str );
-    else if (!strcmp( name, "Title" ))    append_variant_string( iter, icon->tip[0] ? icon->tip : "Wine" );
-    else if (!strcmp( name, "Status" ))   append_variant_string( iter, status );
-    else if (!strcmp( name, "IconName" )) append_variant_string( iter, empty );
-    else if (!strcmp( name, "ItemIsMenu" )) append_variant_bool( iter, FALSE );
-    else if (!strcmp( name, "WindowId" ))
-    {
-        DBusMessageIter var;
-        if (p_dbus_message_iter_open_container( iter, DBUS_TYPE_VARIANT, "i", &var ))
-        {
-            p_dbus_message_iter_append_basic( &var, DBUS_TYPE_INT32, &window_id );
-            p_dbus_message_iter_close_container( iter, &var );
-        }
-    }
-    else if (!strcmp( name, "IconPixmap" ))
-    {
-        DBusMessageIter var;
-        if (p_dbus_message_iter_open_container( iter, DBUS_TYPE_VARIANT, "a(iiay)", &var ))
-        {
-            append_icon_pixmap( &var, icon );
-            p_dbus_message_iter_close_container( iter, &var );
-        }
-    }
-    else if (!strcmp( name, "ToolTip" )) append_variant_tooltip( iter, icon );
-    else if (!strcmp( name, "Menu" ))
-    {
-        /* No dbusmenu export. The app renders its own Win32 menu, placed at the
-         * tray by sni_adjust_menu_position. Always advertise /NO_DBUSMENU. */
-        DBusMessageIter var;
-        const char *path = SNI_NO_DBUSMENU;
-        if (p_dbus_message_iter_open_container( iter, DBUS_TYPE_VARIANT, "o", &var ))
-        {
-            p_dbus_message_iter_append_basic( &var, DBUS_TYPE_OBJECT_PATH, &path );
-            p_dbus_message_iter_close_container( iter, &var );
-        }
-    }
-    else append_variant_string( iter, empty );
-}
-
-/* Introspection and GetAll must describe the same item. */
+/* Use the declared property signature for both Get and GetAll. */
 #define SNI_PROPERTIES(X) \
-    X( Category,   "s" ) \
-    X( Id,         "s" ) \
-    X( Title,      "s" ) \
-    X( Status,     "s" ) \
-    X( IconName,   "s" ) \
-    X( IconPixmap, "a(iiay)" ) \
-    X( ToolTip,    "(sa(iiay)ss)" ) \
-    X( ItemIsMenu, "b" ) \
-    X( WindowId,   "i" ) \
-    X( Menu,       "o" )
+    X( Category,            "s" ) \
+    X( Id,                  "s" ) \
+    X( Title,               "s" ) \
+    X( Status,              "s" ) \
+    X( IconName,            "s" ) \
+    X( IconPixmap,          "a(iiay)" ) \
+    X( IconThemePath,       "s" ) \
+    X( OverlayIconName,     "s" ) \
+    X( OverlayIconPixmap,   "a(iiay)" ) \
+    X( AttentionIconName,   "s" ) \
+    X( AttentionIconPixmap, "a(iiay)" ) \
+    X( AttentionMovieName,  "s" ) \
+    X( ToolTip,             "(sa(iiay)ss)" ) \
+    X( ItemIsMenu,          "b" ) \
+    X( WindowId,            "i" ) \
+    X( Menu,                "o" )
 
-#define PROPERTY_NAME(name, type) #name,
-static const char * const sni_properties[] = { SNI_PROPERTIES(PROPERTY_NAME) };
-#undef PROPERTY_NAME
+#define PROPERTY_ID(name, type) PROP_##name,
+enum sni_property { SNI_PROPERTIES(PROPERTY_ID) };
+#undef PROPERTY_ID
+
+#define PROPERTY_INFO(name, type) { #name, type },
+static const struct
+{
+    const char *name;
+    const char *signature;
+} sni_properties[] = { SNI_PROPERTIES(PROPERTY_INFO) };
+#undef PROPERTY_INFO
 
 #define PROPERTY_XML(name, type) "  <property name=\"" #name "\" type=\"" type "\" access=\"read\"/>\n"
 static const char *sni_introspect_xml =
@@ -569,6 +500,109 @@ static const char *sni_introspect_xml =
     "</node>\n";
 #undef PROPERTY_XML
 #undef SNI_PROPERTIES
+
+static void append_string( DBusMessageIter *iter, const char *str )
+{
+    p_dbus_message_iter_append_basic( iter, DBUS_TYPE_STRING, &str );
+}
+
+static void append_property( DBusMessageIter *iter, const struct sni_icon *icon, enum sni_property prop )
+{
+    const char *menu = SNI_NO_DBUSMENU;
+    dbus_bool_t item_is_menu = FALSE;
+    dbus_int32_t window_id = 0;
+    DBusMessageIter value, tip;
+
+    if (!p_dbus_message_iter_open_container( iter, DBUS_TYPE_VARIANT, sni_properties[prop].signature, &value ))
+        return;
+    switch (prop)
+    {
+    case PROP_Category: append_string( &value, "ApplicationStatus" ); break;
+    case PROP_Id:       append_string( &value, icon->id_str ); break;
+    case PROP_Title:    append_string( &value, icon->tip[0] ? icon->tip : "Wine" ); break;
+    case PROP_Status:   append_string( &value, icon->hidden ? "Passive" : "Active" ); break;
+    case PROP_IconName:
+    case PROP_IconThemePath:
+    case PROP_OverlayIconName:
+    case PROP_AttentionIconName:
+    case PROP_AttentionMovieName:
+        append_string( &value, "" );
+        break;
+    case PROP_IconPixmap:
+        append_icon_pixmap( &value, icon );
+        break;
+    case PROP_OverlayIconPixmap:
+    case PROP_AttentionIconPixmap:
+        append_icon_pixmap( &value, NULL );
+        break;
+    case PROP_ToolTip:
+        if (p_dbus_message_iter_open_container( &value, DBUS_TYPE_STRUCT, NULL, &tip ))
+        {
+            append_string( &tip, "" );
+            append_icon_pixmap( &tip, NULL );
+            append_string( &tip, icon->tip );
+            append_string( &tip, "" );
+            p_dbus_message_iter_close_container( &value, &tip );
+        }
+        break;
+    case PROP_ItemIsMenu:
+        p_dbus_message_iter_append_basic( &value, DBUS_TYPE_BOOLEAN, &item_is_menu );
+        break;
+    case PROP_WindowId:
+        p_dbus_message_iter_append_basic( &value, DBUS_TYPE_INT32, &window_id );
+        break;
+    case PROP_Menu:
+        /* The application displays its own Win32 menu. */
+        p_dbus_message_iter_append_basic( &value, DBUS_TYPE_OBJECT_PATH, &menu );
+        break;
+    }
+    p_dbus_message_iter_close_container( iter, &value );
+}
+
+static DBusMessage *get_properties( DBusMessage *msg, const struct sni_icon *icon, BOOL all )
+{
+    DBusMessageIter args, ret, dict, entry;
+    unsigned int i, count = ARRAY_SIZE(sni_properties);
+    const char *iface, *name;
+    DBusMessage *reply;
+
+    if (!p_dbus_message_has_signature( msg, all ? "s" : "ss" ))
+        return p_dbus_message_new_error( msg, DBUS_ERROR_INVALID_ARGS, "Invalid property arguments" );
+
+    p_dbus_message_iter_init( msg, &args );
+    p_dbus_message_iter_get_basic( &args, &iface );
+    /* The two standard interfaces have methods but no properties. */
+    if (!strcmp( iface, DBUS_PROPS_IFACE ) || !strcmp( iface, DBUS_INTROSPECT_IFACE ))
+        count = 0;
+    else if (*iface && strcmp( iface, SNI_ITEM_IFACE ))
+        return p_dbus_message_new_error( msg, DBUS_ERROR_UNKNOWN_INTERFACE, iface );
+
+    if (!all)
+    {
+        p_dbus_message_iter_next( &args );
+        p_dbus_message_iter_get_basic( &args, &name );
+        for (i = 0; i < count; ++i)
+            if (!strcmp( name, sni_properties[i].name )) break;
+        if (i == count)
+            return p_dbus_message_new_error( msg, DBUS_ERROR_UNKNOWN_PROPERTY, name );
+    }
+
+    if (!(reply = p_dbus_message_new_method_return( msg ))) return NULL;
+    p_dbus_message_iter_init_append( reply, &ret );
+    if (!all) append_property( &ret, icon, i );
+    else if (p_dbus_message_iter_open_container( &ret, DBUS_TYPE_ARRAY, "{sv}", &dict ))
+    {
+        for (i = 0; i < count; ++i)
+        {
+            if (!p_dbus_message_iter_open_container( &dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry )) break;
+            append_string( &entry, sni_properties[i].name );
+            append_property( &entry, icon, i );
+            p_dbus_message_iter_close_container( &dict, &entry );
+        }
+        p_dbus_message_iter_close_container( &ret, &dict );
+    }
+    return reply;
+}
 
 static void notify_owner( struct sni_icon *icon, UINT msg, int x, int y )
 {
@@ -694,7 +728,8 @@ static DBusHandlerResult sni_object_handler( DBusConnection *conn, DBusMessage *
     struct sni_icon *icon = data;   /* one item per connection: the icon is the object user_data */
     int x = 0, y = 0;
 
-    if (!iface || !member || !path) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    if (p_dbus_message_get_type( msg ) != DBUS_MESSAGE_TYPE_METHOD_CALL || !iface || !member || !path)
+        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 
     TRACE( "incoming %s.%s on %s\n", iface, member, path );
 
@@ -718,49 +753,10 @@ static DBusHandlerResult sni_object_handler( DBusConnection *conn, DBusMessage *
         if ((reply = p_dbus_message_new_method_return( msg )))
             p_dbus_message_append_args( reply, DBUS_TYPE_STRING, &sni_introspect_xml, DBUS_TYPE_INVALID );
     }
-    else if (!strcmp( iface, DBUS_PROPS_IFACE ) && !strcmp( member, "Get" ) && icon)
+    else if (!strcmp( iface, DBUS_PROPS_IFACE ) && icon)
     {
-        DBusMessageIter args, ret;
-        const char *piface, *pname;
-
-        if (p_dbus_message_iter_init( msg, &args ) &&
-            p_dbus_message_iter_get_arg_type( &args ) == DBUS_TYPE_STRING)
-        {
-            p_dbus_message_iter_get_basic( &args, &piface );
-            p_dbus_message_iter_next( &args );
-            if (p_dbus_message_iter_get_arg_type( &args ) == DBUS_TYPE_STRING &&
-                !strcmp( piface, SNI_ITEM_IFACE ))
-            {
-                p_dbus_message_iter_get_basic( &args, &pname );
-                if ((reply = p_dbus_message_new_method_return( msg )))
-                {
-                    p_dbus_message_iter_init_append( reply, &ret );
-                    append_property( &ret, icon, pname );
-                }
-            }
-        }
-    }
-    else if (!strcmp( iface, DBUS_PROPS_IFACE ) && !strcmp( member, "GetAll" ) && icon)
-    {
-        DBusMessageIter ret, dict;
-        unsigned int i;
-        if ((reply = p_dbus_message_new_method_return( msg )))
-        {
-            p_dbus_message_iter_init_append( reply, &ret );
-            if (p_dbus_message_iter_open_container( &ret, DBUS_TYPE_ARRAY, "{sv}", &dict ))
-            {
-                for (i = 0; i < ARRAY_SIZE(sni_properties); i++)
-                {
-                    DBusMessageIter e;
-                    if (!p_dbus_message_iter_open_container( &dict, DBUS_TYPE_DICT_ENTRY, NULL, &e ))
-                        continue;
-                    p_dbus_message_iter_append_basic( &e, DBUS_TYPE_STRING, &sni_properties[i] );
-                    append_property( &e, icon, sni_properties[i] );
-                    p_dbus_message_iter_close_container( &dict, &e );
-                }
-                p_dbus_message_iter_close_container( &ret, &dict );
-            }
-        }
+        if (!strcmp( member, "Get" )) reply = get_properties( msg, icon, FALSE );
+        else if (!strcmp( member, "GetAll" )) reply = get_properties( msg, icon, TRUE );
     }
     else if (!strcmp( iface, SNI_ITEM_IFACE ) && icon)
     {

@@ -60,6 +60,14 @@ def check_item(bus, destination):
         return bus.call_sync(destination, "/StatusNotifierItem", interface, method, args,
                              None, Gio.DBusCallFlags.NONE, 3000, None)
 
+    def expect_error(method, args, error):
+        try:
+            call(properties, method, args)
+        except GLib.Error as exc:
+            assert Gio.DBusError.get_remote_error(exc) == "org.freedesktop.DBus.Error." + error, exc
+        else:
+            raise AssertionError(f"{method} {args} succeeded")
+
     xml = call("org.freedesktop.DBus.Introspectable", "Introspect").unpack()[0]
     interface = ET.fromstring(xml).find(f"interface[@name='{item}']")
     declared = {p.get("name"): p.get("type") for p in interface.findall("property")}
@@ -67,10 +75,28 @@ def check_item(bus, destination):
     data = values.unpack()
     assert declared.keys() == data.keys(), declared.keys() ^ data.keys()
     assert declared["WindowId"] == "i" and data["WindowId"] == 0
+    for name in ("OverlayIconPixmap", "AttentionIconPixmap"):
+        assert declared.get(name) == "a(iiay)" and data[name] == [], name
+    for name in ("IconName", "IconThemePath", "OverlayIconName", "AttentionIconName", "AttentionMovieName"):
+        assert declared[name] == "s" and data[name] == "", name
+    width, height, pixels = data["IconPixmap"][0]
+    assert width > 0 and height > 0 and len(pixels) == width * height * 4
+    assert data["ToolTip"] == ("", [], "Tray test", "")
+    assert declared["Menu"] == "o" and data["Menu"] == "/NO_DBUSMENU"
+    assert data["ItemIsMenu"] is False
+    assert data["Title"] == "Tray test" and data["Status"] == "Active"
     for name, signature in declared.items():
         value = call(properties, "Get", GLib.Variant("(ss)", (item, name))).get_child_value(0).get_variant()
         assert value.get_type_string() == signature, name
         assert value.equal(values.lookup_value(name, None)), name
+    assert call(properties, "GetAll", GLib.Variant("(s)", ("",))).get_child_value(0).equal(values)
+    for standard in (properties, "org.freedesktop.DBus.Introspectable"):
+        assert call(properties, "GetAll", GLib.Variant("(s)", (standard,))).unpack() == ({},)
+        expect_error("Get", GLib.Variant("(ss)", (standard, "Title")), "UnknownProperty")
+    expect_error("Get", GLib.Variant("(ss)", (item, "MissingIconPixmap")), "UnknownProperty")
+    expect_error("Get", GLib.Variant("(s)", (item,)), "InvalidArgs")
+    expect_error("GetAll", GLib.Variant("(ss)", (item, "Title")), "InvalidArgs")
+    expect_error("GetAll", GLib.Variant("(s)", ("org.example.Missing",)), "UnknownInterface")
     call(item, "Activate", GLib.Variant("(ii)", (1, 1)))
 
 
