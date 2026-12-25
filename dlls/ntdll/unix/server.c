@@ -1092,7 +1092,7 @@ struct fd_cache_block
 };
 
 static struct fd_cache_block *fd_cache[FD_CACHE_ENTRIES];
-static struct fd_cache_block fd_cache_initial_block;
+static DECLSPEC_ALIGN(8) struct fd_cache_block fd_cache_initial_block;
 
 static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
 {
@@ -1196,7 +1196,7 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
 
     if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return STATUS_INVALID_HANDLE;
 
-    cache.data = InterlockedCompareExchange64( &fd_cache[entry]->entries[idx].data, 0, 0 );
+    cache.data = ReadAcquire64( &fd_cache[entry]->entries[idx].data );
     if (!cache.data) return STATUS_INVALID_HANDLE;
 
     /* if fd type is invalid, fd stores an error value */
