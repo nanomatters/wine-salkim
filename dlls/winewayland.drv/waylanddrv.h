@@ -868,6 +868,23 @@ enum wayland_image_description_status wayland_color_manager_get_image_descriptio
         struct wp_image_description_v1 **description);
 
 /**********************************************************************
+ *          Window activation
+ */
+
+void wayland_activation_set_serial(enum wayland_activation_serial_kind kind,
+                                   HWND hwnd, uint32_t serial);
+void wayland_activation_clear_serial(enum wayland_activation_serial_kind kind, HWND hwnd);
+uint32_t wayland_activation_get_serial(HWND hwnd);
+uint32_t wayland_activation_get_input_serial(HWND hwnd);
+void wayland_request_activation(HWND target, struct wayland_surface *requester,
+                                BOOL foreground, uint32_t serial, BOOL set_app_id);
+void wayland_activation_apply_token(struct wayland_win_data *data, const char *token,
+                                    BOOL defer);
+void wayland_activation_apply_pending(struct wayland_win_data *data, BOOL foreground);
+char *wayland_take_process_activation_token(void);
+BOOL wayland_process_activation_token_pending(void);
+
+/**********************************************************************
  *          Wayland surface
  */
 
@@ -992,18 +1009,6 @@ void wayland_surface_assign_icon(struct wayland_surface *surface);
 void wayland_surface_set_icon_buffer(struct wayland_surface *surface, UINT type, const ICONINFO *ii);
 void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UINT flags);
 UINT32 wayland_alpha_multiplier(BYTE alpha, UINT flags);
-void wayland_activation_set_serial(enum wayland_activation_serial_kind kind,
-                                   HWND hwnd, uint32_t serial);
-void wayland_activation_clear_serial(enum wayland_activation_serial_kind kind, HWND hwnd);
-uint32_t wayland_activation_get_serial(HWND hwnd);
-uint32_t wayland_activation_get_input_serial(HWND hwnd);
-void wayland_request_activation(HWND target, struct wayland_surface *requester,
-                                BOOL foreground, uint32_t serial, BOOL set_app_id);
-void wayland_activation_apply_token(struct wayland_win_data *data, const char *token,
-                                    BOOL defer);
-void wayland_activation_apply_pending(struct wayland_win_data *data, BOOL foreground);
-char *wayland_take_process_activation_token(void);
-BOOL wayland_process_activation_token_pending(void);
 void wayland_surface_shortcut_control(struct wayland_surface *surface, BOOL inhibit);
 void wayland_surface_sync_alpha(struct wayland_surface *surface);
 BOOL wayland_is_popup_menu_class(HWND hwnd);

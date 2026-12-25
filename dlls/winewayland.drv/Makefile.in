@@ -32,6 +32,7 @@ SOURCES = \
 	vulkan.c \
 	vulkan_x11_proxy.c \
 	wayland.c \
+	wayland_activation.c \
 	wayland_data_device.c \
 	wayland_data_formats.c \
 	wayland_data_transfer.c \
