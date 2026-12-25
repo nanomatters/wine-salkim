@@ -924,6 +924,21 @@ void wayland_surface_coords_to_window(struct wayland_surface *surface,
                                       int *window_x, int *window_y);
 
 /**********************************************************************
+ *          Cross-process surfaces
+ */
+
+BOOL wayland_hwnd_dmabuf_surface_coords_to_screen(struct wl_surface *wl_surface,
+                                                   double surface_x, double surface_y,
+                                                   POINT *screen, RECT *input_rect, BOOL floor_coords);
+BOOL wayland_surface_has_hwnd_dmabuf_content(struct wayland_surface *surface);
+BOOL wayland_surface_has_direct_dmabuf_content(struct wayland_surface *surface);
+void wayland_surface_prepare_direct_dmabuf_shm_commit(struct wayland_surface *surface);
+void wayland_surface_finish_direct_dmabuf_shm_commit(struct wayland_surface *surface);
+void wayland_surface_reannounce_hwnd_dmabuf_consumers(struct wayland_surface *surface);
+void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface);
+void wayland_surface_dispatch_dmabuf(HWND hwnd, UINT32 serial);
+
+/**********************************************************************
  *          Wayland surface
  */
 
@@ -959,20 +974,11 @@ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, R
                                           enum wayland_surface_config_state state,
                                           BOOL preserve_fullscreen_size);
 void wayland_surface_update_toplevel_parent(struct wayland_surface *surface);
-BOOL wayland_hwnd_dmabuf_surface_coords_to_screen(struct wl_surface *wl_surface,
-                                                   double surface_x, double surface_y,
-                                                   POINT *screen, RECT *input_rect, BOOL floor_coords);
 BOOL wayland_surface_get_max_track_size(struct wayland_surface *surface, SIZE *size);
-BOOL wayland_surface_has_hwnd_dmabuf_content(struct wayland_surface *surface);
-BOOL wayland_surface_has_direct_dmabuf_content(struct wayland_surface *surface);
 BOOL wayland_surface_client_is_unmaskable(struct wayland_surface *surface);
 void wayland_surface_sync_window_regions(struct wayland_surface *surface,
                                          struct window_surface *window_surface, DWORD exstyle);
 BOOL wayland_surface_attach_transparent_carrier(struct wayland_surface *surface);
-void wayland_surface_prepare_direct_dmabuf_shm_commit(struct wayland_surface *surface);
-void wayland_surface_finish_direct_dmabuf_shm_commit(struct wayland_surface *surface);
-void wayland_surface_reannounce_hwnd_dmabuf_consumers(struct wayland_surface *surface);
-void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface);
 struct wayland_client_surface *wayland_client_surface_create(HWND hwnd);
 struct wl_surface *wayland_client_surface_prepare_direct_promotion(struct client_surface *client,
                                                                    HWND hwnd, const char **reason);
@@ -1156,7 +1162,6 @@ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
 void ensure_window_surface_contents(HWND hwnd, struct wayland_client_surface *presented);
 BOOL wayland_surface_monitor_fd(struct wayland_surface *surface, int fd);
 void wayland_surface_unmonitor_fd(int fd);
-void wayland_surface_dispatch_dmabuf(HWND hwnd, UINT32 serial);
 void wayland_window_init(void);
 void wayland_window_remove_output(struct wl_output *output);
 void wayland_window_update_outputs(void);

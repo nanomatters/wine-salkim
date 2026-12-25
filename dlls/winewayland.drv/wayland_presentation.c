@@ -33,7 +33,6 @@
 #define WIN32_NO_STATUS
 
 #include "wayland_surface.h"
-#include "dmabuf.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);

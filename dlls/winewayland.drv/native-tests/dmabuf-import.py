@@ -14,15 +14,17 @@ def main():
     here = Path(__file__).resolve().parent
     out = args.build_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    source = (here.parent / "wayland_surface.c").read_text()
+    source = (here.parent / "wayland_dmabuf.c").read_text()
     start = source.index("static BOOL wayland_hwnd_dmabuf_desc_is_shm(")
     function = source.index("static struct wl_buffer *wayland_hwnd_dmabuf_reimport_wl_buffer(", start)
     end = source.index("\n}\n", function) + 3
     (out / "import.inc").write_text(source[start:end])
+    source = (here.parent / "wayland_surface.c").read_text()
     functions = []
-    for name in ("wayland_surface_fill_carrier", "wayland_surface_attach_client_carrier",
-                 "wayland_surface_commit_dmabuf_children"):
-        start = source.index("static void " + name + "(")
+    for signature in ("static void wayland_surface_fill_carrier(",
+                      "static void wayland_surface_attach_client_carrier(",
+                      "void wayland_surface_commit_dmabuf_children("):
+        start = source.index(signature)
         functions.append(source[start:source.index("\n}\n", start) + 3])
     (out / "carrier.inc").write_text("\n".join(functions))
     start = source.index("static BOOL wayland_client_surface_is_unmaskable(")
