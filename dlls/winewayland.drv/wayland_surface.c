@@ -411,7 +411,6 @@ struct wayland_hwnd_dmabuf_surface
     struct wayland_hwnd_dmabuf_buffer *current;
     struct wl_list buffers;
     struct wl_list slices;
-    UINT frame_seq;
     UINT slice_count;
     BOOL current_committed;
     BOOL logged_first_attach;
@@ -5495,7 +5494,6 @@ static void wayland_hwnd_dmabuf_set_frame(struct wayland_hwnd_dmabuf_surface *su
     wayland_hwnd_dmabuf_consume_acquire_fence(buffer);
     buffer->acquire_fd = acquire_fd;
     surface->current = buffer;
-    surface->frame_seq = desc->frame_seq;
     surface->layered_composite =
             (desc->flags & HWND_DMABUF_FLAG_LAYERED_COMPOSITE) != 0;
     surface->current_committed = FALSE;
