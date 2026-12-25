@@ -1,0 +1,87 @@
+/* Exercise cross-process clipping and slice reduction without a compositor. */
+#include "../wayland_dmabuf_geometry.c"
+#include <assert.h>
+
+static void test_slice_coverage(void)
+{
+    struct wayland_hwnd_dmabuf_surface surface = {0};
+    RECT rects[9], *cover;
+    unsigned int mask, count, input_count, covered, i;
+    int x, y;
+
+    /* Reuse one surface across every 3x3 mask, including holes and disjoint regions. */
+    for (mask = 1; mask < 512; ++mask)
+    {
+        input_count = 0;
+        for (i = 0; i < 9; ++i)
+        {
+            if (!(mask & (1u << i))) continue;
+            x = (int)(i % 3) - 1;
+            y = (int)(i / 3) - 1;
+            rects[input_count++] = (RECT){x, y, x + 1, y + 1};
+        }
+
+        count = input_count;
+        cover = wayland_hwnd_dmabuf_surface_get_slice_rects(&surface, rects, &count);
+        assert(cover && count && count <= input_count);
+        if (mask == 511) assert(count == 1);
+        covered = 0;
+        for (i = 0; i < count; ++i)
+        {
+            assert(!IsRectEmpty(&cover[i]));
+            assert(cover[i].left >= -1 && cover[i].right <= 2);
+            assert(cover[i].top >= -1 && cover[i].bottom <= 2);
+            for (y = cover[i].top; y < cover[i].bottom; ++y)
+                for (x = cover[i].left; x < cover[i].right; ++x)
+                {
+                    unsigned int bit = 1u << ((y + 1) * 3 + x + 1);
+
+                    assert(!(covered & bit));
+                    covered |= bit;
+                }
+        }
+        assert(covered == mask);
+        assert(wayland_hwnd_dmabuf_surface_get_slice_rects(&surface, rects, &input_count) == cover);
+        assert(input_count == count);
+    }
+    free(surface.slice_source_rects);
+    free(surface.slice_cover_rects);
+}
+
+static void test_hosted_geometry(void)
+{
+    struct wayland_hwnd_dmabuf_surface container =
+    {
+        .host_visible_rect = {8, 12, 108, 92}, .host_dest_width = 125, .host_dest_height = 100,
+        .host_client_x = 4, .host_client_y = 6,
+    };
+    struct wayland_hwnd_dmabuf_buffer buffer = {.width = 158, .height = 160};
+    struct wayland_hwnd_dmabuf_surface child = {.current = &buffer, .host_surface = TRUE};
+    hwnd_dmabuf_frame_info_t info = {.window = {-10, 5, 73, 91}, .client = {-8, 9, 71, 89}};
+    struct wayland_hwnd_dmabuf_geometry geometry;
+    RECT visible = {14, 4, 81, 81};
+
+    /* A 2x client buffer clipped on the left and bottom, on a 125% host. */
+    assert(wayland_hwnd_dmabuf_surface_compute_hosted_geometry(&container, &child, &info, &geometry));
+    assert(geometry.x == 0 && geometry.y == 3 && geometry.width == 84 && geometry.height == 97);
+    assert(geometry.source_x == 24 && geometry.source_y == 0);
+    assert(geometry.source_width == 134 && geometry.source_height == 154);
+    assert(EqualRect(&geometry.host_visible_rect, &visible));
+
+    /* GDI uses window coordinates and clips an oversized backing buffer. */
+    child.gdi_overlay = TRUE;
+    assert(wayland_hwnd_dmabuf_surface_compute_hosted_geometry(&container, &child, &info, &geometry));
+    assert(geometry.x == 0 && geometry.y == 0 && geometry.width == 87 && geometry.height == 100);
+    assert(geometry.source_x == 14 && geometry.source_y == 1);
+    assert(geometry.source_width == 69 && geometry.source_height == 80);
+
+    container.host_visible_rect.left = 77;
+    assert(!wayland_hwnd_dmabuf_surface_compute_hosted_geometry(&container, &child, &info, &geometry));
+}
+
+int main(void)
+{
+    test_slice_coverage();
+    test_hosted_geometry();
+    return 0;
+}

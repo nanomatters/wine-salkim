@@ -79,9 +79,9 @@ timing-check:
 # Exercise the driver's actual Wayland callbacks with generated protocol headers.
 callback_tests := touch pointer cursor seat clipboard keymap text-input transfer
 keymap-check: LDLIBS += -lxkbcommon
-.PHONY: callback-check shape-check $(addsuffix -check,$(callback_tests))
+.PHONY: callback-check shape-check dmabuf-geometry-check $(addsuffix -check,$(callback_tests))
 callback-check: $(addsuffix -check,$(callback_tests))
-shape-check $(addsuffix -check,$(callback_tests)): %-check:
+shape-check dmabuf-geometry-check $(addsuffix -check,$(callback_tests)): %-check:
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(filter-out -Wextra,$(CFLAGS)) -DWINE_UNIX_LIB -DWINE_NO_DEBUG_MSGS \
 	    -DWINE_NO_TRACE_MSGS -Wno-unused-but-set-variable -Wno-unused-const-variable \

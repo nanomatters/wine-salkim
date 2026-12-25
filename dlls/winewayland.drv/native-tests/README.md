@@ -71,7 +71,7 @@ game performance test.
 With a configured Wine build and generated Wayland headers, run
 
 ```sh
-make -C dlls/winewayland.drv/native-tests callback-check shape-check \
+make -C dlls/winewayland.drv/native-tests callback-check shape-check dmabuf-geometry-check \
     WINE_OBJDIR=/path/to/wine-build WINE_SRCDIR=/path/to/wine-source
 ```
 
@@ -80,6 +80,8 @@ contacts, seat removal and clipboard MIME selection through the driver code.
 The keymap probe uses libxkbcommon and a German layout to check dead key
 names and accent composition with the C.UTF-8 compose table.
 The shape probe compares every mask byte and clipped edges with a pixel loop.
+The DMA-BUF geometry probe checks slice coverage and reuse for every nonempty
+3×3 mask and verifies hosted client and GDI clipping on a scaled surface.
 For GCC AddressSanitizer, add `--param=asan-globals=0` to `CFLAGS` to keep
 unused listener tables from pulling unrelated Wine entry points into the probes.
 
