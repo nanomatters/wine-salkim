@@ -1138,11 +1138,8 @@ static const struct wl_buffer_listener wayland_hwnd_dmabuf_slice_buffer_listener
     wayland_hwnd_dmabuf_slice_buffer_handle_release
 };
 
-static BOOL wayland_hwnd_dmabuf_desc_is_shm(const hwnd_dmabuf_frame_desc_t *desc);
-static struct wl_buffer *wayland_hwnd_dmabuf_create_shm_wl_buffer(
-        struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd);
-static struct wl_buffer *wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(
-        struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd, BOOL *rejected);
+static struct wl_buffer *wayland_hwnd_dmabuf_reimport_wl_buffer(
+        const struct wayland_hwnd_dmabuf_buffer *buffer);
 static BOOL wayland_hwnd_dmabuf_prepare_frame_sync(
         struct wayland_hwnd_dmabuf_surface *surface,
         struct wayland_hwnd_dmabuf_frame_sync *sync);
@@ -1174,23 +1171,6 @@ static void wayland_hwnd_dmabuf_buffer_commit_syncobj_ref(
 {
     InterlockedIncrement(&buffer->commit_refs);
     InterlockedExchange(&buffer->ignore_wl_release, TRUE);
-}
-
-static struct wl_buffer *wayland_hwnd_dmabuf_buffer_create_slice_wl_buffer(
-        struct wayland_hwnd_dmabuf_buffer *buffer)
-{
-    struct wl_buffer *wl_buffer;
-    int fd;
-
-    if (buffer->data_fd < 0) return NULL;
-    if ((fd = dup(buffer->data_fd)) < 0) return NULL;
-
-    if (wayland_hwnd_dmabuf_desc_is_shm(&buffer->desc))
-        wl_buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(buffer->surface, &buffer->desc, fd);
-    else
-        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(buffer->surface, &buffer->desc, fd, NULL);
-    close(fd);
-    return wl_buffer;
 }
 
 static void wayland_hwnd_dmabuf_slice_destroy(struct wayland_hwnd_dmabuf_slice *slice)
@@ -1626,7 +1606,7 @@ static BOOL wayland_hwnd_dmabuf_surface_attach_slices(
         }
         else
         {
-            if (!(commit->wl_buffer = wayland_hwnd_dmabuf_buffer_create_slice_wl_buffer(buffer)))
+            if (!(commit->wl_buffer = wayland_hwnd_dmabuf_reimport_wl_buffer(buffer)))
                 goto done;
             if (!(commit->slice_buffer = calloc(1, sizeof(*commit->slice_buffer))))
                 goto done;
@@ -5231,6 +5211,26 @@ done:
     return import.buffer;
 }
 
+static struct wl_buffer *wayland_hwnd_dmabuf_create_wl_buffer(
+        struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd, BOOL *rejected)
+{
+    if (wayland_hwnd_dmabuf_desc_is_shm(desc))
+        return wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, desc, fd);
+    return wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(surface, desc, fd, rejected);
+}
+
+static struct wl_buffer *wayland_hwnd_dmabuf_reimport_wl_buffer(
+        const struct wayland_hwnd_dmabuf_buffer *buffer)
+{
+    struct wl_buffer *wl_buffer;
+    int fd;
+
+    if (buffer->data_fd < 0 || (fd = dup(buffer->data_fd)) < 0) return NULL;
+    wl_buffer = wayland_hwnd_dmabuf_create_wl_buffer(buffer->surface, &buffer->desc, fd, NULL);
+    close(fd);
+    return wl_buffer;
+}
+
 /* Build a wl_buffer wrapping the producer fd plus its tracking buffer, cached on the
  * surface. Does not close fd (caller owns it). Returns NULL on failure. */
 static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_create_buffer(
@@ -5244,11 +5244,7 @@ static struct wayland_hwnd_dmabuf_buffer *wayland_hwnd_dmabuf_create_buffer(
     if (fd < 0) return NULL;
     if ((data_fd = dup(fd)) < 0) return NULL;
 
-    if (wayland_hwnd_dmabuf_desc_is_shm(desc))
-        wl_buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, desc, fd);
-    else
-        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(surface, desc, fd, rejected);
-    if (!wl_buffer)
+    if (!(wl_buffer = wayland_hwnd_dmabuf_create_wl_buffer(surface, desc, fd, rejected)))
     {
         close(data_fd);
         return NULL;
@@ -5289,7 +5285,6 @@ static BOOL wayland_hwnd_dmabuf_buffer_enable_wl_release(
         struct wayland_hwnd_dmabuf_buffer *buffer)
 {
     struct wl_buffer *wl_buffer;
-    int fd;
 
     if (!ReadAcquire(&buffer->ignore_wl_release)) return TRUE;
     if (InterlockedCompareExchange(&buffer->commit_refs, 0, 0) ||
@@ -5298,13 +5293,7 @@ static BOOL wayland_hwnd_dmabuf_buffer_enable_wl_release(
     wayland_syncobj_buffer_destroy_wayland(buffer->syncobj);
     wayland_syncobj_buffer_destroy(buffer->syncobj);
     buffer->syncobj = NULL;
-    if ((fd = dup(buffer->data_fd)) < 0) return FALSE;
-    if (wayland_hwnd_dmabuf_desc_is_shm(&buffer->desc))
-        wl_buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(buffer->surface, &buffer->desc, fd);
-    else
-        wl_buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(buffer->surface, &buffer->desc, fd, NULL);
-    close(fd);
-    if (!wl_buffer) return FALSE;
+    if (!(wl_buffer = wayland_hwnd_dmabuf_reimport_wl_buffer(buffer))) return FALSE;
 
     if (buffer->wl_buffer) wl_buffer_destroy(buffer->wl_buffer);
     buffer->wl_buffer = wl_buffer;

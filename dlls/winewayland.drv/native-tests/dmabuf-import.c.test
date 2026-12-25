@@ -25,6 +25,13 @@ static struct
 } process_wayland;
 
 struct wayland_hwnd_dmabuf_surface { HWND hwnd; };
+struct wayland_hwnd_dmabuf_buffer
+{
+    struct wayland_hwnd_dmabuf_surface *surface;
+    hwnd_dmabuf_frame_desc_t desc;
+    int data_fd;
+};
+
 static BOOL wayland_shm_supports_fourcc(uint32_t fourcc) { return FALSE; }
 #undef WARN
 #define WARN(...) ((void)0)
@@ -119,6 +126,16 @@ static void global(void *data, struct wl_registry *registry, unsigned int name, 
         process_wayland.wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
 }
 
+static void test_reimport(struct wayland_hwnd_dmabuf_surface *surface, const hwnd_dmabuf_frame_desc_t *desc, int fd)
+{
+    struct wayland_hwnd_dmabuf_buffer cached = { .surface = surface, .desc = *desc, .data_fd = fd };
+    struct wl_buffer *buffer;
+
+    assert((buffer = wayland_hwnd_dmabuf_reimport_wl_buffer(&cached)));
+    wl_buffer_destroy(buffer);
+    assert(fcntl(fd, F_GETFD) >= 0);
+}
+
 static void test_shm_import(struct wayland_hwnd_dmabuf_surface *surface)
 {
     hwnd_dmabuf_frame_desc_t desc = { .width = 2, .height = 2, .stride = 8, .offset = 16,
@@ -128,13 +145,12 @@ static void test_shm_import(struct wayland_hwnd_dmabuf_surface *surface)
 
     /* The second slot must fit in full, including its offset into the file. */
     assert(fd >= 0 && !ftruncate(fd, 31));
-    assert(!wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, &desc, fd));
+    assert(!wayland_hwnd_dmabuf_create_wl_buffer(surface, &desc, fd, NULL));
     assert(!ftruncate(fd, 32));
-    assert((buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, &desc, fd)));
+    assert((buffer = wayland_hwnd_dmabuf_create_wl_buffer(surface, &desc, fd, NULL)));
     wl_buffer_destroy(buffer);
     desc.offset = 0;
-    assert((buffer = wayland_hwnd_dmabuf_create_shm_wl_buffer(surface, &desc, fd)));
-    wl_buffer_destroy(buffer);
+    test_reimport(surface, &desc, fd);
     close(fd);
 }
 
@@ -171,14 +187,13 @@ static void test_import(void)
     assert((fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0);
 
     /* A missing fd is a cache miss. Only a negative reply is an import failure. */
-    assert(!wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, -1, &rejected) && !rejected);
-    assert(!wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, fd, &rejected) && rejected);
+    assert(!wayland_hwnd_dmabuf_create_wl_buffer(&surface, &desc, -1, &rejected) && !rejected);
+    assert(!wayland_hwnd_dmabuf_create_wl_buffer(&surface, &desc, fd, &rejected) && rejected);
     rejected = FALSE;
-    assert((buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, fd, &rejected)) && !rejected);
+    assert((buffer = wayland_hwnd_dmabuf_create_wl_buffer(&surface, &desc, fd, &rejected)) && !rejected);
     wl_buffer_destroy(buffer);
     desc.flags = 0;
-    assert((buffer = wayland_hwnd_dmabuf_create_dmabuf_wl_buffer(&surface, &desc, fd, &rejected)) && !rejected);
-    wl_buffer_destroy(buffer);
+    test_reimport(&surface, &desc, fd);
     close(fd);
     zwp_linux_dmabuf_v1_destroy(process_wayland.zwp_linux_dmabuf_v1);
     wl_registry_destroy(registry);
