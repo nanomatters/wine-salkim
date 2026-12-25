@@ -1205,9 +1205,12 @@ typedef volatile struct
     object_shm_t         shm;              /* object shared data */
 } shared_object_t;
 
+#define FILE_COMPLETION_SLOTS 16384
+
 typedef volatile struct
 {
     struct user_entry user_entries[MAX_USER_HANDLES];
+    LONG              file_completion_generation[FILE_COMPLETION_SLOTS];
 } session_shm_t;
 
 /****************************************************************/
@@ -1782,6 +1785,7 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
     int          cacheable;     /* can fd be cached in the client? */
     unsigned int access;        /* file access rights */
     unsigned int options;       /* file open options */
+    int          completion_cookie; /* nonzero for a cached file without a completion port */
 @END
 enum server_fd_type
 {

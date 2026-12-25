@@ -1189,9 +1189,12 @@ typedef volatile struct
     object_shm_t         shm;
 } shared_object_t;
 
+#define FILE_COMPLETION_SLOTS 16384
+
 typedef volatile struct
 {
     struct user_entry user_entries[MAX_USER_HANDLES];
+    LONG              file_completion_generation[FILE_COMPLETION_SLOTS];
 } session_shm_t;
 
 
@@ -2063,6 +2066,8 @@ struct get_handle_fd_reply
     int          cacheable;
     unsigned int access;
     unsigned int options;
+    int          completion_cookie;
+    char __pad_28[4];
 };
 enum server_fd_type
 {
@@ -7622,6 +7627,6 @@ union generic_reply
     struct get_image_section_fd_reply get_image_section_fd_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 963
+#define SERVER_PROTOCOL_VERSION 964
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

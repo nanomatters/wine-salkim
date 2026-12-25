@@ -4324,6 +4324,49 @@ static void _test_completion_flags(unsigned line, HANDLE handle, DWORD expected_
     ok_(__FILE__,line)((info.Flags & expected_flags) == expected_flags, "got %08lx\n", info.Flags);
 }
 
+static void test_late_completion_port(void)
+{
+    HANDLE file, duplicate, port, event;
+    OVERLAPPED ov = {0}, *packet;
+    ULONG_PTR key;
+    DWORD count;
+    char data = 'a';
+    BOOL ret;
+
+    if (!(file = create_temp_file(FILE_FLAG_OVERLAPPED))) return;
+    ov.hEvent = event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    ret = WriteFile(file, &data, 1, &count, &ov);
+    ok(ret || GetLastError() == ERROR_IO_PENDING, "WriteFile failed, error %lu.\n", GetLastError());
+    ret = GetOverlappedResult(file, &ov, &count, TRUE);
+    ok(ret && count == 1, "Unexpected write result %d, count %lu.\n", ret, count);
+
+    /* Associate the port through a different handle after the first I/O. */
+    ret = DuplicateHandle(GetCurrentProcess(), file, GetCurrentProcess(), &duplicate,
+                          0, FALSE, DUPLICATE_SAME_ACCESS);
+    ok(ret, "DuplicateHandle failed, error %lu.\n", GetLastError());
+    if (!ret) goto done;
+    port = CreateIoCompletionPort(duplicate, NULL, CKEY_FIRST, 0);
+    ok(!!port, "CreateIoCompletionPort failed, error %lu.\n", GetLastError());
+    CloseHandle(duplicate);
+    if (!port) goto done;
+
+    ResetEvent(event);
+    data = 0;
+    ret = ReadFile(file, &data, 1, &count, &ov);
+    ok(ret || GetLastError() == ERROR_IO_PENDING, "ReadFile failed, error %lu.\n", GetLastError());
+    ret = GetOverlappedResult(file, &ov, &count, TRUE);
+    ok(ret && count == 1 && data == 'a', "Unexpected read result %d, count %lu, data %#x.\n", ret, count, data);
+    ret = GetQueuedCompletionStatus(port, &count, &key, &packet, 1000);
+    ok(ret, "GetQueuedCompletionStatus failed, error %lu.\n", GetLastError());
+    if (ret)
+        ok(count == 1 && key == CKEY_FIRST && packet == &ov,
+           "Unexpected packet, count %lu, key %#Ix, overlapped %p.\n", count, key, packet);
+    CloseHandle(port);
+done:
+    CloseHandle(event);
+    CloseHandle(file);
+}
+
 static void test_file_completion_information(void)
 {
     DECLSPEC_ALIGN(TEST_OVERLAPPED_READ_SIZE) static unsigned char aligned_buf[TEST_OVERLAPPED_READ_SIZE];
@@ -7506,6 +7549,7 @@ START_TEST(file)
     test_file_link_information(FileLinkInformationEx);
     test_file_link_information_ex();
     test_file_disposition_information();
+    test_late_completion_port();
     test_file_completion_information();
     test_file_id_information();
     test_file_access_information();

@@ -749,7 +749,7 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
                             timeout_t abs_timeout, struct context_data *context, struct user_apc *user_apc )
 {
     unsigned int ret;
-    int cookie;
+    unsigned int cookie;
     struct thread_data *data = get_thread_data();
     obj_handle_t apc_handle = 0;
     BOOL suspend_context = !!context;
@@ -1085,14 +1085,63 @@ C_ASSERT( sizeof(union fd_cache_entry) == sizeof(LONG64) );
 #define FD_CACHE_BLOCK_SIZE  (65536 / sizeof(union fd_cache_entry))
 #define FD_CACHE_ENTRIES     128
 
-static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
-static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
+struct fd_cache_block
+{
+    union fd_cache_entry entries[FD_CACHE_BLOCK_SIZE];
+    LONG completion_cookies[FD_CACHE_BLOCK_SIZE];
+};
+
+static struct fd_cache_block *fd_cache[FD_CACHE_ENTRIES];
+static struct fd_cache_block fd_cache_initial_block;
 
 static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
 {
     unsigned int idx = (wine_server_obj_handle(handle) >> 2) - 1;
     *entry = idx / FD_CACHE_BLOCK_SIZE;
     return idx % FD_CACHE_BLOCK_SIZE;
+}
+
+static const volatile LONG *file_completion_generation;
+
+static void map_file_completion_generation(void)
+{
+    static const WCHAR nameW[] =
+    {
+        '\\','K','e','r','n','e','l','O','b','j','e','c','t','s','\\',
+        '_','_','w','i','n','e','_','s','e','s','s','i','o','n',0
+    };
+    UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+    OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, &name };
+    size_t offset = offsetof( session_shm_t, file_completion_generation );
+    size_t start = offset & ~(sysconf( _SC_PAGESIZE ) - 1);
+    int fd, needs_close;
+    HANDLE section;
+    void *ptr;
+
+    if (NtOpenSection( &section, SECTION_MAP_READ, &attr )) return;
+    if (!server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL ))
+    {
+        ptr = mmap( NULL, sizeof(session_shm_t) - start, PROT_READ, MAP_SHARED, fd, start );
+        if (ptr != MAP_FAILED) file_completion_generation = (const LONG *)((char *)ptr + offset - start);
+        if (needs_close) close( fd );
+    }
+    NtClose( section );
+}
+
+/* Check at completion time, since another process may have associated a port during I/O. */
+BOOL server_fd_has_no_completion( HANDLE handle )
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    unsigned int entry, idx = handle_to_index( handle, &entry );
+    int cookie;
+
+    if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return FALSE;
+    if (!(cookie = ReadAcquire( &fd_cache[entry]->completion_cookies[idx] ))) return FALSE;
+    pthread_once( &once, map_file_completion_generation );
+    if (!file_completion_generation) return FALSE;
+    cookie--;
+    return ReadAcquire( &file_completion_generation[cookie % FILE_COMPLETION_SLOTS] )
+           == cookie / FILE_COMPLETION_SLOTS;
 }
 
 
@@ -1102,7 +1151,7 @@ static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
  * Caller must hold fd_cache_mutex.
  */
 static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
-                            unsigned int access, unsigned int options )
+                            unsigned int access, unsigned int options, int completion_cookie )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
     union fd_cache_entry cache;
@@ -1115,11 +1164,10 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
 
     if (!fd_cache[entry])  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) fd_cache[0] = fd_cache_initial_block;
+        if (!entry) fd_cache[0] = &fd_cache_initial_block;
         else
         {
-            void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry),
-                                         PROT_READ | PROT_WRITE );
+            void *ptr = anon_mmap_alloc( sizeof(struct fd_cache_block), PROT_READ | PROT_WRITE );
             if (ptr == MAP_FAILED) return FALSE;
             fd_cache[entry] = ptr;
         }
@@ -1130,7 +1178,8 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
     cache.s.type = type;
     cache.s.access = access;
     cache.s.options = options;
-    cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, cache.data );
+    if (completion_cookie) WriteRelease( &fd_cache[entry]->completion_cookies[idx], completion_cookie );
+    cache.data = interlocked_xchg64( &fd_cache[entry]->entries[idx].data, cache.data );
     assert( !cache.s.fd );
     return TRUE;
 }
@@ -1147,7 +1196,7 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
 
     if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return STATUS_INVALID_HANDLE;
 
-    cache.data = InterlockedCompareExchange64( &fd_cache[entry][idx].data, 0, 0 );
+    cache.data = InterlockedCompareExchange64( &fd_cache[entry]->entries[idx].data, 0, 0 );
     if (!cache.data) return STATUS_INVALID_HANDLE;
 
     /* if fd type is invalid, fd stores an error value */
@@ -1172,7 +1221,9 @@ static int remove_fd_from_cache( HANDLE handle )
     if (entry < FD_CACHE_ENTRIES && fd_cache[entry])
     {
         union fd_cache_entry cache;
-        cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
+        if (fd_cache[entry]->completion_cookies[idx])
+            WriteRelease( &fd_cache[entry]->completion_cookies[idx], 0 );
+        cache.data = interlocked_xchg64( &fd_cache[entry]->entries[idx].data, 0 );
         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
     }
 
@@ -1217,13 +1268,13 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                     assert( wine_server_ptr_handle(fd_handle) == handle );
                     *needs_close = (!reply->cacheable ||
                                     !add_fd_to_cache( handle, fd, reply->type,
-                                                      reply->access, reply->options ));
+                                                      reply->access, reply->options, reply->completion_cookie ));
                 }
                 else ret = STATUS_TOO_MANY_OPENED_FILES;
             }
             else if (reply->cacheable)
             {
-                add_fd_to_cache( handle, ret, FD_TYPE_INVALID, 0, 0 );
+                add_fd_to_cache( handle, ret, FD_TYPE_INVALID, 0, 0, 0 );
             }
         }
         SERVER_END_REQ;

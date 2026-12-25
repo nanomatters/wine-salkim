@@ -3086,10 +3086,35 @@ struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key )
     return fd->completion ? (struct completion *)grab_object( fd->completion ) : NULL;
 }
 
+/* Duplicate and inherited handles share the same poll slot. Reserve zero for the server path. */
+static int get_completion_cookie( struct fd *fd )
+{
+    unsigned int slot = fd->poll_index;
+    unsigned int generation;
+
+    if (!fd->cacheable || fd->completion || !is_fd_overlapped( fd )) return 0;
+    if (!shared_session || slot >= FILE_COMPLETION_SLOTS) return 0;
+    generation = shared_session->file_completion_generation[slot];
+    if (generation >= INT_MAX / FILE_COMPLETION_SLOTS) return 0;
+    return generation * FILE_COMPLETION_SLOTS + slot + 1;
+}
+
+static void invalidate_completion_cookie( struct fd *fd )
+{
+    unsigned int slot = fd->poll_index;
+    volatile LONG *generation;
+
+    if (!shared_session || slot >= FILE_COMPLETION_SLOTS) return;
+    generation = &shared_session->file_completion_generation[slot];
+    /* Never let an old cookie become valid again after slot reuse. */
+    if (*generation < INT_MAX / FILE_COMPLETION_SLOTS) WriteRelease( generation, *generation + 1 );
+}
+
 void fd_copy_completion( struct fd *src, struct fd *dst )
 {
     assert( !dst->completion );
     dst->completion = fd_get_completion( src, &dst->comp_key );
+    if (dst->completion) invalidate_completion_cookie( dst );
     dst->comp_flags = src->comp_flags;
 }
 
@@ -3192,6 +3217,7 @@ DECL_HANDLER(get_handle_fd)
             reply->type = fd->fd_ops->get_fd_type( fd );
             reply->options = fd->options;
             reply->access = get_handle_access( current->process, req->handle );
+            if (reply->type == FD_TYPE_FILE) reply->completion_cookie = get_completion_cookie( fd );
             send_client_fd( current->process, unix_fd, req->handle );
         }
         release_object( fd );
@@ -3429,6 +3455,7 @@ DECL_HANDLER(set_completion_info)
         if (is_fd_overlapped( fd ) && !fd->completion)
         {
             fd->completion = get_completion_obj( current->process, req->chandle, IO_COMPLETION_MODIFY_STATE );
+            if (fd->completion) invalidate_completion_cookie( fd );
             fd->comp_key = req->ckey;
             set_fd_signaled( fd, 1 );
         }
