@@ -40,7 +40,7 @@ def main():
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     repo = here.parents[2]
-    surface = (args.surface_source or here.parent / "wayland_surface.c").read_text()
+    surface = (args.surface_source or here.parent / "wayland_presentation.c").read_text()
     header = (repo / "include/wine/gdi_driver.h").read_text()
     types = [definition(header, "client_surface_presentation_flags", "enum"),
              definition(header, "client_surface_presentation_timing", "struct")]
