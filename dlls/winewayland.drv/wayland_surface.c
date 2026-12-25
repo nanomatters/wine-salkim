@@ -4740,28 +4740,20 @@ wayland_hwnd_dmabuf_surface_apply_slices(struct wayland_hwnd_dmabuf_surface *sur
         struct wl_surface *sibling, const struct wayland_hwnd_dmabuf_slice_geometry *layout,
         unsigned int count, BOOL attach_frame, struct wayland_hwnd_dmabuf_frame_sync *frame_sync)
 {
-    BOOL layout_matches = wayland_hwnd_dmabuf_surface_slice_layout_matches(
-            surface, sibling, layout, count);
-
-    if (layout_matches)
+    if (wayland_hwnd_dmabuf_surface_slice_layout_matches(surface, sibling, layout, count))
     {
         struct wayland_hwnd_dmabuf_slice *slice =
                 wl_container_of(surface->slices.prev, slice, link);
 
         surface->stack_bottom = slice->wl_surface;
+        if (!attach_frame) return WAYLAND_HWNDDMABUF_CONFIGURE_NOOP;
     }
-    if (layout_matches && !attach_frame) return WAYLAND_HWNDDMABUF_CONFIGURE_NOOP;
-
-    if (!layout_matches &&
-        !wayland_hwnd_dmabuf_surface_apply_slice_layout(surface, layout, count, sibling))
+    else if (!wayland_hwnd_dmabuf_surface_apply_slice_layout(surface, layout, count, sibling))
         goto failed;
 
-    if (attach_frame || !layout_matches)
-    {
-        wl_surface_attach(surface->wl_surface, NULL, 0, 0);
-        wl_surface_commit(surface->wl_surface);
-        if (!wayland_hwnd_dmabuf_surface_attach_slices(surface, attach_frame, frame_sync)) goto failed;
-    }
+    wl_surface_attach(surface->wl_surface, NULL, 0, 0);
+    wl_surface_commit(surface->wl_surface);
+    if (!wayland_hwnd_dmabuf_surface_attach_slices(surface, attach_frame, frame_sync)) goto failed;
     return WAYLAND_HWNDDMABUF_CONFIGURE_UPDATED;
 
 failed:
