@@ -885,6 +885,45 @@ char *wayland_take_process_activation_token(void);
 BOOL wayland_process_activation_token_pending(void);
 
 /**********************************************************************
+ *          Coordinate transformations
+ */
+
+RECT map_rect_to_surface(struct wayland_surface *surface, RECT rect);
+POINT map_point_to_surface(struct wayland_surface *surface, POINT point);
+RECT map_rect_from_surface(struct wayland_surface *surface, RECT rect);
+POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
+RECT wayland_surface_get_input_rect(struct wayland_surface *surface,
+                                    const struct wayland_win_data *data);
+void wayland_surface_coords_to_screen(struct wayland_surface *surface,
+                                      const struct wayland_win_data *data,
+                                      double surface_x, double surface_y,
+                                      double *screen_x, double *screen_y);
+void wayland_surface_delta_to_screen(struct wayland_surface *surface,
+                                     const struct wayland_win_data *data,
+                                     double surface_x, double surface_y,
+                                     double *screen_x, double *screen_y);
+void wayland_surface_coords_to_external_input(struct wayland_surface *surface,
+                                              const struct wayland_win_data *data,
+                                              double surface_x, double surface_y,
+                                              LONG *input_x, LONG *input_y,
+                                              LONG *input_width, LONG *input_height);
+void wayland_surface_delta_to_external_input(struct wayland_surface *surface,
+                                             const struct wayland_win_data *data,
+                                             double surface_x, double surface_y,
+                                             double *input_x, double *input_y,
+                                             LONG *input_width, LONG *input_height);
+void wayland_surface_coords_from_screen(struct wayland_surface *surface,
+                                        const struct wayland_win_data *data,
+                                        double screen_x, double screen_y,
+                                        double *surface_x, double *surface_y);
+void wayland_surface_coords_from_window(struct wayland_surface *surface,
+                                        int window_x, int window_y,
+                                        int *surface_x, int *surface_y);
+void wayland_surface_coords_to_window(struct wayland_surface *surface,
+                                      double surface_x, double surface_y,
+                                      int *window_x, int *window_y);
+
+/**********************************************************************
  *          Wayland surface
  */
 
@@ -920,37 +959,9 @@ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, R
                                           enum wayland_surface_config_state state,
                                           BOOL preserve_fullscreen_size);
 void wayland_surface_update_toplevel_parent(struct wayland_surface *surface);
-RECT map_rect_to_surface(struct wayland_surface *surface, RECT rect);
-POINT map_point_to_surface(struct wayland_surface *surface, POINT point);
-RECT map_rect_from_surface(struct wayland_surface *surface, RECT rect);
-POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
-RECT wayland_surface_get_input_rect(struct wayland_surface *surface,
-                                    const struct wayland_win_data *data);
-void wayland_surface_coords_to_screen(struct wayland_surface *surface,
-                                      const struct wayland_win_data *data,
-                                      double surface_x, double surface_y,
-                                      double *screen_x, double *screen_y);
-void wayland_surface_delta_to_screen(struct wayland_surface *surface,
-                                     const struct wayland_win_data *data,
-                                     double surface_x, double surface_y,
-                                     double *screen_x, double *screen_y);
-void wayland_surface_coords_to_external_input(struct wayland_surface *surface,
-                                              const struct wayland_win_data *data,
-                                              double surface_x, double surface_y,
-                                              LONG *input_x, LONG *input_y,
-                                              LONG *input_width, LONG *input_height);
-void wayland_surface_delta_to_external_input(struct wayland_surface *surface,
-                                             const struct wayland_win_data *data,
-                                             double surface_x, double surface_y,
-                                             double *input_x, double *input_y,
-                                             LONG *input_width, LONG *input_height);
 BOOL wayland_hwnd_dmabuf_surface_coords_to_screen(struct wl_surface *wl_surface,
                                                    double surface_x, double surface_y,
                                                    POINT *screen, RECT *input_rect, BOOL floor_coords);
-void wayland_surface_coords_from_screen(struct wayland_surface *surface,
-                                        const struct wayland_win_data *data,
-                                        double screen_x, double screen_y,
-                                        double *surface_x, double *surface_y);
 BOOL wayland_surface_get_max_track_size(struct wayland_surface *surface, SIZE *size);
 BOOL wayland_surface_has_hwnd_dmabuf_content(struct wayland_surface *surface);
 BOOL wayland_surface_has_direct_dmabuf_content(struct wayland_surface *surface);
@@ -962,12 +973,6 @@ void wayland_surface_prepare_direct_dmabuf_shm_commit(struct wayland_surface *su
 void wayland_surface_finish_direct_dmabuf_shm_commit(struct wayland_surface *surface);
 void wayland_surface_reannounce_hwnd_dmabuf_consumers(struct wayland_surface *surface);
 void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface);
-void wayland_surface_coords_from_window(struct wayland_surface *surface,
-                                        int window_x, int window_y,
-                                        int *surface_x, int *surface_y);
-void wayland_surface_coords_to_window(struct wayland_surface *surface,
-                                      double surface_x, double surface_y,
-                                      int *window_x, int *window_y);
 struct wayland_client_surface *wayland_client_surface_create(HWND hwnd);
 struct wl_surface *wayland_client_surface_prepare_direct_promotion(struct client_surface *client,
                                                                    HWND hwnd, const char **reason);

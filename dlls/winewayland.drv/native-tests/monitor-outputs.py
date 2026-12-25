@@ -34,6 +34,9 @@ def main():
     args.build_dir.mkdir(parents=True, exist_ok=True)
     names = (
         ("waylanddrv.h", ("intersect_rect", "wayland_surface_is_layer")),
+        ("wayland_coords.c", (
+            "map_point_to_surface", "wayland_surface_coords_from_window",
+            "map_rect_to_surface", "map_rect_from_surface")),
         ("wayland_surface.c", (
             "wayland_surface_get_output", "wayland_surface_reset_presentation_output",
             "wayland_surface_clear_outputs", "wayland_surface_queue_output_update",
@@ -41,8 +44,7 @@ def main():
             "wayland_client_surface_get_fullscreen_rect",
             "wayland_client_surface_refresh_fullscreen_targets",
             "wayland_client_surface_update_fullscreen_target",
-            "map_point_to_surface", "wayland_surface_coords_from_window", "wayland_surface_update_layer_config",
-            "set_subsurface_position", "wayland_surface_get_surface_size",
+            "wayland_surface_update_layer_config", "set_subsurface_position", "wayland_surface_get_surface_size",
             "wayland_surface_commit_shm", "wayland_surface_get_rect_in_monitor",
             "wayland_surface_update_toplevel_parent",
             "wayland_surface_reconfigure_geometry",
@@ -68,7 +70,6 @@ def main():
             "wayland_win_data_configure_surface_rect", "wayland_win_data_configure_window_rect",
             "wayland_configure_window")),
         ("wayland_surface.c", (
-            "map_rect_to_surface", "map_rect_from_surface",
             "wayland_toplevel_configure_rect", "xdg_toplevel_handle_configure")),
     )
     extracted = []
