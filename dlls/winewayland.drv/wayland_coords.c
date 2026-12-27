@@ -255,6 +255,24 @@ void wayland_surface_coords_from_screen(struct wayland_surface *surface,
                  (screen_y - transform.screen.top) / transform.scale_y;
 }
 
+void wayland_surface_get_cursor_warp(struct wayland_surface *surface, const struct wayland_win_data *data,
+                                     POINT pos, double *x, double *y)
+{
+    const RECT *geometry = &surface->geometry;
+    const double inset = 0.5 + wl_fixed_to_double(1);
+
+    wayland_surface_coords_from_screen(surface, data, pos.x + 0.5, pos.y + 0.5, x, y);
+
+    /* KWin can assign a half-pixel tie to the adjacent output. Stay one
+     * Wayland fixed-point unit inside that boundary after scaling. */
+    if ((surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+        *x >= geometry->left && *x < geometry->right && *y >= geometry->top && *y < geometry->bottom)
+    {
+        *x = min(*x, geometry->right - inset);
+        *y = min(*y, geometry->bottom - inset);
+    }
+}
+
 void wayland_surface_coords_from_window(struct wayland_surface *surface,
                                         int window_x, int window_y,
                                         int *surface_x, int *surface_y)

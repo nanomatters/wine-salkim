@@ -1830,9 +1830,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
          * host fullscreen classification used for presentation. */
         covers_vscreen = (data->virtual_desktop || wayland_win_data_is_fullscreen(data)) &&
                           wayland_win_data_covers_virtual_screen(data);
-        /* Center the warp within the pixel used for absolute pointer input. */
-        wayland_surface_coords_from_screen(surface, data, cursor_pos.x + 0.5,
-                                           cursor_pos.y + 0.5, &warp_x, &warp_y);
+        wayland_surface_get_cursor_warp(surface, data, cursor_pos, &warp_x, &warp_y);
     }
     wayland_win_data_release(data);
 

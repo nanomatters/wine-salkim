@@ -916,6 +916,8 @@ void wayland_surface_coords_from_screen(struct wayland_surface *surface,
                                         const struct wayland_win_data *data,
                                         double screen_x, double screen_y,
                                         double *surface_x, double *surface_y);
+void wayland_surface_get_cursor_warp(struct wayland_surface *surface, const struct wayland_win_data *data,
+                                     POINT pos, double *x, double *y);
 void wayland_surface_coords_from_window(struct wayland_surface *surface,
                                         int window_x, int window_y,
                                         int *surface_x, int *surface_y);

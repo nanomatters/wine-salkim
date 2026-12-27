@@ -1,0 +1,55 @@
+/* Check cursor positions at the precision sent to the compositor. */
+#include "config.h"
+#include <assert.h>
+#include "../wayland_coords.c"
+
+BOOL wayland_win_data_get_fullscreen_rect(const struct wayland_win_data *data, BOOL active, RECT *rect)
+{
+    return FALSE;
+}
+
+static void check_warp(struct wayland_surface *surface, POINT pos, double expected_x, double expected_y)
+{
+    double x, y;
+
+    wayland_surface_get_cursor_warp(surface, NULL, pos, &x, &y);
+    x = wl_fixed_to_double(wl_fixed_from_double(x));
+    y = wl_fixed_to_double(wl_fixed_from_double(y));
+    assert(x == expected_x && y == expected_y);
+    wayland_surface_coords_to_screen(surface, NULL, x, y, &x, &y);
+    assert(floor(x) == pos.x && floor(y) == pos.y);
+}
+
+int main(void)
+{
+    struct wayland_surface surface = {0};
+    const double unit = wl_fixed_to_double(1);
+    double x, y;
+
+    surface.current.state = WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN;
+    surface.window.scale = 1.0;
+    SetRect(&surface.geometry, 0, 0, 1280, 720);
+    SetRect(&surface.window.rect, -1280, 0, 0, 720);
+    check_warp(&surface, (POINT){-1, 200}, 1279.5 - unit, 200.5);
+    check_warp(&surface, (POINT){-300, 719}, 980.5, 719.5 - unit);
+    check_warp(&surface, (POINT){-1280, 0}, 0.5, 0.5);
+    check_warp(&surface, (POINT){-2, 718}, 1278.5, 718.5);
+    check_warp(&surface, (POINT){0, 720}, 1280.5, 720.5);
+
+    /* A 2560x1440 window at 125% has a 2048x1152 logical extent. */
+    SetRect(&surface.window.rect, 100, 50, 2660, 1490);
+    SetRect(&surface.geometry, 0, 0, 2048, 1152);
+    surface.window.scale = 1.25;
+    check_warp(&surface, (POINT){2659, 1489}, 2047.5 - unit, 1151.5 - unit);
+
+    /* Confinement and text rectangles still use the full surface extent. */
+    wayland_surface_coords_from_screen(&surface, NULL, 2660, 1490, &x, &y);
+    assert(x == 2048 && y == 1152);
+
+    /* A windowed warp at 200% must still reach the last physical pixel. */
+    surface.current.state = 0;
+    surface.window.scale = 2.0;
+    SetRect(&surface.geometry, 0, 0, 1280, 720);
+    check_warp(&surface, (POINT){2659, 1489}, 1279.75, 719.75);
+    return 0;
+}
