@@ -6585,8 +6585,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
             goto done;
         }
 
-        if (ntsync_async_read && async_read && !apc && !needs_close && length &&
-            !(options & FILE_NO_INTERMEDIATE_BUFFERING))
+        if (ntsync_async_read && async_read && !apc && !needs_close && length)
         {
             refs = &get_thread_data()->read;
             status = inproc_read_file( refs, handle, unix_handle, event, iosb_ptr, buffer, length,

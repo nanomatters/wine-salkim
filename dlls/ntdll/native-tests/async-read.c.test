@@ -4,6 +4,8 @@
  * and repeat with i686-w64-mingw32-gcc. On a local disk, compare the default
  * with WINE_NTSYNC_ASYNC_READ=0. On a capable driver, WINE_SIMULATE_ASYNC_READ=1
  * alone must still use ntsync. +sync logs each read accepted by the kernel.
+ * Repeat with --unbuffered first to check the same submissions on a handle
+ * opened with FILE_FLAG_NO_BUFFERING.
  * Pass --directory PATH on a filesystem that rejects kernel reads to verify
  * that a simulated event read can be followed by real completion packets.
  * Run --event-only with WINEDEBUG=+sync, WINE_NTSYNC_ASYNC_READ=0 and
@@ -51,15 +53,25 @@ static void empty( HANDLE port )
 int main( int argc, char **argv )
 {
     char path[MAX_PATH], name[MAX_PATH];
-    BYTE *data = malloc( size * count ), *expected = malloc( size * count );
+    BYTE *data = VirtualAlloc( NULL, size * count, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+    BYTE *expected = malloc( size * count );
     HANDLE file, duplicate, event, port;
     OVERLAPPED reads[count], *ov, marker = {0};
     unsigned int i, j, canceled = 0;
     ULONG_PTR received;
-    DWORD bytes;
+    DWORD bytes, flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE;
+    DWORD small_offset = size - 13, tail = 47;
     BOOL ret;
 
     check( data && expected );
+    if (argc > 1 && !strcmp( argv[1], "--unbuffered" ))
+    {
+        flags |= FILE_FLAG_NO_BUFFERING;
+        small_offset = size - 4096;
+        tail = 4096;
+        argc--;
+        argv++;
+    }
     if (argc == 3 && !strcmp( argv[1], "--directory" ))
     {
         DWORD len = GetFullPathNameA( argv[2], sizeof(path), path, NULL );
@@ -72,8 +84,7 @@ int main( int argc, char **argv )
     for (i = 0; i < count; ++i) memset( expected + i * size, i + 1, size );
     check( WriteFile( file, expected, size * count, &bytes, NULL ) && bytes == size * count );
     CloseHandle( file );
-    file = CreateFileA( name, GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING,
-                        FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL );
+    file = CreateFileA( name, GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, flags, NULL );
     check( file != INVALID_HANDLE_VALUE );
     event = CreateEventW( NULL, TRUE, TRUE, NULL );
     check( event != NULL );
@@ -83,7 +94,7 @@ int main( int argc, char **argv )
     check( GetOverlappedResult( file, reads, &bytes, TRUE ) && bytes == size );
     check( !memcmp( data, expected, size ) );
 
-    /* The kernel should also queue small cached reads without a port. */
+    /* The kernel should also queue small reads without a port. */
     submit( file, reads, 2 * size, event, data, 4096 );
     /* A miss must not cancel other reads by this thread. */
     check( !CancelIoEx( file, &marker ) && GetLastError() == ERROR_NOT_FOUND );
@@ -113,11 +124,11 @@ int main( int argc, char **argv )
     check( port != NULL );
     check( CloseHandle( duplicate ) );
 
-    /* A small cache hit must still deliver exactly one completion. */
-    submit( file, reads, size - 13, event, data, 65536 );
+    /* A small read must still deliver exactly one completion. */
+    submit( file, reads, small_offset, event, data, 65536 );
     check( GetQueuedCompletionStatus( port, &bytes, &received, &ov, 5000 ) );
     check( received == key && ov == reads && bytes == 65536 && ov->InternalHigh == bytes );
-    check( !memcmp( data, expected + size - 13, bytes ) );
+    check( !memcmp( data, expected + small_offset, bytes ) );
     check( WaitForSingleObject( event, 0 ) == WAIT_OBJECT_0 );
     empty( port );
 
@@ -130,16 +141,16 @@ int main( int argc, char **argv )
     /* Both notification modes are significant for operations returning pending. */
     check( SetFileCompletionNotificationModes( file, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS |
                                               FILE_SKIP_SET_EVENT_ON_HANDLE ) );
-    submit( file, reads, size * count - 47, event, data, size );
+    submit( file, reads, size * count - tail, event, data, size );
 
     /* Closing the cached handle during duplication must preserve the read and its port. */
     check( DuplicateHandle( GetCurrentProcess(), file, GetCurrentProcess(), &duplicate,
                             0, FALSE, DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS ) );
     file = duplicate;
     check( GetQueuedCompletionStatus( port, &bytes, &received, &ov, 5000 ) );
-    check( received == key && ov == reads && bytes == 47 && ov->InternalHigh == 47 );
+    check( received == key && ov == reads && bytes == tail && ov->InternalHigh == tail );
     check( WaitForSingleObject( event, 0 ) == WAIT_OBJECT_0 );
-    check( !memcmp( data, expected + size * count - 47, 47 ) );
+    check( !memcmp( data, expected + size * count - tail, tail ) );
     submit( file, reads, size * count, NULL, data, size );
     check( !GetQueuedCompletionStatus( port, &bytes, &received, &ov, 5000 ) );
     check( GetLastError() == ERROR_HANDLE_EOF && received == key && ov == reads && !bytes );
@@ -200,7 +211,7 @@ int main( int argc, char **argv )
 done:
     CloseHandle( event );
     free( expected );
-    free( data );
+    check( VirtualFree( data, 0, MEM_RELEASE ) );
     printf( "PASS %u-bit overlapped reads, %u canceled\n", (unsigned int)(sizeof(void *) * 8), canceled );
     return 0;
 }

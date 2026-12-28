@@ -1157,8 +1157,7 @@ BOOL server_fd_has_no_completion( HANDLE handle )
 static BOOL can_queue_read( const union fd_cache_entry *cache )
 {
     return ntsync_async_read && cache->s.type == FD_TYPE_FILE && (cache->s.access & FILE_READ_DATA) &&
-           !(cache->s.options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT |
-                                 FILE_NO_INTERMEDIATE_BUFFERING));
+           !(cache->s.options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
 }
 
 
