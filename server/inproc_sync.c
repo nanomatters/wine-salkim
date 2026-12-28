@@ -114,17 +114,18 @@ int get_inproc_sync_fd( struct inproc_sync *sync )
 }
 
 int configure_inproc_file( struct object *event, struct object *completion,
-                           apc_param_t key, unsigned int flags )
+                           apc_param_t key, unsigned int flags, unsigned int options )
 {
     struct ntsync_file_config args = { .port = -1 };
     struct inproc_sync *sync = (struct inproc_sync *)event;
     struct object *obj = NULL;
-    static int supported = 1;
+    static int supported = 1, direct_supported = 1;
     int ret;
 
     if (!supported || event->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_INTERNAL || do_fsync())
         return 0;
     if (flags & FILE_SKIP_SET_EVENT_ON_HANDLE) args.flags |= NTSYNC_FILE_SKIP_EVENT;
+    if (direct_supported && (options & FILE_NO_INTERMEDIATE_BUFFERING)) args.flags |= NTSYNC_FILE_PREFER_DIRECT;
     if (completion)
     {
         struct inproc_sync *port;
@@ -139,6 +140,13 @@ int configure_inproc_file( struct object *event, struct object *completion,
         else args.flags |= NTSYNC_FILE_DISABLE;
     }
     ret = ioctl( sync->fd, NTSYNC_IOC_FILE_CONFIG, &args );
+    /* Older drivers can still queue the read through the page cache. */
+    if (ret < 0 && errno == EINVAL && (args.flags & NTSYNC_FILE_PREFER_DIRECT))
+    {
+        args.flags &= ~NTSYNC_FILE_PREFER_DIRECT;
+        ret = ioctl( sync->fd, NTSYNC_IOC_FILE_CONFIG, &args );
+        if (!ret) direct_supported = 0;
+    }
     if (ret < 0 && errno == ENOTTY) supported = 0;
     if (obj) release_object( obj );
     return !ret;
@@ -424,7 +432,7 @@ int get_inproc_sync_fd( struct inproc_sync *sync )
 }
 
 int configure_inproc_file( struct object *event, struct object *completion,
-                           apc_param_t key, unsigned int flags )
+                           apc_param_t key, unsigned int flags, unsigned int options )
 {
     return 0;
 }

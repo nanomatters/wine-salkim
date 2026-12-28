@@ -1616,7 +1616,7 @@ static struct object *fd_get_sync( struct object *obj )
     if (!fd->inproc_file && fd->inode && fd->cacheable && is_fd_overlapped( fd ) &&
         fd->user && fd->fd_ops && fd->fd_ops->get_fd_type && fd->fd_ops->get_fd_type( fd ) == FD_TYPE_FILE)
         fd->inproc_file = configure_inproc_file( fd->sync, (struct object *)fd->completion,
-                                                fd->completion ? fd->comp_key : 0, fd->comp_flags );
+                                                fd->completion ? fd->comp_key : 0, fd->comp_flags, fd->options );
     return grab_object( fd->sync );
 }
 
@@ -3468,7 +3468,7 @@ DECL_HANDLER(set_completion_info)
             /* A read may already be waiting on this file. Keep its event state
              * and publish the association only once the driver can deliver it. */
             if (port && fd->inproc_file &&
-                !configure_inproc_file( fd->sync, (struct object *)port, req->ckey, fd->comp_flags ))
+                !configure_inproc_file( fd->sync, (struct object *)port, req->ckey, fd->comp_flags, fd->options ))
             {
                 release_object( port );
                 set_error( STATUS_DEVICE_BUSY );
@@ -3512,7 +3512,7 @@ DECL_HANDLER(set_fd_completion_mode)
                                                                  FILE_SKIP_SET_USER_EVENT_ON_FAST_IO));
 
             if (fd->inproc_file && !configure_inproc_file( fd->sync, (struct object *)fd->completion,
-                                                           fd->completion ? fd->comp_key : 0, flags ))
+                                                           fd->completion ? fd->comp_key : 0, flags, fd->options ))
                 set_error( STATUS_DEVICE_BUSY );
             else
             {

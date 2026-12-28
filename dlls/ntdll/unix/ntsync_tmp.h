@@ -65,6 +65,7 @@ struct ntsync_iocp_abandon_args {
 /* Optional asynchronous reads on a file's manual-reset event. */
 #define NTSYNC_FILE_SKIP_EVENT		0x1
 #define NTSYNC_FILE_DISABLE		0x2
+#define NTSYNC_FILE_PREFER_DIRECT	0x4
 
 struct ntsync_file_config {
 	__u64 key;
