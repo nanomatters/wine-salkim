@@ -1085,10 +1085,17 @@ C_ASSERT( sizeof(union fd_cache_entry) == sizeof(LONG64) );
 #define FD_CACHE_BLOCK_SIZE  (65536 / sizeof(union fd_cache_entry))
 #define FD_CACHE_ENTRIES     128
 
+struct fd_read_ref
+{
+    LONG refcount;
+    int fd;
+};
+
 struct fd_cache_block
 {
     union fd_cache_entry entries[FD_CACHE_BLOCK_SIZE];
     LONG completion_cookies[FD_CACHE_BLOCK_SIZE];
+    struct fd_read_ref read_refs[FD_CACHE_BLOCK_SIZE];
 };
 
 static struct fd_cache_block *fd_cache[FD_CACHE_ENTRIES];
@@ -1145,6 +1152,16 @@ BOOL server_fd_has_no_completion( HANDLE handle )
 }
 
 
+/* The cache holds one reference for each file that accepts ntsync reads.
+ * This capability is probed once during process startup. */
+static BOOL can_queue_read( const union fd_cache_entry *cache )
+{
+    return ntsync_async_read && cache->s.type == FD_TYPE_FILE && (cache->s.access & FILE_READ_DATA) &&
+           !(cache->s.options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT |
+                                 FILE_NO_INTERMEDIATE_BUFFERING));
+}
+
+
 /***********************************************************************
  *           add_fd_to_cache
  *
@@ -1178,6 +1195,16 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
     cache.s.type = type;
     cache.s.access = access;
     cache.s.options = options;
+    if (can_queue_read( &cache ))
+    {
+        struct fd_read_ref *ref = &fd_cache[entry]->read_refs[idx];
+
+        /* A previous user of this handle may still be submitting a read.
+         * Leave the new fd uncached until the last reference is gone. */
+        if (ReadAcquire( &ref->refcount )) return FALSE;
+        ref->fd = fd;
+        WriteRelease( &ref->refcount, 1 );
+    }
     if (completion_cookie) WriteRelease( &fd_cache[entry]->completion_cookies[idx], completion_cookie );
     cache.data = interlocked_xchg64( &fd_cache[entry]->entries[idx].data, cache.data );
     assert( !cache.s.fd );
@@ -1225,9 +1252,40 @@ static int remove_fd_from_cache( HANDLE handle )
             WriteRelease( &fd_cache[entry]->completion_cookies[idx], 0 );
         cache.data = interlocked_xchg64( &fd_cache[entry]->entries[idx].data, 0 );
         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
+        if (can_queue_read( &cache ) && InterlockedDecrement( &fd_cache[entry]->read_refs[idx].refcount ))
+            fd = -1; /* the last reader will close it */
     }
 
     return fd;
+}
+
+/* A read can race with NtClose or DUPLICATE_CLOSE_SOURCE. Keep the cached
+ * Unix fd alive until the kernel takes its reference or the fallback ends. */
+struct fd_read_ref *server_acquire_read_fd( HANDLE handle, int fd )
+{
+    unsigned int entry, idx = handle_to_index( handle, &entry );
+    struct fd_read_ref *ref;
+
+    if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return NULL;
+    ref = &fd_cache[entry]->read_refs[idx];
+    if (!interlocked_inc_if_nonzero( &ref->refcount )) return NULL;
+    if (ref->fd == fd) return ref;
+    server_release_read_fd( ref );
+    return NULL;
+}
+
+void server_release_read_fd( struct fd_read_ref *ref )
+{
+    int fd = ref->fd; /* the slot can be reused as soon as the count reaches zero */
+
+    if (!InterlockedDecrement( &ref->refcount )) close( fd );
+}
+
+BOOL server_fd_matches( HANDLE handle, int fd )
+{
+    int cached = -1;
+
+    return !get_cached_fd( handle, &cached, NULL, NULL, NULL ) && cached == fd;
 }
 
 
@@ -1803,6 +1861,7 @@ size_t server_init_process(void)
             {
                 inproc_device_fd = wine_server_receive_fd( &handle );
                 assert( handle == reply->inproc_device );
+                init_ntsync_file_reads();
             }
         }
     }

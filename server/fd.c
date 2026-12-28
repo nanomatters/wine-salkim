@@ -175,6 +175,7 @@ struct fd
     int                  unix_fd;     /* unix file descriptor */
     unsigned int         no_fd_status;/* status to return when unix_fd is -1 */
     unsigned int         cacheable :1;/* can the fd be cached on the client side? */
+    unsigned int         inproc_file :1; /* kernel file event configured */
     unsigned int         fs_locks :1; /* can we use filesystem locks for this fd? */
     int                  poll_index;  /* index of fd in poll array */
     struct async_queue   read_q;      /* async readers of this fd */
@@ -1611,6 +1612,11 @@ static void fd_dump( struct object *obj, int verbose )
 static struct object *fd_get_sync( struct object *obj )
 {
     struct fd *fd = (struct fd *)obj;
+
+    if (!fd->inproc_file && fd->inode && fd->cacheable && is_fd_overlapped( fd ) &&
+        fd->user && fd->fd_ops && fd->fd_ops->get_fd_type && fd->fd_ops->get_fd_type( fd ) == FD_TYPE_FILE)
+        fd->inproc_file = configure_inproc_file( fd->sync, (struct object *)fd->completion,
+                                                fd->completion ? fd->comp_key : 0, fd->comp_flags );
     return grab_object( fd->sync );
 }
 
@@ -1765,6 +1771,7 @@ static struct fd *alloc_fd_object(void)
     fd->nt_name    = NULL;
     fd->nt_namelen = 0;
     fd->cacheable  = 0;
+    fd->inproc_file = 0;
     fd->fs_locks   = 1;
     fd->poll_index = -1;
     fd->completion = NULL;
@@ -1809,6 +1816,7 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
     fd->nt_namelen = 0;
     fd->unix_fd    = -1;
     fd->cacheable  = 0;
+    fd->inproc_file = 0;
     fd->fs_locks   = 0;
     fd->poll_index = -1;
     fd->completion = NULL;
@@ -3454,10 +3462,24 @@ DECL_HANDLER(set_completion_info)
     {
         if (is_fd_overlapped( fd ) && !fd->completion)
         {
-            fd->completion = get_completion_obj( current->process, req->chandle, IO_COMPLETION_MODIFY_STATE );
-            if (fd->completion) invalidate_completion_cookie( fd );
-            fd->comp_key = req->ckey;
-            set_fd_signaled( fd, 1 );
+            struct completion *port = get_completion_obj( current->process, req->chandle,
+                                                          IO_COMPLETION_MODIFY_STATE );
+
+            /* A read may already be waiting on this file. Keep its event state
+             * and publish the association only once the driver can deliver it. */
+            if (port && fd->inproc_file &&
+                !configure_inproc_file( fd->sync, (struct object *)port, req->ckey, fd->comp_flags ))
+            {
+                release_object( port );
+                set_error( STATUS_DEVICE_BUSY );
+            }
+            else if (port)
+            {
+                fd->completion = port;
+                fd->comp_key = req->ckey;
+                invalidate_completion_cookie( fd );
+                if (!fd->inproc_file) set_fd_signaled( fd, 1 );
+            }
         }
         else set_error( STATUS_INVALID_PARAMETER );
         release_object( fd );
@@ -3484,12 +3506,19 @@ DECL_HANDLER(set_fd_completion_mode)
     {
         if (is_fd_overlapped( fd ))
         {
-            if (req->flags & FILE_SKIP_SET_EVENT_ON_HANDLE)
-                set_fd_signaled( fd, 0 );
             /* removing flags is not allowed */
-            fd->comp_flags |= req->flags & ( FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
-                                           | FILE_SKIP_SET_EVENT_ON_HANDLE
-                                           | FILE_SKIP_SET_USER_EVENT_ON_FAST_IO );
+            unsigned int flags = fd->comp_flags | (req->flags & (FILE_SKIP_COMPLETION_PORT_ON_SUCCESS |
+                                                                 FILE_SKIP_SET_EVENT_ON_HANDLE |
+                                                                 FILE_SKIP_SET_USER_EVENT_ON_FAST_IO));
+
+            if (fd->inproc_file && !configure_inproc_file( fd->sync, (struct object *)fd->completion,
+                                                           fd->completion ? fd->comp_key : 0, flags ))
+                set_error( STATUS_DEVICE_BUSY );
+            else
+            {
+                if (!fd->inproc_file && (flags & FILE_SKIP_SET_EVENT_ON_HANDLE)) set_fd_signaled( fd, 0 );
+                fd->comp_flags = flags;
+            }
         }
         else
             set_error( STATUS_INVALID_PARAMETER );

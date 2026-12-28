@@ -113,6 +113,37 @@ int get_inproc_sync_fd( struct inproc_sync *sync )
     return sync->fd;
 }
 
+int configure_inproc_file( struct object *event, struct object *completion,
+                           apc_param_t key, unsigned int flags )
+{
+    struct ntsync_file_config args = { .port = -1 };
+    struct inproc_sync *sync = (struct inproc_sync *)event;
+    struct object *obj = NULL;
+    static int supported = 1;
+    int ret;
+
+    if (!supported || event->ops != &inproc_sync_ops || sync->type != INPROC_SYNC_INTERNAL || do_fsync())
+        return 0;
+    if (flags & FILE_SKIP_SET_EVENT_ON_HANDLE) args.flags |= NTSYNC_FILE_SKIP_EVENT;
+    if (completion)
+    {
+        struct inproc_sync *port;
+
+        obj = get_obj_sync( completion );
+        port = (struct inproc_sync *)obj;
+        if (obj && obj->ops == &inproc_sync_ops && port->type == INPROC_SYNC_IOCP)
+        {
+            args.port = port->fd;
+            args.key = key;
+        }
+        else args.flags |= NTSYNC_FILE_DISABLE;
+    }
+    ret = ioctl( sync->fd, NTSYNC_IOC_FILE_CONFIG, &args );
+    if (ret < 0 && errno == ENOTTY) supported = 0;
+    if (obj) release_object( obj );
+    return !ret;
+}
+
 struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
 {
     struct ntsync_event_args args = {.signaled = signaled, .manual = manual};
@@ -390,6 +421,12 @@ int get_inproc_device_fd(void)
 int get_inproc_sync_fd( struct inproc_sync *sync )
 {
     return -1;
+}
+
+int configure_inproc_file( struct object *event, struct object *completion,
+                           apc_param_t key, unsigned int flags )
+{
+    return 0;
 }
 
 struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )

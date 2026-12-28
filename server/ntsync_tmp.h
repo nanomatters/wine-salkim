@@ -62,6 +62,38 @@ struct ntsync_iocp_abandon_args {
 	__u64 generation;
 };
 
+/* Optional asynchronous reads on a file's manual-reset event. */
+#define NTSYNC_FILE_SKIP_EVENT		0x1
+#define NTSYNC_FILE_DISABLE		0x2
+
+struct ntsync_file_config {
+	__u64 key;
+	__s32 port;
+	__u32 flags;
+};
+
+#define NTSYNC_READ_IOSB32		0x1
+
+struct ntsync_file_read {
+	__u64 offset;
+	__u64 buffer;
+	__u64 iosb;
+	__u64 value;
+	__s32 fd;
+	__s32 event;
+	__u32 length;
+	__u32 flags;
+};
+
+#define NTSYNC_CANCEL_THREAD		0x1
+#define NTSYNC_CANCEL_WAIT		0x2
+
+struct ntsync_file_cancel {
+	__u64 iosb;
+	__u32 flags;
+	__u32 pad;
+};
+
 #define NTSYNC_WAIT_REALTIME	0x1
 
 struct ntsync_wait_args {
@@ -100,5 +132,8 @@ struct ntsync_wait_args {
 #define NTSYNC_IOC_IOCP_SHUTDOWN	_IO('N', 0x93)
 #define NTSYNC_IOC_IOCP_ABANDON		_IOW('N', 0x94, struct ntsync_iocp_abandon_args)
 #define NTSYNC_IOC_IOCP_POST_INTERNAL	_IOW('N', 0x95, struct ntsync_iocp_packet)
+#define NTSYNC_IOC_FILE_CONFIG		_IOW('N', 0x96, struct ntsync_file_config)
+#define NTSYNC_IOC_FILE_READ		_IOW('N', 0x97, struct ntsync_file_read)
+#define NTSYNC_IOC_FILE_CANCEL		_IOW('N', 0x98, struct ntsync_file_cancel)
 
 #endif

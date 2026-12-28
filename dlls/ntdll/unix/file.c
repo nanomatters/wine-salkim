@@ -6246,10 +6246,15 @@ static unsigned int register_async_file_read( HANDLE handle, HANDLE event,
     return status;
 }
 
-static void add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULONG info, BOOL async )
+static void add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULONG info, BOOL async, int fd )
 {
+    sigset_t sigset;
+
     if (server_fd_has_no_completion( handle )) return;
 
+    /* For a read declined by ntsync the fd is still pinned, but the
+     * handle may already refer to a different file and completion port. */
+    if (fd != -1) server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
     SERVER_START_REQ( add_fd_completion )
     {
         req->handle      = wine_server_obj_handle( handle );
@@ -6257,9 +6262,10 @@ static void add_completion( HANDLE handle, ULONG_PTR value, NTSTATUS status, ULO
         req->status      = status;
         req->information = info;
         req->async       = async;
-        wine_server_call( req );
+        if (fd == -1 || server_fd_matches( handle, fd )) wine_server_call( req );
     }
     SERVER_END_REQ;
+    if (fd != -1) server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 }
 
 /* notify direct completion of async and close the wait handle if it is no longer needed */
@@ -6301,7 +6307,7 @@ void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO
     if (apc)
         NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc, (ULONG_PTR)apc_user, iosb_ptr, 0 );
     else if (apc_user && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
-        add_completion( handle, (ULONG_PTR)apc_user, status, information, FALSE );
+        add_completion( handle, (ULONG_PTR)apc_user, status, information, FALSE, -1 );
 }
 
 
@@ -6324,6 +6330,7 @@ static pthread_cond_t async_file_read_cond = PTHREAD_COND_INITIALIZER;
 
 struct async_file_read_job
 {
+    struct fd_read_ref *read_ref;
     HANDLE handle;
     int unix_handle;
     int needs_close;
@@ -6333,7 +6340,7 @@ struct async_file_read_job
     ULONG length;
     LARGE_INTEGER offset;
     DWORD thread_id;
-    LONG  cancelled;
+    BOOL cancelled;
     struct list queue_entry;
     struct async_file_read_job *next;
     ULONG64 queue_time_mcs;
@@ -6353,7 +6360,7 @@ static void async_file_complete_io( struct async_file_read_job *job, NTSTATUS st
 
 static void *async_file_read_thread(void *dummy)
 {
-    struct async_file_read_job *job, *ptr;
+    struct async_file_read_job *job;
     ULONG buffer_length = 0;
     void *buffer = NULL;
     struct list *entry;
@@ -6377,16 +6384,14 @@ static void *async_file_read_thread(void *dummy)
 
         total = 0;
 
-        if ( job->cancelled )
+        async_file_read_running = job;
+        pthread_mutex_unlock( &async_file_read_mutex );
+
+        if (ReadAcquire( &job->cancelled ))
         {
-            pthread_mutex_unlock( &async_file_read_mutex );
             status = STATUS_CANCELLED;
             goto done;
         }
-
-        job->next = async_file_read_running;
-        async_file_read_running = job;
-        pthread_mutex_unlock( &async_file_read_mutex );
 
         if (!buffer_length)
         {
@@ -6406,8 +6411,11 @@ static void *async_file_read_thread(void *dummy)
                 status = errno_to_status( errno );
                 goto done;
             }
-            if (job->cancelled)
-                break;
+            if (ReadAcquire( &job->cancelled ))
+            {
+                status = STATUS_CANCELLED;
+                goto done;
+            }
         }
 
         clock_gettime( CLOCK_MONOTONIC, &ts );
@@ -6420,35 +6428,17 @@ static void *async_file_read_thread(void *dummy)
         total = result;
         status = (total || !job->length) ? STATUS_SUCCESS : STATUS_END_OF_FILE;
 done:
+        if (job->read_ref) server_release_read_fd( job->read_ref );
         if (job->needs_close) close( job->unix_handle );
 
-        if (!InterlockedCompareExchange(&job->cancelled, 1, 0))
+        /* CancelIo must not return in the middle of copying to the caller. */
+        pthread_mutex_lock( &async_file_read_mutex );
+        if (!job->cancelled)
         {
-            if (status == STATUS_SUCCESS)
-                memcpy( job->buffer, buffer, total );
-
+            if (status == STATUS_SUCCESS) memcpy( job->buffer, buffer, total );
             async_file_complete_io( job, status, total );
         }
-
-        pthread_mutex_lock( &async_file_read_mutex );
-
-        if (status != STATUS_CANCELLED)
-        {
-            ptr = async_file_read_running;
-            if (job == ptr)
-            {
-                async_file_read_running = job->next;
-            }
-            else
-            {
-                while (ptr && ptr->next != job)
-                    ptr = ptr->next;
-
-                assert( ptr );
-                ptr->next = job->next;
-            }
-        }
-
+        async_file_read_running = NULL;
         job->next = async_file_read_free;
         async_file_read_free = job;
     }
@@ -6474,16 +6464,18 @@ static void async_file_read_init(void)
 }
 
 static NTSTATUS queue_async_file_read( HANDLE handle, int unix_handle, int needs_close, HANDLE event,
-                            IO_STATUS_BLOCK *io, void *buffer, ULONG length, LARGE_INTEGER *offset )
+                                       IO_STATUS_BLOCK *io, void *buffer, ULONG length, LARGE_INTEGER *offset,
+                                       struct file_read_refs *refs )
 {
     struct async_file_read_job *job;
     struct timespec ts;
+    sigset_t sigset;
 
     pthread_once( &async_file_read_once, async_file_read_init );
 
     NtResetEvent( event, NULL );
 
-    pthread_mutex_lock( &async_file_read_mutex );
+    server_enter_uninterrupted_section( &async_file_read_mutex, &sigset );
 
     if (async_file_read_free)
     {
@@ -6494,7 +6486,7 @@ static NTSTATUS queue_async_file_read( HANDLE handle, int unix_handle, int needs
     {
         if (!(job = malloc( sizeof(*job) )))
         {
-            pthread_mutex_unlock( &async_file_read_mutex );
+            server_leave_uninterrupted_section( &async_file_read_mutex, &sigset );
             return STATUS_NO_MEMORY;
         }
     }
@@ -6508,53 +6500,48 @@ static NTSTATUS queue_async_file_read( HANDLE handle, int unix_handle, int needs
     job->length = length;
     job->offset = *offset;
     job->thread_id = GetCurrentThreadId();
-    job->cancelled = 0;
+    job->cancelled = FALSE;
     clock_gettime( CLOCK_MONOTONIC, &ts );
     job->queue_time_mcs = ts.tv_sec * (ULONG64)1000000 + ts.tv_nsec / 1000;
 
+    /* Transfer the pin to the worker before the caller can be terminated. */
+    job->read_ref = refs ? refs->fd : NULL;
+    if (refs) refs->fd = NULL;
     list_add_tail( &async_file_read_queue, &job->queue_entry );
 
     pthread_cond_signal( &async_file_read_cond );
-    pthread_mutex_unlock( &async_file_read_mutex );
+    server_leave_uninterrupted_section( &async_file_read_mutex, &sigset );
 
     return STATUS_PENDING;
 }
 
-static NTSTATUS cancel_async_file_read( HANDLE handle, IO_STATUS_BLOCK *io )
+static BOOL cancel_async_file_job( struct async_file_read_job *job, HANDLE handle, IO_STATUS_BLOCK *io,
+                                   DWORD thread_id )
 {
-    DWORD thread_id = GetCurrentThreadId();
+    if (job->handle != handle || (io && job->io != io) || (thread_id && job->thread_id != thread_id))
+        return FALSE;
+    if (job->cancelled) return FALSE;
+    WriteRelease( &job->cancelled, TRUE );
+    async_file_complete_io( job, STATUS_CANCELLED, 0 );
+    return TRUE;
+}
+
+static BOOL cancel_async_file_read( HANDLE handle, IO_STATUS_BLOCK *io, BOOL only_thread )
+{
+    DWORD thread_id = only_thread ? GetCurrentThreadId() : 0;
     struct async_file_read_job *job;
-    unsigned int count = 0;
+    BOOL canceled = FALSE;
+    sigset_t sigset;
 
     TRACE( "handle %p, io %p.\n", handle, io );
 
-    pthread_mutex_lock( &async_file_read_mutex );
-    job = async_file_read_running;
-    while (job)
-    {
-        if (((io && job->io == io)
-                || (!io && job->handle == handle && job->thread_id == thread_id))
-                && !InterlockedCompareExchange(&job->cancelled, 1, 0))
-        {
-            async_file_complete_io( job, STATUS_CANCELLED, 0 );
-            ++count;
-        }
-        job = job->next;
-    }
-
+    server_enter_uninterrupted_section( &async_file_read_mutex, &sigset );
+    if (async_file_read_running)
+        canceled = cancel_async_file_job( async_file_read_running, handle, io, thread_id );
     LIST_FOR_EACH_ENTRY( job, &async_file_read_queue, struct async_file_read_job, queue_entry )
-    {
-        if (((io && job->io == io)
-                || (!io && job->handle == handle && job->thread_id == thread_id))
-                && !InterlockedCompareExchange(&job->cancelled, 1, 0))
-        {
-            async_file_complete_io( job, STATUS_CANCELLED, 0 );
-            ++count;
-        }
-    }
-
-    pthread_mutex_unlock( &async_file_read_mutex );
-    return count ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+        canceled |= cancel_async_file_job( job, handle, io, thread_id );
+    server_leave_uninterrupted_section( &async_file_read_mutex, &sigset );
+    return canceled;
 }
 
 /******************************************************************************
@@ -6564,6 +6551,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
                             IO_STATUS_BLOCK *io, void *buffer, ULONG length,
                             LARGE_INTEGER *offset, ULONG *key )
 {
+    struct file_read_refs *refs = NULL;
     int result, unix_handle, needs_close;
     unsigned int options;
     struct io_timeouts timeouts;
@@ -6582,7 +6570,11 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
 
-    if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
+    if (!virtual_check_buffer_for_write( buffer, length ))
+    {
+        if (needs_close) close( unix_handle );
+        return STATUS_ACCESS_VIOLATION;
+    }
 
     if (status == STATUS_BAD_DEVICE_TYPE)
         return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
@@ -6597,16 +6589,29 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
             goto done;
         }
 
-        if (ac_odyssey && async_read && length && event && !apc)
+        if (ntsync_async_read && async_read && !apc && !needs_close && length &&
+            !(options & FILE_NO_INTERMEDIATE_BUFFERING))
         {
-            status = queue_async_file_read( handle, unix_handle, needs_close, event, io, buffer, length, offset );
-            needs_close = 0;
+            refs = &get_thread_data()->read;
+            status = inproc_read_file( refs, handle, unix_handle, event, iosb_ptr, buffer, length,
+                                       offset->QuadPart, cvalue );
+            if (status != STATUS_NOT_IMPLEMENTED) goto err;
+        }
+
+        /* The simulated worker only signals an event. Keep the normal
+         * fallback for reads that may need a completion packet. */
+        if (ac_odyssey && async_read && length && event && !apc &&
+            (!cvalue || server_fd_has_no_completion( handle )) &&
+            (!refs || server_fd_matches( handle, unix_handle )))
+        {
+            status = queue_async_file_read( handle, unix_handle, needs_close, event, io, buffer,
+                                            length, offset, refs );
+            if (status == STATUS_PENDING) needs_close = 0;
             goto err;
         }
 
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
         {
-            /* async I/O doesn't make sense on regular files */
             while ((result = virtual_locked_pread( unix_handle, buffer, length, offset->QuadPart )) == -1)
             {
                 if (errno != EINTR)
@@ -6762,7 +6767,8 @@ err:
             ? STATUS_PENDING : status;
 
     if (send_completion && async_read)
-        add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
+        add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING, refs ? unix_handle : -1 );
+    if (refs && refs->fd) release_file_read_refs( refs, FALSE );
     return ret_status;
 }
 
@@ -6831,7 +6837,7 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
     TRACE("= 0x%08x (%u)\n", status, total);
     if (event) NtSetEvent( event, NULL );
     if (apc) NtQueueApcThread( GetCurrentThread(), (PNTAPCFUNC)apc, (ULONG_PTR)apc_user, iosb_ptr, 0 );
-    if (send_completion) add_completion( file, cvalue, status, total, TRUE );
+    if (send_completion) add_completion( file, cvalue, status, total, TRUE, -1 );
 
     return STATUS_PENDING;
 
@@ -7064,7 +7070,7 @@ err:
 
     ret_status = async_write && type == FD_TYPE_FILE && status == STATUS_SUCCESS ? STATUS_PENDING : status;
     if (send_completion && async_write)
-        add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
+        add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING, -1 );
     return ret_status;
 }
 
@@ -7414,9 +7420,9 @@ static NTSTATUS cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *
 {
     HANDLE cancel_handle;
     unsigned int status;
+    BOOL canceled = ntsync_async_read && inproc_cancel_file_reads( handle, io, only_thread );
 
-    if (ac_odyssey && !cancel_async_file_read( handle, NULL ))
-        return (io_status->Status = STATUS_SUCCESS);
+    if (ac_odyssey && cancel_async_file_read( handle, io, only_thread )) canceled = TRUE;
 
     SERVER_START_REQ( cancel_async )
     {
@@ -7438,6 +7444,7 @@ static NTSTATUS cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *
         return status;
     }
 
+    if (canceled && status == STATUS_NOT_FOUND) status = STATUS_SUCCESS;
     io_status->Status = status;
     io_status->Information = 0;
 
@@ -7462,9 +7469,6 @@ NTSTATUS WINAPI NtCancelIoFile( HANDLE handle, IO_STATUS_BLOCK *io_status )
 NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status )
 {
     TRACE( "%p %p %p\n", handle, io, io_status );
-
-    if (ac_odyssey && !cancel_async_file_read( handle, io ))
-        return (io_status->Status = STATUS_SUCCESS);
 
     return cancel_io( handle, io, io_status, FALSE );
 }

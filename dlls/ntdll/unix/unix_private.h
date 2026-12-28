@@ -98,6 +98,13 @@ static inline BOOL is_arm64ec(void)
             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
 }
 
+struct file_read_refs
+{
+    struct fd_read_ref *fd;
+    struct inproc_sync *file, *event;
+    volatile sig_atomic_t updating, pending;
+};
+
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */
 
 struct thread_data
@@ -118,10 +125,20 @@ struct thread_data
     BOOL         system_thread;     /* thread runs only on the Unix side */
     EXECUTION_STATE execution_state; /* continuous thread power requests */
     int         *fsync_apc_futex;
+    struct file_read_refs read;     /* references held by an overlapped read */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
 };
+
+/* Suspend can also terminate a thread while it is waiting in the server.
+ * Defer both signals during reference changes, giving termination priority. */
+static inline BOOL defer_read_signal( struct thread_data *data, int signal )
+{
+    if (!data->read.updating) return FALSE;
+    if (data->read.pending != SIGQUIT) data->read.pending = signal;
+    return TRUE;
+}
 
 extern pthread_key_t thread_data_key;
 
@@ -212,6 +229,12 @@ extern BOOL terminate_process_running;
 extern LONG terminate_process_exit_code;
 extern HANDLE keyed_event;
 extern int inproc_device_fd;
+extern BOOL ntsync_async_read;
+extern void init_ntsync_file_reads(void);
+extern NTSTATUS inproc_read_file( struct file_read_refs *refs, HANDLE handle, int fd, HANDLE event,
+                                  client_ptr_t iosb, void *buffer, ULONG length, LONGLONG offset, ULONG_PTR value );
+extern void release_file_read_refs( struct file_read_refs *refs, BOOL keep_fd );
+extern BOOL inproc_cancel_file_reads( HANDLE handle, IO_STATUS_BLOCK *io, BOOL only_thread );
 extern timeout_t server_start_time;
 extern sigset_t server_block_set;
 extern pthread_mutex_t fd_cache_mutex;
@@ -269,6 +292,9 @@ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_ca
 extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                                int *needs_close, enum server_fd_type *type, unsigned int *options );
 extern BOOL server_fd_has_no_completion( HANDLE handle );
+extern struct fd_read_ref *server_acquire_read_fd( HANDLE handle, int fd );
+extern void server_release_read_fd( struct fd_read_ref *ref );
+extern BOOL server_fd_matches( HANDLE handle, int fd );
 extern int wine_server_receive_fd( obj_handle_t *handle );
 extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
 extern size_t server_init_process(void);
@@ -512,6 +538,18 @@ static inline BOOL is_inside_syscall( struct thread_data *data, ULONG_PTR sp )
     if (!data->teb || data->system_thread) return TRUE;
     return ((char *)sp >= (char *)get_kernel_stack( data ) &&
             (char *)sp <= (char *)get_syscall_frame( data ));
+}
+
+/* returns the previous value */
+static inline LONG interlocked_inc_if_nonzero( LONG *dest )
+{
+    LONG val, tmp;
+    for (val = *dest;; val = tmp)
+    {
+        if (!val || (tmp = InterlockedCompareExchange( dest, val + 1, val )) == val)
+            break;
+    }
+    return val;
 }
 
 static inline void mutex_lock( pthread_mutex_t *mutex )

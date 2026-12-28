@@ -1017,6 +1017,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data = get_thread_data();
 
+    if (defer_read_signal( data, signal )) return;
     if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
     user_mode_abort_thread( 0, get_syscall_frame( data ));
 }
@@ -1033,6 +1034,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct thread_data *data = get_thread_data();
     CONTEXT context;
 
+    if (defer_read_signal( data, signal )) return;
     if (!data->teb || data->system_thread)
     {
         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );

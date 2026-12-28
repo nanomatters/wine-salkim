@@ -78,6 +78,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
 HANDLE keyed_event = 0;
 int inproc_device_fd = -1;
+BOOL ntsync_async_read;
 
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 {
@@ -627,18 +628,6 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
     return cache;
 }
 
-/* returns the previous value */
-static inline LONG interlocked_inc_if_nonzero( LONG *dest )
-{
-    LONG val, tmp;
-    for (val = *dest;; val = tmp)
-    {
-        if (!val || (tmp = InterlockedCompareExchange( dest, val + 1, val )) == val)
-            break;
-    }
-    return val;
-}
-
 static void release_inproc_sync( struct inproc_sync *sync )
 {
     /* save the fd now; as soon as the refcount hits 0 we cannot
@@ -935,6 +924,113 @@ int get_inproc_alert_fd(void)
     }
 
     return fd;
+}
+
+void init_ntsync_file_reads(void)
+{
+    struct ntsync_event_args event = { .manual = 1 };
+    struct ntsync_file_config config = { .port = -1 };
+    struct ntsync_file_cancel cancel = { .flags = NTSYNC_CANCEL_THREAD | NTSYNC_CANCEL_WAIT };
+    const char *env = getenv( "WINE_NTSYNC_ASYNC_READ" );
+    int fd;
+
+    if (env && !strcmp( env, "0" )) return;
+
+    /* An empty file event also lets us check for synchronous, thread-scoped
+     * cancellation without touching any application reads. */
+    if ((fd = ioctl( inproc_device_fd, NTSYNC_IOC_CREATE_EVENT, &event )) < 0) return;
+    ntsync_async_read = !ioctl( fd, NTSYNC_IOC_FILE_CONFIG, &config ) &&
+                        !ioctl( fd, NTSYNC_IOC_FILE_CANCEL, &cancel );
+    close( fd );
+}
+
+/* A signal can arrive between changing a refcount and recording the
+ * reference for thread exit. Only defer it across the bookkeeping, never
+ * across the ioctl or a blocking fallback read. */
+static inline void begin_read_update( struct file_read_refs *refs )
+{
+    refs->updating = 1;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+}
+
+static inline void end_read_update( struct file_read_refs *refs )
+{
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    refs->updating = 0;
+    if (refs->pending)
+    {
+        int sig = refs->pending;
+        refs->pending = 0;
+        raise( sig );
+    }
+}
+
+void release_file_read_refs( struct file_read_refs *refs, BOOL keep_fd )
+{
+    begin_read_update( refs );
+    if (refs->event) release_inproc_sync( refs->event );
+    if (refs->file) release_inproc_sync( refs->file );
+    refs->event = refs->file = NULL;
+    if (refs->fd && !keep_fd)
+    {
+        server_release_read_fd( refs->fd );
+        refs->fd = NULL;
+    }
+    end_read_update( refs );
+}
+
+NTSTATUS inproc_read_file( struct file_read_refs *refs, HANDLE handle, int fd, HANDLE event,
+                           client_ptr_t iosb, void *buffer, ULONG length, LONGLONG offset, ULONG_PTR value )
+{
+    struct inproc_sync file_stack, event_stack;
+    struct ntsync_file_read args = {0};
+    NTSTATUS status = STATUS_NOT_IMPLEMENTED;
+
+    if (sizeof(void *) == 4 || in_wow64_call()) args.flags = NTSYNC_READ_IOSB32;
+    if (!virtual_check_buffer_for_write( wine_server_get_ptr( iosb ),
+                                         args.flags ? sizeof(IO_STATUS_BLOCK32) : sizeof(IO_STATUS_BLOCK) ))
+        return STATUS_ACCESS_VIOLATION;
+
+    begin_read_update( refs );
+    if (!(refs->fd = server_acquire_read_fd( handle, fd ))) status = STATUS_INVALID_HANDLE;
+    else if (!get_inproc_sync( handle, INPROC_SYNC_INTERNAL, FILE_READ_DATA, &file_stack, &refs->file ) &&
+             (!event || !get_inproc_sync( event, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &event_stack, &refs->event )))
+        status = STATUS_SUCCESS;
+    end_read_update( refs );
+    if (status) goto done;
+
+    args.fd = fd;
+    args.event = refs->event ? refs->event->fd : -1;
+    args.offset = offset;
+    args.length = length;
+    args.buffer = wine_server_client_ptr( buffer );
+    args.iosb = iosb;
+    args.value = value;
+
+    /* Recheck the file after resolving the two sync handles. */
+    if (!server_fd_matches( handle, fd )) status = STATUS_INVALID_HANDLE;
+    else if (ioctl( refs->file->fd, NTSYNC_IOC_FILE_READ, &args )) status = STATUS_NOT_IMPLEMENTED;
+    else status = STATUS_PENDING;
+
+done:
+    release_file_read_refs( refs, status == STATUS_NOT_IMPLEMENTED );
+    if (status == STATUS_PENDING)
+        TRACE( "queued file %p, iosb %s, length %u.\n", handle, wine_dbgstr_longlong(iosb), length );
+    return status;
+}
+
+BOOL inproc_cancel_file_reads( HANDLE handle, IO_STATUS_BLOCK *io, BOOL only_thread )
+{
+    struct ntsync_file_cancel args = {0};
+    struct inproc_sync stack, *sync;
+    BOOL canceled;
+
+    if (get_inproc_sync( handle, INPROC_SYNC_INTERNAL, 0, &stack, &sync )) return FALSE;
+    args.iosb = wine_server_client_ptr( io );
+    if (only_thread) args.flags = NTSYNC_CANCEL_THREAD | NTSYNC_CANCEL_WAIT;
+    canceled = !ioctl( sync->fd, NTSYNC_IOC_FILE_CANCEL, &args );
+    release_inproc_sync( sync );
+    return canceled;
 }
 
 static NTSTATUS get_iocp_sync( HANDLE handle, ACCESS_MASK access, struct inproc_sync *stack,

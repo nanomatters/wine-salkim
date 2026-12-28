@@ -2333,6 +2333,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data = init_handler( sigcontext );
 
+    if (defer_read_signal( data, signal )) return;
     if (!get_thread_data()->system_thread && !is_inside_syscall( data, ESP_sig(sigcontext) ))
         user_mode_abort_thread( 0, get_syscall_frame( data ) );
     abort_thread( 0 );
@@ -2406,6 +2407,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     extern const void *__wine_syscall_dispatcher_return_ptr;
     extern const void *__wine_syscall_dispatcher_return_end_ptr;
 
+    if (defer_read_signal( data, signal )) return;
     frame = get_syscall_frame( data );
 
     if (!data->teb || data->system_thread)

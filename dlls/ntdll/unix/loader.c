@@ -2403,7 +2403,7 @@ static void hacks_init(void)
                                 || strstr(main_argv[1], "ImmortalsFenyxRising.exe")))
             ac_odyssey = TRUE;
 
-        if (ac_odyssey)
+        if (ac_odyssey && !ntsync_async_read)
             ERR("HACK: AC Odyssey sync tweak on.\n");
     }
 
