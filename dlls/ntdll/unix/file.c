@@ -6358,7 +6358,7 @@ static void async_file_complete_io( struct async_file_read_job *job, NTSTATUS st
     if (job->event) NtSetEvent( job->event, NULL );
 }
 
-static void *async_file_read_thread(void *dummy)
+static void WINAPI async_file_read_thread( void *dummy )
 {
     struct async_file_read_job *job;
     ULONG buffer_length = 0;
@@ -6442,36 +6442,32 @@ done:
         job->next = async_file_read_free;
         async_file_read_free = job;
     }
-
-    return NULL;
 }
 
 static pthread_once_t async_file_read_once = PTHREAD_ONCE_INIT;
+static BOOL async_file_read_ready;
 
 static void async_file_read_init(void)
 {
-    pthread_t async_file_read_thread_id;
-    pthread_attr_t pthread_attr;
+    HANDLE thread;
 
+    /* NtSetEvent needs Wine thread data for tracing and server requests. */
+    if (PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, 0, NULL, async_file_read_thread, NULL )) return;
+    NtClose( thread );
+    async_file_read_ready = TRUE;
     ERR("HACK: AC Odyssey async read workaround.\n");
-
-    pthread_attr_init( &pthread_attr );
-    pthread_attr_setscope( &pthread_attr, PTHREAD_SCOPE_SYSTEM );
-    pthread_attr_setdetachstate( &pthread_attr, PTHREAD_CREATE_DETACHED );
-
-    pthread_create( &async_file_read_thread_id, &pthread_attr, (void * (*)(void *))async_file_read_thread, NULL);
-    pthread_attr_destroy( &pthread_attr );
 }
 
-static NTSTATUS queue_async_file_read( HANDLE handle, int unix_handle, int needs_close, HANDLE event,
-                                       IO_STATUS_BLOCK *io, void *buffer, ULONG length, LARGE_INTEGER *offset,
-                                       struct file_read_refs *refs )
+static BOOL queue_async_file_read( HANDLE handle, int unix_handle, int needs_close, HANDLE event,
+                                   IO_STATUS_BLOCK *io, void *buffer, ULONG length, LARGE_INTEGER *offset,
+                                   struct file_read_refs *refs )
 {
     struct async_file_read_job *job;
     struct timespec ts;
     sigset_t sigset;
 
     pthread_once( &async_file_read_once, async_file_read_init );
+    if (!async_file_read_ready) return FALSE;
 
     NtResetEvent( event, NULL );
 
@@ -6487,7 +6483,7 @@ static NTSTATUS queue_async_file_read( HANDLE handle, int unix_handle, int needs
         if (!(job = malloc( sizeof(*job) )))
         {
             server_leave_uninterrupted_section( &async_file_read_mutex, &sigset );
-            return STATUS_NO_MEMORY;
+            return FALSE;
         }
     }
 
@@ -6512,7 +6508,7 @@ static NTSTATUS queue_async_file_read( HANDLE handle, int unix_handle, int needs
     pthread_cond_signal( &async_file_read_cond );
     server_leave_uninterrupted_section( &async_file_read_mutex, &sigset );
 
-    return STATUS_PENDING;
+    return TRUE;
 }
 
 static BOOL cancel_async_file_job( struct async_file_read_job *job, HANDLE handle, IO_STATUS_BLOCK *io,
@@ -6602,11 +6598,11 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
          * fallback for reads that may need a completion packet. */
         if (ac_odyssey && async_read && length && event && !apc &&
             (!cvalue || server_fd_has_no_completion( handle )) &&
-            (!refs || server_fd_matches( handle, unix_handle )))
+            (!refs || server_fd_matches( handle, unix_handle )) &&
+            queue_async_file_read( handle, unix_handle, needs_close, event, io, buffer, length, offset, refs ))
         {
-            status = queue_async_file_read( handle, unix_handle, needs_close, event, io, buffer,
-                                            length, offset, refs );
-            if (status == STATUS_PENDING) needs_close = 0;
+            status = STATUS_PENDING;
+            needs_close = 0;
             goto err;
         }
 

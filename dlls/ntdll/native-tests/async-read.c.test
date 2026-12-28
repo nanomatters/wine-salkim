@@ -6,6 +6,8 @@
  * alone must still use ntsync. +sync logs each read accepted by the kernel.
  * Pass --directory PATH on a filesystem that rejects kernel reads to verify
  * that a simulated event read can be followed by real completion packets.
+ * Run --event-only with WINEDEBUG=+sync, WINE_NTSYNC_ASYNC_READ=0 and
+ * WINE_SIMULATE_ASYNC_READ=1 to exercise tracing on the fallback worker.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0601
@@ -93,6 +95,11 @@ int main( int argc, char **argv )
     check( WaitForSingleObject( event, 5000 ) == WAIT_OBJECT_0 );
     check( GetOverlappedResult( file, reads, &bytes, FALSE ) && bytes == size );
     check( !memcmp( data, expected + size, size ) );
+    if (argc == 2 && !strcmp( argv[1], "--event-only" ))
+    {
+        CloseHandle( file );
+        goto done;
+    }
 
     issuer = GetCurrentThreadId();
     memset( reads, 0, sizeof(reads) );
@@ -190,6 +197,7 @@ int main( int argc, char **argv )
     check( !memcmp( data, expected + 3 * size, size ) );
     empty( port );
     CloseHandle( port );
+done:
     CloseHandle( event );
     free( expected );
     free( data );
