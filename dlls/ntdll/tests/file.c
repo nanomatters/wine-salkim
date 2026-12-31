@@ -7426,10 +7426,11 @@ static void test_set_io_completion_ex(void)
 static void test_file_map_large_size(void)
 {
     char temp_path[MAX_PATH], source[MAX_PATH];
+    LARGE_INTEGER offset;
     HANDLE hfile, hmapfile;
     NTSTATUS status;
     SIZE_T size;
-    void *addr;
+    void *addr, *ptr;
     DWORD ret;
 
     ret = GetTempPathA(MAX_PATH, temp_path);
@@ -7440,43 +7441,72 @@ static void test_file_map_large_size(void)
 
     hfile = CreateFileA(source, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
     ok(hfile != INVALID_HANDLE_VALUE, "Failed to create a test file.\n");
+    if (hfile == INVALID_HANDLE_VALUE) return;
 
     SetFilePointer(hfile, 0x400, NULL, FILE_BEGIN);
-    SetEndOfFile(hfile);
+    ok(SetEndOfFile(hfile), "Failed to set the file size, error %lu.\n", GetLastError());
 
     status = NtCreateSection(&hmapfile, SECTION_MAP_READ, NULL, NULL, PAGE_READWRITE, SEC_RESERVE, hfile);
     ok(!status, "Failed to create a section %#lx.\n", status);
+    if (status) goto done;
 
     size = 0x10000;
     addr = 0;
     status = NtMapViewOfSection(hmapfile, GetCurrentProcess(), &addr, 0, 0, NULL, &size,
             ViewUnmap, 0, PAGE_READONLY);
-    ok(status == STATUS_INVALID_VIEW_SIZE, "Failed to map the section %#lx.\n", status);
+    ok(status == STATUS_INVALID_VIEW_SIZE, "Unexpected map status %#lx.\n", status);
+    if (!status) UnmapViewOfFile(addr);
 
+    size = 0x10000;
+    addr = NULL;
     status = NtMapViewOfSection(hmapfile, GetCurrentProcess(), &addr, 0, 0, NULL, &size,
             ViewUnmap, MEM_RESERVE, PAGE_READONLY);
-    todo_wine
     ok(!status, "Failed to map the section %#lx.\n", status);
+    CloseHandle(hmapfile);
+    if (status) goto done;
 
     ret = GetFileSize(hfile, NULL);
     ok(ret == 0x400, "Unexpected size %lu.\n", ret);
 
-    addr = VirtualAlloc(addr, 0x500, MEM_COMMIT, PAGE_READONLY);
-    ok(!!addr, "Failed to resize, error %ld.\n", GetLastError());
+    ptr = VirtualAlloc(addr, 0x500, MEM_COMMIT, PAGE_READONLY);
+    ok(ptr == addr, "Failed to resize, error %ld.\n", GetLastError());
 
     ret = GetFileSize(hfile, NULL);
-    todo_wine
     ok(ret == 0x1000, "Unexpected size %lu.\n", ret);
 
-    addr = VirtualAlloc(addr, 0x1100, MEM_COMMIT, PAGE_READONLY);
-    todo_wine
-    ok(!!addr, "Failed to resize, error %ld.\n", GetLastError());
+    ptr = VirtualAlloc(addr, 0x1100, MEM_COMMIT, PAGE_READONLY);
+    ok(ptr == addr, "Failed to resize, error %ld.\n", GetLastError());
 
     ret = GetFileSize(hfile, NULL);
-    todo_wine
     ok(ret == 0x2000, "Unexpected size %lu.\n", ret);
+    UnmapViewOfFile(addr);
 
+    /* Commit a page in a view starting at a nonzero file offset. */
+    SetFilePointer(hfile, 0x12000, NULL, FILE_BEGIN);
+    ok(SetEndOfFile(hfile), "Failed to extend the file, error %lu.\n", GetLastError());
+    status = NtCreateSection(&hmapfile, SECTION_MAP_READ | SECTION_MAP_WRITE, NULL, NULL,
+            PAGE_READWRITE, SEC_RESERVE, hfile);
+    ok(!status, "Failed to create a section %#lx.\n", status);
+    if (status) goto done;
+
+    offset.QuadPart = 0x10000;
+    addr = NULL;
+    size = 0x10000;
+    status = NtMapViewOfSection(hmapfile, GetCurrentProcess(), &addr, 0, 0, &offset, &size,
+            ViewUnmap, MEM_RESERVE, PAGE_READWRITE);
+    ok(!status, "Failed to map the section %#lx.\n", status);
     CloseHandle(hmapfile);
+    if (status) goto done;
+
+    ret = GetFileSize(hfile, NULL);
+    ok(ret == 0x12000, "Unexpected size %lu.\n", ret);
+    ptr = VirtualAlloc((char *)addr + 0x2000, 1, MEM_COMMIT, PAGE_READWRITE);
+    ok(ptr == (char *)addr + 0x2000, "Failed to resize, error %lu.\n", GetLastError());
+    ret = GetFileSize(hfile, NULL);
+    ok(ret == 0x13000, "Unexpected size %lu.\n", ret);
+    UnmapViewOfFile(addr);
+
+done:
     CloseHandle(hfile);
     DeleteFileA(source);
 }

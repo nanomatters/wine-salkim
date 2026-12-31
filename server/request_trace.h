@@ -914,6 +914,7 @@ static void dump_map_view_request( const struct map_view_request *req )
 {
     fprintf( stderr, " mapping=%04x", req->mapping );
     fprintf( stderr, ", access=%08x", req->access );
+    fprintf( stderr, ", reserve=%d", req->reserve );
     dump_uint64( ", base=", &req->base );
     dump_uint64( ", size=", &req->size );
     dump_uint64( ", start=", &req->start );

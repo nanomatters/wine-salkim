@@ -2391,7 +2391,7 @@ struct map_view_request
     struct request_header __header;
     obj_handle_t mapping;
     unsigned int access;
-    char __pad_20[4];
+    int          reserve;
     client_ptr_t base;
     mem_size_t   size;
     file_pos_t   start;
@@ -7627,6 +7627,6 @@ union generic_reply
     struct get_image_section_fd_reply get_image_section_fd_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 964
+#define SERVER_PROTOCOL_VERSION 965
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -2094,12 +2094,27 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
 }
 
 
+static NTSTATUS commit_mapping_range( struct file_view *view, void *base, SIZE_T size )
+{
+    NTSTATUS status;
+
+    SERVER_START_REQ( add_mapping_committed_range )
+    {
+        req->base   = wine_server_client_ptr( view->base );
+        req->offset = (char *)base - (char *)view->base;
+        req->size   = size;
+        status = wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
 /***********************************************************************
  *           set_protection
  *
  * Set page protections on a range of pages
  */
-static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size, ULONG protect )
+static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size, ULONG protect, BOOL commit )
 {
     unsigned int vprot;
     NTSTATUS status;
@@ -2115,6 +2130,10 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
     }
 
+    /* Check the requested access before extending a file. Only publish the
+     * new protection once the backing storage is available. */
+    if (commit && (view->protect & SEC_FILE) && (status = commit_mapping_range( view, base, size )))
+        return status;
     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
     return STATUS_SUCCESS;
 }
@@ -2615,6 +2634,15 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
 
     map_size = ROUND_SIZE( start, size, page_mask );
     map_addr = ROUND_ADDR( (char *)view->base + start, page_mask );
+    if ((vprot & SEC_FILE) && (vprot & SEC_RESERVE))
+    {
+        /* A copy made with pread() cannot follow file growth. Avoid charging
+         * the whole reservation as private writable memory during setup. */
+        if (mmap( map_addr, map_size, PROT_NONE, flags, fd, offset ) == MAP_FAILED ||
+            mprotect_exec( map_addr, map_size, get_unix_prot( vprot | VPROT_COMMITTED ) ))
+            return errno_to_status( errno );
+        return STATUS_SUCCESS;
+    }
     host_addr = ROUND_ADDR( (char *)view->base + start, host_page_mask );
     /* last page doesn't need to be a full page */
     if (map_addr + map_size >= (char *)view->base + view->size) host_size = map_size;
@@ -3949,6 +3977,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     void *base;
     int unix_handle = -1, needs_close;
     unsigned int vprot, sec_flags;
+    BOOL reserve_file = FALSE;
     struct file_view *view;
     HANDLE shared_file;
     LARGE_INTEGER offset;
@@ -4009,7 +4038,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     if (*size_ptr)
     {
         size = *size_ptr;
-        if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
+        if (size > full_size - offset.QuadPart)
+        {
+            if (!(alloc_type & MEM_RESERVE) || !(sec_flags & SEC_FILE)) return STATUS_INVALID_VIEW_SIZE;
+            reserve_file = TRUE;
+            sec_flags |= SEC_RESERVE;
+        }
     }
     else
     {
@@ -4023,7 +4057,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     }
     if (!(size = ROUND_SIZE( 0, size, page_mask ))) return STATUS_INVALID_PARAMETER;  /* wrap-around */
 
-    get_vprot_flags( protect, &vprot, FALSE );
+    if ((res = get_vprot_flags( protect, &vprot, FALSE ))) return res;
     vprot |= sec_flags;
     if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
 
@@ -4038,13 +4072,16 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
     if (res == STATUS_SUCCESS)
     {
-        /* file mappings must always be accessible */
-        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
+        /* The host mapping follows file growth. Only the existing pages
+         * start out committed in the view. */
+        if (reserve_file) set_page_vprot_bits( view->base, full_size - offset.QuadPart, VPROT_COMMITTED, 0 );
+        else mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
 
         SERVER_START_REQ( map_view )
         {
             req->mapping = wine_server_obj_handle( handle );
             req->access  = access;
+            req->reserve = reserve_file;
             req->base    = wine_server_client_ptr( view->base );
             req->size    = size;
             req->start   = offset.QuadPart;
@@ -5912,19 +5949,11 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     else  /* commit the pages */
     {
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
-        else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
+        else if ((view->protect & SEC_FILE) && !(view->protect & SEC_RESERVE)) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
-        {
-            SERVER_START_REQ( add_mapping_committed_range )
-            {
-                req->base   = wine_server_client_ptr( view->base );
-                req->offset = (char *)base - (char *)view->base;
-                req->size   = size;
-                wine_server_call( req );
-            }
-            SERVER_END_REQ;
-        }
+        else if (!(status = set_protection( view, base, size, protect, TRUE )) &&
+                 (view->protect & SEC_RESERVE) && !(view->protect & SEC_FILE))
+            commit_mapping_range( view, base, size );
     }
 
     if (!status && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
@@ -6303,7 +6332,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
             old = get_win32_prot( vprot, view->protect );
-            status = set_protection( view, base, size, new_prot );
+            status = set_protection( view, base, size, new_prot, FALSE );
 
             if (simulate_writecopy && status == STATUS_SUCCESS
                 && ((old == PAGE_WRITECOPY || old == PAGE_EXECUTE_WRITECOPY)))

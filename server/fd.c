@@ -1906,6 +1906,11 @@ struct fd *get_fd_object_for_mapping( struct fd *fd, unsigned int access, unsign
     return NULL;
 }
 
+int is_mapping_writable( struct fd *fd )
+{
+    return !!(fd->access & FILE_MAPPING_WRITE);
+}
+
 /* sets the user of an fd that previously had no user */
 void set_fd_user( struct fd *fd, const struct fd_ops *user_ops, struct object *user )
 {

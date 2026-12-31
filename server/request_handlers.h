@@ -1146,6 +1146,7 @@ C_ASSERT( offsetof(struct get_image_map_address_reply, addr) == 8 );
 C_ASSERT( sizeof(struct get_image_map_address_reply) == 16 );
 C_ASSERT( offsetof(struct map_view_request, mapping) == 12 );
 C_ASSERT( offsetof(struct map_view_request, access) == 16 );
+C_ASSERT( offsetof(struct map_view_request, reserve) == 20 );
 C_ASSERT( offsetof(struct map_view_request, base) == 24 );
 C_ASSERT( offsetof(struct map_view_request, size) == 32 );
 C_ASSERT( offsetof(struct map_view_request, start) == 40 );

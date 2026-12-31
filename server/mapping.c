@@ -557,6 +557,20 @@ static inline void get_section_sizes( const IMAGE_SECTION_HEADER *sec, size_t al
     if (*file_size > *map_size) *file_size = *map_size;
 }
 
+/* Reserved file views share their commit boundary through the file, even
+ * when they were created from different section objects. */
+static int stat_view_file( struct memory_view *view, struct stat *st )
+{
+    int fd = get_unix_fd( view->fd );
+
+    if (fd != -1 && fstat( fd, st ) == -1)
+    {
+        file_set_error();
+        return -1;
+    }
+    return fd;
+}
+
 /* add a range to the committed list */
 static void add_committed_range( struct memory_view *view, file_pos_t start, file_pos_t end )
 {
@@ -572,10 +586,21 @@ static void add_committed_range( struct memory_view *view, file_pos_t start, fil
         return;
     }
 
-    if (!committed) return;  /* everything committed already */
-
     start += view->start;
     end += view->start;
+
+    if ((view->flags & SEC_FILE) && (view->flags & SEC_RESERVE))
+    {
+        struct stat st;
+        int fd = stat_view_file( view, &st );
+
+        if (fd == -1 || end <= st.st_size) return;
+        if (!is_mapping_writable( view->fd )) set_error( STATUS_ACCESS_DENIED );
+        else if ((off_t)end != end) set_error( STATUS_SECTION_TOO_BIG );
+        else if (ftruncate( fd, end ) == -1) file_set_error();
+        return;
+    }
+    if (!committed) return;  /* everything committed already */
 
     for (i = 0, ranges = committed->ranges; i < committed->count; i++)
     {
@@ -626,6 +651,16 @@ static int find_committed_range( struct memory_view *view, file_pos_t start, mem
     {
         set_error( STATUS_INVALID_PARAMETER );
         return 0;
+    }
+    if ((view->flags & SEC_FILE) && (view->flags & SEC_RESERVE))
+    {
+        struct stat st;
+
+        if (stat_view_file( view, &st ) == -1) return 0;
+        *size = view->size - start;
+        if (view->start + start >= st.st_size) return 0;
+        *size = min( *size, round_size( st.st_size, page_mask ) - view->start - start );
+        return 1;
     }
     if (!committed)  /* everything is committed */
     {
@@ -1637,6 +1672,7 @@ DECL_HANDLER(map_view)
 {
     struct mapping *mapping;
     struct memory_view *view;
+    file_pos_t end = req->start + req->size;
 
     if (!is_valid_view_addr( current->process, req->base, req->size ))
     {
@@ -1646,10 +1682,9 @@ DECL_HANDLER(map_view)
 
     if (!(mapping = get_mapping_obj( current->process, req->mapping, req->access ))) return;
 
-    if ((mapping->flags & SEC_IMAGE) ||
-        req->start >= mapping->size ||
-        req->start + req->size < req->start ||
-        req->start + req->size > round_size( mapping->size, page_mask ))
+    if ((mapping->flags & SEC_IMAGE) || req->start >= mapping->size || end < req->start ||
+        (!req->reserve && end > round_size( mapping->size, page_mask )) ||
+        (req->reserve && (!(mapping->flags & SEC_FILE) || is_fd_removable( mapping->fd ) || end >> 54)))
     {
         set_error( STATUS_INVALID_PARAMETER );
         goto done;
@@ -1660,7 +1695,7 @@ DECL_HANDLER(map_view)
         view->base      = req->base;
         view->size      = req->size;
         view->start     = req->start;
-        view->flags     = mapping->flags;
+        view->flags     = mapping->flags | (req->reserve ? SEC_RESERVE : 0);
         view->namelen   = 0;
         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
         view->committed = mapping->committed ? (struct ranges *)grab_object( mapping->committed ) : NULL;
