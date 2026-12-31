@@ -29,6 +29,7 @@
 #undef SW_MAX /* Also defined in winuser.rh */
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -42,6 +43,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
 static double cursor_size = 1.0;
+static BOOL hires_scroll;
 
 /* The cursor-shape-v1 protocol file references the zwp_tablet_tool_v2
  * interface object. Since we don't currently use the tablet protocol,
@@ -141,7 +143,7 @@ static void wayland_pointer_reset_frame(void)
     frame->dx = frame->dy = 0.0;
     frame->external_dx = frame->external_dy = 0.0;
     frame->dx_raw = frame->dy_raw = 0.0;
-    frame->horz_scroll = frame->scroll = 0.0;
+    frame->horz_scroll = frame->scroll = 0;
     frame->horz_axis = frame->axis = 0.0;
     frame->flags = 0;
 }
@@ -491,6 +493,16 @@ static void pointer_handle_axis(void *user_data, struct wl_pointer *wl_pointer,
     TRACE("hwnd %p scroll %.3f\n", hwnd, scroll);
 }
 
+/* Some games count every event as a full wheel step. Others ignore partial steps. */
+static LONG consume_wheel_scroll(LONG *pending)
+{
+    LONG delta = *pending;
+
+    if (!hires_scroll) delta -= delta % WHEEL_DELTA;
+    *pending -= delta;
+    return delta;
+}
+
 static void pointer_flush_frame(enum pointer_flush mode)
 {
     struct wine_wayland_external_input_event event;
@@ -572,7 +584,7 @@ static void pointer_flush_frame(enum pointer_flush mode)
 
     if (flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL)
     {
-        wheel.mi.mouseData = frame->scroll;
+        wheel.mi.mouseData = consume_wheel_scroll(&frame->scroll);
         have_wheel = wheel.mi.mouseData != 0;
     }
     else if (flags & WAYLAND_POINTER_FRAME_AXIS)
@@ -586,7 +598,7 @@ static void pointer_flush_frame(enum pointer_flush mode)
 
     if (flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ)
     {
-        horizontal_wheel.mi.mouseData = frame->horz_scroll;
+        horizontal_wheel.mi.mouseData = consume_wheel_scroll(&frame->horz_scroll);
         have_horizontal_wheel = horizontal_wheel.mi.mouseData != 0;
     }
     else if (flags & WAYLAND_POINTER_FRAME_AXIS_HORZ)
@@ -605,13 +617,15 @@ static void pointer_flush_frame(enum pointer_flush mode)
     if (flags & (WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP | WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ))
         frame->horz_axis = 0.0;
 
+    if (flags & WAYLAND_POINTER_FRAME_AXIS_STOP) frame->scroll = 0;
+    if (flags & WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP) frame->horz_scroll = 0;
+
     if (external_input_active)
     {
         event.width = frame->external_width;
         event.height = frame->external_height;
     }
     frame->flags &= ~flags;
-    if (mode != FLUSH_MOTION) frame->scroll = frame->horz_scroll = 0;
     pthread_mutex_unlock(&pointer->mutex);
 
     consumed = external_input_active && event.flags && wayland_external_input_emit(&event);
@@ -895,12 +909,20 @@ static double get_cursor_size(void)
     return 1.0;
 }
 
+static void init_pointer_settings(void)
+{
+    const char *env = getenv("PROTON_WAYLAND_HIRES_SCROLL");
+
+    hires_scroll = env && !strcmp(env, "1");
+    cursor_size = get_cursor_size();
+}
+
 void wayland_pointer_init(struct wl_pointer *wl_pointer)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
 
     pthread_mutex_lock(&pointer->mutex);
-    cursor_size = get_cursor_size();
+    init_pointer_settings();
     pointer->wl_pointer = wl_pointer;
     pointer->focused_wl_surface = NULL;
     pointer->constraint_wl_surface = NULL;
@@ -1720,6 +1742,11 @@ void wayland_pointer_set_external_input_active(BOOL active)
         pointer->pending_warp = FALSE;
         wayland_pointer_reset_frame();
         wayland_pointer_set_external_cursor(pointer);
+    }
+    else
+    {
+        /* Don't carry a partial wheel step from the overlay into the game. */
+        pointer->frame.scroll = pointer->frame.horz_scroll = 0;
     }
     pthread_mutex_unlock(&pointer->mutex);
 

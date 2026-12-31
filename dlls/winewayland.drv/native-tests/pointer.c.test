@@ -31,10 +31,58 @@ static void send_mouse(HWND hwnd, UINT flags, const INPUT *input)
     events[count++] = input->mi;
 }
 
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+static void wheel_frame(UINT axis, int delta)
+{
+    pointer_listener.axis_value120(NULL, NULL, axis, delta);
+    pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_double(delta / 8.0));
+    pointer_handle_frame(NULL, NULL);
+}
+
+static void test_wheel_steps(UINT axis, UINT other, UINT message, int sign)
+{
+    unsigned int i;
+
+    unsetenv("PROTON_WAYLAND_HIRES_SCROLL");
+    init_pointer_settings();
+    wayland_pointer_reset_frame();
+    for (i = 0; i < 3; ++i) wheel_frame(axis, 30);
+    wheel_frame(other, 60);
+    assert(!count);
+    wheel_frame(axis, 30);
+    assert(count == 1 && events[0].dwFlags == message && (LONG)events[0].mouseData == sign * WHEEL_DELTA);
+    count = 0;
+
+    /* A reversal cancels the remainder, including after a multi-step event. */
+    wheel_frame(axis, -270);
+    assert(count == 1 && (LONG)events[0].mouseData == -sign * 2 * WHEEL_DELTA);
+    count = 0;
+    wheel_frame(axis, 30);
+    wheel_frame(axis, 90);
+    assert(!count);
+
+    /* Stopping one axis leaves the other axis's half step intact. */
+    pointer_handle_axis_stop(NULL, NULL, 0, axis);
+    pointer_handle_frame(NULL, NULL);
+    wheel_frame(axis, 30);
+    assert(!count);
+    wheel_frame(other, 60);
+    assert(count == 1 && (LONG)events[0].mouseData == -sign * WHEEL_DELTA);
+    count = 0;
+
+    wayland_pointer_reset_frame();
+    wheel_frame(axis, 90);
+    assert(!count);
+}
+#endif
+
 static void test_axis(UINT axis, UINT other, UINT message, int sign)
 {
     unsigned int i;
 
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    test_wheel_steps(axis, other, message, sign);
+#endif
     wayland_pointer_reset_frame();
     /* Keep a fractional touchpad movement on the other axis. */
     pointer_handle_axis(NULL, NULL, 0, other, wl_fixed_from_int(10));
@@ -50,8 +98,9 @@ static void test_axis(UINT axis, UINT other, UINT message, int sign)
         count = 0;
     }
 #ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
-    /* v8 sends both high-resolution detents and a continuous axis.
-     * Preserve partial steps, including reversals, exactly once. */
+    /* With high resolution enabled, deliver each frame's delta exactly once. */
+    setenv("PROTON_WAYLAND_HIRES_SCROLL", "1", 1);
+    init_pointer_settings();
     pointer_listener.axis_value120(NULL, NULL, axis, 15);
     pointer_listener.axis_value120(NULL, NULL, axis, 30);
     pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(6));
@@ -63,6 +112,10 @@ static void test_axis(UINT axis, UINT other, UINT message, int sign)
     pointer_handle_frame(NULL, NULL);
     assert(count == 1 && (LONG)events[0].mouseData == -sign * 15);
     count = 0;
+    setenv("PROTON_WAYLAND_HIRES_SCROLL", "0", 1);
+    init_pointer_settings();
+    wheel_frame(axis, 60);
+    assert(!count);
 #endif
     /* A wheel need never send axis_stop before the user switches devices. */
     pointer_handle_axis(NULL, NULL, 0, axis, wl_fixed_from_int(1));
